@@ -483,6 +483,10 @@ The owner, on 1.98 (Rhinehardt at 1000%, Brush with Fill on the cross-arm sleeve
 
 Keymaster follows the shared TechSavage1989 standard in `docs/REPOSITORY_STANDARDS.md` (the same file in every app repository), which every AI tool reads through `AGENTS.md`. In short: the README keeps the standard centered header and section order and is updated with any user-visible change; screenshots are real captures with fictional data in `docs/images/` (`hero.png` + kebab-case names) and are recaptured in the same pull request when a UI change makes them stale; nothing built or private is committed except `index.html`, which must be rebuilt; branches are short-lived (`feat/`, `fix/`, `docs/`, `chore/`) and deleted after merging. Where this file differs from the standard (for example, bumping `VERSION` in every pull request, including documentation-only ones), this file wins.
 
+## Cloud agent handoffs
+
+For Claude Code and Codex Cloud, follow the [shared handoff standard](https://github.com/TechSavageWorks/.github/blob/main/docs/CROSS_AGENT_HANDOFF.md). Record approved project scope in the issue or draft PR before editing. Push small, reviewed checkpoints during the work and before long builds; include actual test results, blockers, and the next step. Have one writer per task branch, and preserve this repository’s existing release rules. The GitHub checkpoint captures pushed work only.
+
 ## Working style
 
 - Small, focused pull requests, one roadmap item each, with tests. **The owner has asked that pull requests be merged as soon as CI is green, without waiting for a go-ahead** (said on 2 Nov 2026: "merge without my consent in the future").
