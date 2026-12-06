@@ -1,0 +1,12 @@
+name: Cross-agent handoff
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  checkpoint:
+    uses: TechSavageWorks/.github/.github/workflows/cross-agent-handoff.yml@5f5dde747c9a95caa0c9299b5a5fd8a6a1f7f52c
