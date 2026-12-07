@@ -117,66 +117,192 @@ For artists and hobbyists who print sculptures and figures too big or too detail
 
 ## Screenshots
 
-<table>
-  <tr>
-    <td width="50%" align="center"><b>Surface regions: click the head to split it off along its outline, with a peg</b><br><img src="docs/images/surface-regions.png" alt="Surface regions: click the head to split it off along its outline, with a peg"></td>
-    <td width="50%" align="center"><b>Plugs: each area of the cut face stands out into a matching pocket</b><br><img src="docs/images/plugs.png" alt="Plugs: each area of the cut face stands out into a matching pocket"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Suggest: lettered pins and a list of what each cut frees</b><br><img src="docs/images/suggested-cuts.png" alt="Suggest: lettered pins and a list of what each cut frees"></td>
-    <td align="center"><b>Cut pieces with their joints, spread apart in the exploded view</b><br><img src="docs/images/exploded-parts.png" alt="Cut pieces with their joints, spread apart in the exploded view"></td>
-  </tr>
-</table>
+Expand a screenshot to view it here without leaving the README.
+
+<details>
+<summary>Surface regions: click the head to split it off along its outline, with a peg</summary>
+
+<img src="docs/images/surface-regions.png" alt="Surface regions: click the head to split it off along its outline, with a peg">
+
+</details>
+
+<details>
+<summary>Plugs: each area of the cut face stands out into a matching pocket</summary>
+
+<img src="docs/images/plugs.png" alt="Plugs: each area of the cut face stands out into a matching pocket">
+
+</details>
+
+<details>
+<summary>Suggest: lettered pins and a list of what each cut frees</summary>
+
+<img src="docs/images/suggested-cuts.png" alt="Suggest: lettered pins and a list of what each cut frees">
+
+</details>
+
+<details>
+<summary>Cut pieces with their joints, spread apart in the exploded view</summary>
+
+<img src="docs/images/exploded-parts.png" alt="Cut pieces with their joints, spread apart in the exploded view">
+
+</details>
 
 <details>
 <summary><b>More screenshots</b></summary>
 
-<table>
-  <tr>
-    <td width="50%" align="center"><b>Customise any key: one key turned into a hexagon dowel</b><br><img src="docs/images/customise-a-key.png" alt="Customise any key: one key turned into a hexagon dowel"></td>
-    <td width="50%" align="center"><b>Checked before you cut: a cut that would leave a sliver is held back, with Cut anyway</b><br><img src="docs/images/too-thin-warning.png" alt="Checked before you cut: a cut that would leave a sliver is held back, with Cut anyway"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Cut at a spot: the narrowest cut through a clicked point</b><br><img src="docs/images/cut-at-a-spot.png" alt="Cut at a spot: the narrowest cut through a clicked point"></td>
-    <td align="center"><b>Shift-click adds the neck, so both regions come off as one piece</b><br><img src="docs/images/regions-shift-click.png" alt="Shift-click adds the neck, so both regions come off as one piece"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Draw a cut line: clicked points joined along the surface, keys on the curved face</b><br><img src="docs/images/drawn-cut-line.png" alt="Draw a cut line: clicked points joined along the surface, keys on the curved face"></td>
-    <td align="center"><b>Edit a seam: the picked line turned into handles to drag and smooth</b><br><img src="docs/images/seam-edit.png" alt="Edit a seam: the picked line turned into handles to drag and smooth"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Paint an area with the brush, then split off the painted area</b><br><img src="docs/images/painted-area.png" alt="Paint an area with the brush, then split off the painted area"></td>
-    <td align="center"><b>Inlay cut: a pocket in the head and the matching inlay, to print in another colour</b><br><img src="docs/images/inlay-cut.png" alt="Inlay cut: a pocket in the head and the matching inlay, to print in another colour"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Number the joints: ticked in the Joints section before a cut</b><br><img src="docs/images/number-the-joints.png" alt="Number the joints: ticked in the Joints section before a cut"></td>
-    <td align="center"><b>The joint number engraved on the cut face</b><br><img src="docs/images/numbered-joints.png" alt="The joint number engraved on the cut face"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>STLs + assembly sheet: a picture of each part, the pieces spread apart, and the parts each joint pairs</b><br><img src="docs/images/assembly-sheet.png" alt="STLs + assembly sheet: a picture of each part, the pieces spread apart, and the parts each joint pairs"></td>
-    <td align="center"><b>Split to fit the bed: the straight cuts that make every piece fit your printer</b><br><img src="docs/images/split-to-fit-bed.png" alt="Split to fit the bed: the straight cuts that make every piece fit your printer"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Shapes: a rounded cube added as a base under the pawn, sized and placed from the panel</b><br><img src="docs/images/shapes-cube.png" alt="Shapes: a rounded cube added as a base under the pawn, sized and placed from the panel"></td>
-    <td align="center"><b>A ring on top, with the handles set to turn it</b><br><img src="docs/images/shapes-ring.png" alt="A ring on top, with the handles set to turn it"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Split into parts: one press takes the pawn apart along its parts, with keys</b><br><img src="docs/images/auto-split.png" alt="Split into parts: one press takes the pawn apart along its parts, with keys"></td>
-    <td align="center"><b>Parts by form: the regions panel with Form chosen and the head outlined</b><br><img src="docs/images/surface-regions.png" alt="Parts by form: the regions panel with Form chosen and the head outlined"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Sculpt: an Inflate stroke raising a bump on the pawn's head</b><br><img src="docs/images/sculpt-inflate.png" alt="Sculpt: an Inflate stroke raising a bump on the pawn's head"></td>
-    <td align="center"><b>Flatten pressing the side of the pawn's base flat</b><br><img src="docs/images/sculpt-flatten.png" alt="Flatten pressing the side of the pawn's base flat"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Boolean: a ball placed against the pawn's head, ready to be cut out</b><br><img src="docs/images/boolean-tool.png" alt="Boolean: a ball placed against the pawn's head, ready to be cut out"></td>
-    <td align="center"><b>The ball cut out: a sealed hollow in the head, in one undo step</b><br><img src="docs/images/boolean-cut.png" alt="The ball cut out: a sealed hollow in the head, in one undo step"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Repair: a tangled model is untangled as it opens</b><br><img src="docs/images/repair-surface.png" alt="Repair: a tangled model is untangled as it opens"></td>
-    <td align="center"><b>Reduce detail: the pawn at an eighth of its triangles, still within 0.1 mm</b><br><img src="docs/images/reduce-detail.png" alt="Reduce detail: the pawn at an eighth of its triangles, still within 0.1 mm"></td>
-  </tr>
-</table>
+<details>
+<summary>Customise any key: one key turned into a hexagon dowel</summary>
+
+<img src="docs/images/customise-a-key.png" alt="Customise any key: one key turned into a hexagon dowel">
+
+</details>
+
+<details>
+<summary>Checked before you cut: a cut that would leave a sliver is held back, with Cut anyway</summary>
+
+<img src="docs/images/too-thin-warning.png" alt="Checked before you cut: a cut that would leave a sliver is held back, with Cut anyway">
+
+</details>
+
+<details>
+<summary>Cut at a spot: the narrowest cut through a clicked point</summary>
+
+<img src="docs/images/cut-at-a-spot.png" alt="Cut at a spot: the narrowest cut through a clicked point">
+
+</details>
+
+<details>
+<summary>Shift-click adds the neck, so both regions come off as one piece</summary>
+
+<img src="docs/images/regions-shift-click.png" alt="Shift-click adds the neck, so both regions come off as one piece">
+
+</details>
+
+<details>
+<summary>Draw a cut line: clicked points joined along the surface, keys on the curved face</summary>
+
+<img src="docs/images/drawn-cut-line.png" alt="Draw a cut line: clicked points joined along the surface, keys on the curved face">
+
+</details>
+
+<details>
+<summary>Edit a seam: the picked line turned into handles to drag and smooth</summary>
+
+<img src="docs/images/seam-edit.png" alt="Edit a seam: the picked line turned into handles to drag and smooth">
+
+</details>
+
+<details>
+<summary>Paint an area with the brush, then split off the painted area</summary>
+
+<img src="docs/images/painted-area.png" alt="Paint an area with the brush, then split off the painted area">
+
+</details>
+
+<details>
+<summary>Inlay cut: a pocket in the head and the matching inlay, to print in another colour</summary>
+
+<img src="docs/images/inlay-cut.png" alt="Inlay cut: a pocket in the head and the matching inlay, to print in another colour">
+
+</details>
+
+<details>
+<summary>Number the joints: ticked in the Joints section before a cut</summary>
+
+<img src="docs/images/number-the-joints.png" alt="Number the joints: ticked in the Joints section before a cut">
+
+</details>
+
+<details>
+<summary>The joint number engraved on the cut face</summary>
+
+<img src="docs/images/numbered-joints.png" alt="The joint number engraved on the cut face">
+
+</details>
+
+<details>
+<summary>STLs + assembly sheet: a picture of each part, the pieces spread apart, and the parts each joint pairs</summary>
+
+<img src="docs/images/assembly-sheet.png" alt="STLs + assembly sheet: a picture of each part, the pieces spread apart, and the parts each joint pairs">
+
+</details>
+
+<details>
+<summary>Split to fit the bed: the straight cuts that make every piece fit your printer</summary>
+
+<img src="docs/images/split-to-fit-bed.png" alt="Split to fit the bed: the straight cuts that make every piece fit your printer">
+
+</details>
+
+<details>
+<summary>Shapes: a rounded cube added as a base under the pawn, sized and placed from the panel</summary>
+
+<img src="docs/images/shapes-cube.png" alt="Shapes: a rounded cube added as a base under the pawn, sized and placed from the panel">
+
+</details>
+
+<details>
+<summary>A ring on top, with the handles set to turn it</summary>
+
+<img src="docs/images/shapes-ring.png" alt="A ring on top, with the handles set to turn it">
+
+</details>
+
+<details>
+<summary>Split into parts: one press takes the pawn apart along its parts, with keys</summary>
+
+<img src="docs/images/auto-split.png" alt="Split into parts: one press takes the pawn apart along its parts, with keys">
+
+</details>
+
+<details>
+<summary>Parts by form: the regions panel with Form chosen and the head outlined</summary>
+
+<img src="docs/images/surface-regions.png" alt="Parts by form: the regions panel with Form chosen and the head outlined">
+
+</details>
+
+<details>
+<summary>Sculpt: an Inflate stroke raising a bump on the pawn's head</summary>
+
+<img src="docs/images/sculpt-inflate.png" alt="Sculpt: an Inflate stroke raising a bump on the pawn's head">
+
+</details>
+
+<details>
+<summary>Flatten pressing the side of the pawn's base flat</summary>
+
+<img src="docs/images/sculpt-flatten.png" alt="Flatten pressing the side of the pawn's base flat">
+
+</details>
+
+<details>
+<summary>Boolean: a ball placed against the pawn's head, ready to be cut out</summary>
+
+<img src="docs/images/boolean-tool.png" alt="Boolean: a ball placed against the pawn's head, ready to be cut out">
+
+</details>
+
+<details>
+<summary>The ball cut out: a sealed hollow in the head, in one undo step</summary>
+
+<img src="docs/images/boolean-cut.png" alt="The ball cut out: a sealed hollow in the head, in one undo step">
+
+</details>
+
+<details>
+<summary>Repair: a tangled model is untangled as it opens</summary>
+
+<img src="docs/images/repair-surface.png" alt="Repair: a tangled model is untangled as it opens">
+
+</details>
+
+<details>
+<summary>Reduce detail: the pawn at an eighth of its triangles, still within 0.1 mm</summary>
+
+<img src="docs/images/reduce-detail.png" alt="Reduce detail: the pawn at an eighth of its triangles, still within 0.1 mm">
+
+</details>
 </details>
 
 ## Open the app
