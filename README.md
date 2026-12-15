@@ -398,7 +398,7 @@ The version shows beside the name at the top left (for example **v1.14 · 2c6ad6
 
 ## Development
 
-Read [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md) first: in this repository the project rules live in `CLAUDE.md` (there is no `DEVELOPMENT_HANDOFF.md`). See [ROADMAP.md](ROADMAP.md) for what's next.
+Read [AGENTS.md](AGENTS.md) first: it holds the short project rules, and the detailed rules live in [docs/agents](docs/agents/README.md) (there is no `DEVELOPMENT_HANDOFF.md`). See [ROADMAP.md](ROADMAP.md) for what's next.
 
 Source lives in `src/`. After changing anything there, rebuild and test:
 

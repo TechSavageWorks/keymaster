@@ -1,0 +1,7 @@
+# Split to fit the bed
+
+Moved word for word from `AGENTS.md` on 2026-12-15 so `AGENTS.md` stays short enough for every agent to load whole. These rules still apply. The short working rules are in [`AGENTS.md`](../../AGENTS.md); every moved section is listed in [the index](README.md).
+
+## Split to fit the bed
+
+For large prints (the owner's "from miniature to massive"), and modelsplitter's auto multi-plane: `planBedCuts(bbox, bed, margin, counts)` matches the model's extents to the bed's longest to longest (a piece can lie any way on the plate), needs ceil(size / room) − 1 cuts on each axis, and spaces them evenly; `counts` overrides the numbers (cuts by count). `bedFit(bbox, planes, bed, margin)` judges any set of planes by the widest gap on each axis. In the app the **Split to fit the bed** section of the model panel (`splitSection`, `state.split.planes`, 5 mm kept clear at each edge) offers **Work out the cuts** or **Cut into sections**, shows the planes as yellow sheets in the view (`renderSplitPlanes`, hidden while a part is selected), lets the counts and each plane's position be edited, says how many pieces and whether the biggest fits, and **Cut into N pieces** (`cutToFit`) cuts every part each plane crosses, plane by plane, with keys or plugs from the settings, thin areas cut anyway (the piece has to fit), one undo step, pieces numbered per original part. A cut that only cracks a part, or can't seal, leaves that part whole and the toast counts what was cut.

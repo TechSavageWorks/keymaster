@@ -1,0 +1,38 @@
+name: Agent rules size
+
+# AGENTS.md stays short enough for every agent to load whole; detailed rules
+# go in docs/agents/ (docs/REPOSITORY_STANDARDS.md section 5).
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  size:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: AGENTS.md at most 16,000 characters, CLAUDE.md at most 2,000
+        shell: python
+        run: |
+          import pathlib, sys
+          limits = {'AGENTS.md': 16000, 'CLAUDE.md': 2000}
+          bad = []
+          for name, limit in limits.items():
+              p = pathlib.Path(name)
+              if not p.exists():
+                  continue
+              size = len(p.read_text(encoding='utf-8'))
+              print(f'{name}: {size:,} characters (limit {limit:,})')
+              if size > limit:
+                  bad.append(f'{name} has {size:,} characters (limit {limit:,}): move detailed rules to '
+                             'docs/agents/rules/ and add a line to docs/agents/README.md')
+          for b in bad:
+              print(f'::error::{b}')
+          sys.exit(1 if bad else 0)

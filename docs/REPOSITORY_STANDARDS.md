@@ -72,5 +72,7 @@ Every window and dialog of an app uses the same modern look as its main window. 
 
 - `AGENTS.md` is the read-first guide and holds this project's knowledge; it links to this file. `CLAUDE.md` imports `AGENTS.md` so Claude reads the same instructions. Don't keep separate, diverging rule sets per tool.
 - Update `DEVELOPMENT_HANDOFF.md` after meaningful changes: current version, build and test commands, known limitations, and any documentation or layout exception.
-- When you learn something future contributors need (a rule, a gotcha, a command), add it to `AGENTS.md` in the same pull request.
+- **Keep `AGENTS.md` short** (owner rule, 2026-12-15): at most 16,000 characters, so every agent can load it whole. It holds only what every contributor needs before any change: read order, the essential rules, and build, test and release commands. `CLAUDE.md` stays a short import of `AGENTS.md` and this file.
+- Detailed or feature-specific rules live in `docs/agents/`: their full text in `docs/agents/rules/` (ten numbered rules per file, such as `001-010.md`, each with an `id="rule-N"` anchor) and one line per rule in the index, `docs/agents/README.md`. Rule numbers never change or get reused, so "rule N" keeps meaning the same rule.
+- When you learn something future contributors need (a rule, a gotcha, a command), add it in the same pull request: a new numbered rule in `docs/agents/rules/` with its index line, and a one-line summary in `AGENTS.md` only when every change needs it. A CI check fails when `AGENTS.md` grows past the limit.
 - Change this file only to change the shared standard, and make the identical change in every app repository.
