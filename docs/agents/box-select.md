@@ -1,0 +1,7 @@
+# Box select
+
+Moved word for word from `AGENTS.md` on 2026-12-15 so `AGENTS.md` stays short enough for every agent to load whole. These rules still apply. The short working rules are in [`AGENTS.md`](../../AGENTS.md); every moved section is listed in [the index](README.md).
+
+## Box select
+
+**Box select** (`#boxBtn` in the view tools, B, or Ctrl/⌘-drag at any time; `state.box`, `boxWanted`, `boxSelect`, `#boxSel` drawn in the accent): with the regions showing, every region of the chosen part with at least a third of its camera-facing surface in the box is picked (`trianglesInBox`, `pickRegionList`, replayed from `state.regions.last.regions`); with the Select tool, every part whose middle is in the box is chosen together (`state.multi`, the parts list marks them, the panel offers Export these, Hide these, Remove these, Clear, `multiPanelHTML` / `multiAction`; one part in the box simply chooses it); while loose pieces are shown for separating, the pieces in the box are ticked. Shift adds to what is chosen, and a Shift-click on a region after a box takes it out of the boxed set or adds it (`state.regions.last.regions`); a region pick by clicks becomes that list too, so a Shift-box adds to clicked regions. Esc stops box select, then clears a multi-selection. **Each separate piece of a pick has its own colour** (`PICK_COLOURS`: amber, teal, violet, rose, lime, sky), touching picked regions sharing one: `pickComponents(P, I, groupOf, picked, sel)` labels the picked triangles by connection across shared edges, worked out once per pick (`pick.comp`).
