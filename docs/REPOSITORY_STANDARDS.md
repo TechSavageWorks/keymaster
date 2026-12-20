@@ -76,3 +76,9 @@ Every window and dialog of an app uses the same modern look as its main window. 
 - Detailed or feature-specific rules live in `docs/agents/`: their full text in `docs/agents/rules/` (ten numbered rules per file, such as `001-010.md`, each with an `id="rule-N"` anchor) and one line per rule in the index, `docs/agents/README.md`. Rule numbers never change or get reused, so "rule N" keeps meaning the same rule.
 - When you learn something future contributors need (a rule, a gotcha, a command), add it in the same pull request: a new numbered rule in `docs/agents/rules/` with its index line, and a one-line summary in `AGENTS.md` only when every change needs it. A CI check fails when `AGENTS.md` grows past the limit.
 - Change this file only to change the shared standard, and make the identical change in every app repository.
+
+## 6. Spelling
+
+- **American English spelling only, everywhere** (owner rule, 2026-12-20): UI text, README and docs, release notes, commit and pull request text, code names, file names and comments. Write color, center, gray, fiber, meter, organize, normalize, behavior, favorite, license, catalog, labeled, canceled; never colour, centre, grey, fibre, metre, organise, normalise, behaviour, favourite, licence, catalogue, labelled, cancelled or any other British form.
+- Names owned by another program, file format or API keep their own spelling (for example Bambu Studio's `filament_colour`).
+- When a saved setting or file name changes spelling, the app still reads the old name, so nobody loses their settings.
