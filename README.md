@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/hero.png" width="900" alt="Keymaster with a sample dragon: the head lifted off at the neck, with an amber peg between the two parts">
+  <img src="docs/images/hero.png" width="900" alt="Keymaster with a sample dragon cut into head, wings and body. The parts are see-through, with the amber pegs showing inside">
 </p>
 
 ## Features
@@ -45,7 +45,9 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Paint:** brush the area to cut off, on the surface, right through the model, or filled up to the nearest creases.
 - **Outline:** click points around an area. The line can follow creases and folds.
 - **Printer:** pick your printer or type its size, and get the fewest cuts that fit. Tiny tips stay on their neighbor where there is room.
-- **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves them apart to look inside.
+- **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves the parts away from each other.
+- **See through:** turns the parts to glass so the keys inside them show, before and after the cut.
+- **Section:** opens the model along X, Y or Z to look at a cross section. It starts at a key, and a slider moves it. Only the view changes, never the model.
 
 ### Keys
 
@@ -60,6 +62,20 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Exports** one 3MF with every part, separate STL files, or STLs in a ZIP.
 
 ## Screenshots
+
+<details>
+<summary>Cross section through the neck and its peg</summary>
+
+<img src="docs/images/section.png" alt="The sample dragon opened down the middle: hatched cut faces for head and body, and the amber peg that joins them at the neck">
+
+</details>
+
+<details>
+<summary>Parts moved apart</summary>
+
+<img src="docs/images/apart.png" alt="The sample dragon's head and wings moved away from the body, each in its own color, with a peg on the neck">
+
+</details>
 
 <details>
 <summary>Plane cut with dowels, light theme</summary>

@@ -23,6 +23,8 @@ pub struct Part {
     pub visible: bool,
     /// A loose dowel rather than a piece of the model.
     pub pin: bool,
+    /// The keys at this part's faces, to show when looking inside. Already part of the mesh.
+    pub keys: Vec<Arc<TriMesh>>,
 }
 
 impl Part {
@@ -39,6 +41,7 @@ impl Part {
             spread: DVec3::ZERO,
             visible: true,
             pin: false,
+            keys: vec![],
         }
     }
     pub fn mesh(&self) -> &TriMesh {
@@ -48,6 +51,20 @@ impl Part {
 
 pub fn bounds<'a>(parts: impl IntoIterator<Item = &'a Part>) -> Aabb {
     parts.into_iter().fold(Aabb::EMPTY, |b, p| b.union(p.bounds))
+}
+
+/// Hands each key to the part it sits in or nearest to.
+fn share_keys(keys: &[Arc<TriMesh>], parts: &mut [Part]) {
+    for k in keys {
+        let c = k.bounds().center();
+        let far = |p: &Part| match p.surf.tree.winding(p.mesh(), c) {
+            0 => p.surf.tree.nearest(p.mesh(), c).map_or(f64::INFINITY, |h| h.p.distance(c)),
+            _ => 0.0,
+        };
+        if let Some(p) = parts.iter_mut().filter(|p| !p.pin).min_by(|a, b| far(a).total_cmp(&far(b))) {
+            p.keys.push(k.clone());
+        }
+    }
 }
 
 /// What to cut, ready for the preview.
@@ -142,6 +159,14 @@ pub fn finish(from: &Part, plan: &Plan) -> (Vec<Part>, Vec<String>) {
         })
         .collect();
     debug_assert_eq!(out.len(), n);
+    share_keys(&from.keys, &mut out);
+    if b.keyed {
+        for j in plan.joints.iter().filter(|j| j.problem.is_none()) {
+            let f = &plan.pieces.faces[j.face];
+            let own = if plan.settings.swap { f.b } else { f.a };
+            out[own].keys.push(Arc::new(joints::preview(f, j, &plan.settings)));
+        }
+    }
     // Dowels stand in a row beside the model.
     let mut x = from.bounds.max.x + 10.0;
     for (i, mut m) in b.pins.into_iter().enumerate() {
@@ -263,6 +288,7 @@ pub fn unite(p: &Part) -> Done {
         Ok(m) => {
             let mut q = Part::new(p.name.clone(), p.color, m);
             q.spread = p.spread;
+            q.keys = p.keys.clone();
             Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "Shells merged into one solid.", was_cut: false }
         }
         Err(e) => Done::Failed(e),
@@ -276,7 +302,7 @@ pub fn separate(p: &Part) -> Done {
     }
     let mid = p.bounds.center();
     let size = p.bounds.size().length();
-    let parts = l
+    let mut parts: Vec<Part> = l
         .into_iter()
         .enumerate()
         .map(|(i, m)| {
@@ -285,6 +311,7 @@ pub fn separate(p: &Part) -> Done {
             q
         })
         .collect();
+    share_keys(&p.keys, &mut parts);
     Done::Replaced { id: p.id, parts, warnings: vec![], what: "Loose pieces separated.", was_cut: true }
 }
 
@@ -292,6 +319,7 @@ pub fn transform(p: &Part, m: DAffine3) -> Done {
     let mut q = Part::new(p.name.clone(), p.color, p.mesh().transformed(&m));
     q.spread = m.transform_vector3(p.spread).normalize_or_zero() * p.spread.length();
     q.pin = p.pin;
+    q.keys = p.keys.iter().map(|k| Arc::new(k.transformed(&m))).collect();
     Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "", was_cut: false }
 }
 
@@ -382,4 +410,34 @@ impl Previewer {
 pub fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .map_err(|_| "Something went wrong with this shape. Nothing was changed. Try moving the cut a little.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keymaster_core::mesh::box_mesh;
+
+    /// Keys stay with the part they are in through cuts, turns and later cuts.
+    #[test]
+    fn parts_remember_their_keys() {
+        let from = Part::new("box".into(), 0, box_mesh(DVec3::ZERO, DVec3::new(30.0, 30.0, 80.0)));
+        let cut = |p: &Part, z: f64| {
+            let spec = Spec::Plane { o: DVec3::new(0.0, 0.0, z), n: DVec3::Z, only: None };
+            finish(p, &plan(&p.surf, &spec, &Settings::default()).unwrap()).0
+        };
+        let parts = cut(&from, 40.0);
+        let owner = parts.iter().find(|p| !p.keys.is_empty()).expect("a part with a key");
+        assert_eq!(parts.iter().filter(|p| !p.keys.is_empty()).count(), 1);
+        for k in &owner.keys {
+            let (k, p) = (k.bounds(), owner.bounds);
+            assert!(k.min.cmpge(p.min - 1e-3).all() && k.max.cmple(p.max + 1e-3).all(), "the key is part of its owner");
+        }
+        let n = owner.keys.len();
+        let Done::Replaced { parts: turned, .. } = transform(owner, DAffine3::from_translation(DVec3::X * 5.0)) else { panic!() };
+        assert!((turned[0].keys[0].bounds().center().x - owner.keys[0].bounds().center().x - 5.0).abs() < 1e-6);
+        let z = owner.keys[0].bounds().center().z;
+        let again = cut(owner, if z > 40.0 { 20.0 } else { 60.0 });
+        assert!(again.iter().map(|p| p.keys.len()).sum::<usize>() > n, "old and new keys are all kept");
+        assert!(again.iter().all(|p| p.mesh().health().closed() && p.mesh().volume() > 0.0));
+    }
 }

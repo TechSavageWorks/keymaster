@@ -178,6 +178,24 @@ pub enum Dialog {
     Quit,
 }
 
+/// A cut through the picture only, along one axis. The models don't change.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Section {
+    pub axis: usize,
+    /// Place along the axis.
+    pub at: f64,
+    /// Hide the lower side instead of the upper one.
+    pub flip: bool,
+}
+
+impl Section {
+    /// Normal toward the hidden side, and distance.
+    pub fn plane(&self) -> (DVec3, f64) {
+        let s = if self.flip { -1.0 } else { 1.0 };
+        (DVec3::AXES[self.axis] * s, self.at * s)
+    }
+}
+
 pub struct Ready {
     pub plan: Plan,
     /// Graphics for the pieces and the keys, made when first drawn.
@@ -209,6 +227,8 @@ pub struct App {
     /// Cuts for the printer tool, along each axis.
     pub grid: [usize; 3],
     pub spread: f64,
+    pub see_through: bool,
+    pub section: Option<Section>,
 
     previewer: Previewer,
     ticket: u64,
@@ -258,6 +278,8 @@ impl App {
             paint: None,
             grid: [0; 3],
             spread: 0.0,
+            see_through: false,
+            section: None,
             previewer: Previewer::new(move || wake.request_repaint()),
             ticket: 0,
             answered: 0,
@@ -353,12 +375,16 @@ impl App {
                 }
                 Done::Replaced { id, parts, warnings, what, was_cut } => {
                     self.remember();
+                    let mut parts = parts;
                     let biggest = parts
                         .iter()
                         .filter(|p| !p.pin)
                         .max_by(|a, b| a.mesh().volume().total_cmp(&b.mesh().volume()))
                         .map(|p| p.id);
                     if let Some(at) = self.parts.iter().position(|p| p.id == id) {
+                        let detail: Vec<usize> = parts.iter().filter(|p| !p.pin).map(|p| p.mesh().t.len()).collect();
+                        let colors = self.piece_colors(&self.parts[at], &detail);
+                        parts.iter_mut().filter(|p| !p.pin).zip(colors).for_each(|(p, c)| p.color = c);
                         let n = parts.iter().filter(|p| !p.pin).count();
                         self.parts.splice(at..=at, parts);
                         if was_cut {
@@ -538,7 +564,11 @@ impl App {
     }
 
     fn trim_gpu(&mut self) {
-        let live: Vec<usize> = self.parts.iter().map(|p| Arc::as_ptr(&p.surf) as usize).collect();
+        let live: Vec<usize> = self
+            .parts
+            .iter()
+            .flat_map(|p| p.keys.iter().map(|k| Arc::as_ptr(k) as usize).chain([Arc::as_ptr(&p.surf) as usize]))
+            .collect();
         self.gpu.retain(|k, _| live.contains(k));
     }
 
@@ -671,6 +701,24 @@ impl App {
             let (parts, warnings) = model::finish(&part, &r.plan);
             Done::Replaced { id, parts, warnings, what: "", was_cut: true }
         });
+    }
+
+    /// Colors for the pieces of a part: the most detailed keeps the part's own, the others get
+    /// ones nothing else has, as long as there are any.
+    pub fn piece_colors(&self, from: &Part, detail: &[usize]) -> Vec<usize> {
+        let n = crate::theme::PARTS.len();
+        let main = (0..detail.len()).rev().max_by_key(|&i| detail[i]);
+        let mut used: Vec<usize> = self.parts.iter().map(|p| p.color % n).collect();
+        (0..detail.len())
+            .map(|i| {
+                if Some(i) == main {
+                    return from.color;
+                }
+                let next = (1..n).map(|k| (from.color + k) % n).min_by_key(|c| used.iter().filter(|u| *u == c).count()).unwrap_or(0);
+                used.push(next);
+                next
+            })
+            .collect()
     }
 
     // ---- Files

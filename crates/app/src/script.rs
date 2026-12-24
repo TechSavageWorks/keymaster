@@ -125,13 +125,25 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             let id = a.parts.get(n(1) as usize).map(|p| p.id);
             a.select(id);
         }
+        "name" => {
+            let i = a.parts.iter().position(|p| Some(p.id) == a.selected);
+            i.into_iter().for_each(|i| a.parts[i].name = rest.clone());
+        }
         "spread" => a.spread = n(1),
+        "inside" => a.see_through = n(1) > 0.0,
+        // Axis, then where along it (left out: through a key), then 1 to hide the lower side.
+        "section" => {
+            a.section = "xyz".find(w.get(1).copied().unwrap_or("-")).map(|axis| {
+                let s = a.section_on(axis, n(3) > 0.0);
+                if w.len() > 2 { crate::app::Section { at: n(2), ..s } } else { s }
+            })
+        }
         "look" => {
             a.cam.yaw = n(1);
             a.cam.pitch = n(2);
         }
         "frame" => {
-            let b = crate::model::bounds(&a.parts);
+            let b = a.shown_box();
             a.cam.frame(b, true);
             if n(1) > 0.0 {
                 a.cam.dist /= n(1);

@@ -2,8 +2,13 @@
 frame
 tool limb
 limb 0 -200 104 0 1 0
+inside 1
+section x
+shot dist/inside.png
 cut
 undo
+inside 0
+section -
 tool paint
 brush 14
 stroke

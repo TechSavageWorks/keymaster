@@ -22,6 +22,7 @@
   .go small, footer { color:var(--muted); font-size:14px }
   a { color:var(--link) }
   img.shot { width:100%; height:auto; display:block; margin:40px 0; border:1px solid var(--line); border-radius:12px }
+  .pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:16px; margin-top:-16px }
   ul { list-style:none; margin:0; padding:0; display:grid; grid-template-columns:repeat(auto-fit,minmax(270px,1fr)); gap:24px 32px }
   li b { display:block; margin-bottom:2px }
   li { color:var(--muted) } li b { color:var(--text) }
@@ -37,11 +38,16 @@
     <a class="btn" href="https://github.com/TechSavageWorks/keymaster/releases/latest/download/Keymaster.exe">Download for Windows</a>
     <small>Windows 10 or 11, 64-bit. One signed file, nothing to install.</small>
   </div>
-  <img class="shot" src="docs/images/hero.png" width="1360" height="900" alt="Keymaster with a sample dragon: the head lifted off at the neck, with an amber peg between the two parts">
+  <img class="shot" src="docs/images/hero.png" width="1360" height="900" alt="Keymaster with a sample dragon cut into head, wings and body. The parts are see-through, with the amber pegs showing inside">
+  <div class="pair">
+    <img class="shot" src="docs/images/section.png" width="1360" height="900" loading="lazy" alt="A cross section of the dragon, with the amber peg that joins head and body">
+    <img class="shot" src="docs/images/apart.png" width="1360" height="900" loading="lazy" alt="The dragon's head and wings moved apart from the body, each in its own color">
+  </div>
   <ul>
     <li><b>Click a limb to cut it</b>Keymaster finds the straightest way across a wrist, neck or ankle.</li>
     <li><b>Paint or outline a seam</b>The cut follows the line you draw, curved or flat.</li>
     <li><b>Keys sized for you</b>Each one is checked so it won't break through the surface.</li>
+    <li><b>Look inside</b>See the keys through the parts, or open a cross section anywhere.</li>
     <li><b>Fit any printer</b>Big models are cut into keyed blocks for your build volume.</li>
     <li><b>Sealed parts</b>Holes and inside-out surfaces are repaired as a model opens.</li>
     <li><b>Private</b>Your models stay on your computer.</li>

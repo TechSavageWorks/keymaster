@@ -24,7 +24,7 @@ mod rayon_lite {
 
 const SAMPLES: u32 = 4;
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -34,6 +34,8 @@ struct FrameData {
     right: [f32; 4],
     up: [f32; 4],
     view: [f32; 4],
+    cut: [f32; 4],
+    mid: [f32; 4],
 }
 
 #[repr(C)]
@@ -82,12 +84,21 @@ pub struct GpuMesh {
 pub struct Item<'a> {
     pub mesh: &'a GpuMesh,
     pub offset: DVec3,
-    /// Alpha under one draws it see-through, after everything solid.
     pub color: [f32; 4],
     /// Color of painted triangles; also the highlight color.
     pub paint: [f32; 4],
     /// How strongly the whole mesh takes the highlight color, 0 to 1.
     pub glow: f32,
+    pub kind: ItemKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ItemKind {
+    Part,
+    /// A key, which stays solid when parts are see-through.
+    Key,
+    /// A key already built into a part: only shown when looking inside.
+    Inner,
 }
 
 pub struct View {
@@ -98,6 +109,11 @@ pub struct View {
     pub size: [u32; 2],
     pub scale: f32,
     pub sky: [[f32; 4]; 2],
+    pub see_through: bool,
+    /// Hides everything beyond a plane, given by its normal and distance.
+    pub cut: Option<(DVec3, f64)>,
+    /// Middle and half size of everything shown.
+    pub mid: (DVec3, f64),
 }
 
 struct Target {
@@ -111,7 +127,13 @@ struct Target {
 pub struct Renderer {
     rs: RenderState,
     solid: wgpu::RenderPipeline,
-    clear: wgpu::RenderPipeline,
+    glass: wgpu::RenderPipeline,
+    lamp: wgpu::RenderPipeline,
+    /// Marks the nearest skin, so see-through parts don't show every fold behind it.
+    skin: wgpu::RenderPipeline,
+    /// Counts the way in and out of a solid; what is left over is inside at the cut.
+    count: wgpu::RenderPipeline,
+    cap: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
     ghost_line: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
@@ -165,7 +187,7 @@ impl Renderer {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32],
         };
-        let make = |vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>], strip: bool, write: bool, cmp: wgpu::CompareFunction| {
+        let make = |vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>], strip: bool, write: bool, cmp: wgpu::CompareFunction, stencil: wgpu::StencilState| {
             d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(vs),
                 layout: Some(&both),
@@ -183,7 +205,7 @@ impl Renderer {
                     format: DEPTH,
                     depth_write_enabled: Some(write),
                     depth_compare: Some(cmp),
-                    stencil: Default::default(),
+                    stencil,
                     bias: Default::default(),
                 }),
                 multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
@@ -194,14 +216,20 @@ impl Renderer {
                     targets: &[Some(wgpu::ColorTargetState {
                         format: COLOR,
                         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: if fs == "mark_fs" { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
                     })],
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
-        use wgpu::CompareFunction::{Always, Greater, LessEqual};
+        use wgpu::CompareFunction::{Always, Greater, LessEqual, NotEqual};
+        use wgpu::StencilOperation::{DecrementWrap, IncrementWrap, Keep, Zero};
+        let off = wgpu::StencilState::default;
+        let sides = |front: wgpu::StencilFaceState, back| wgpu::StencilState { front, back, read_mask: 0xff, write_mask: 0xff };
+        let tally = |pass_op| wgpu::StencilFaceState { compare: Always, fail_op: Keep, depth_fail_op: Keep, pass_op };
+        // Drawing the cap also clears the count for the next part.
+        let used = wgpu::StencilFaceState { compare: NotEqual, fail_op: Keep, depth_fail_op: Zero, pass_op: Zero };
         let frame = d.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: std::mem::size_of::<FrameData>() as u64,
@@ -215,11 +243,15 @@ impl Renderer {
         });
         let mesh_bufs = [Some(corner), Some(paint)];
         Renderer {
-            solid: make("mesh_vs", "mesh_fs", &mesh_bufs, false, true, LessEqual),
-            clear: make("mesh_vs", "mesh_fs", &mesh_bufs, false, false, LessEqual),
-            line: make("line_vs", "line_fs", &[Some(seg.clone())], true, false, LessEqual),
-            ghost_line: make("line_vs", "ghost_fs", &[Some(seg)], true, false, Greater),
-            sky: make("sky_vs", "sky_fs", &[], false, false, Always),
+            solid: make("mesh_vs", "mesh_fs", &mesh_bufs, false, true, LessEqual, off()),
+            glass: make("mesh_vs", "glass_fs", &mesh_bufs, false, false, LessEqual, off()),
+            lamp: make("mesh_vs", "lamp_fs", &mesh_bufs, false, false, Greater, off()),
+            skin: make("mesh_vs", "mark_fs", &mesh_bufs, false, true, LessEqual, off()),
+            count: make("mesh_vs", "mark_fs", &mesh_bufs, false, false, Always, sides(tally(DecrementWrap), tally(IncrementWrap))),
+            cap: make("cap_vs", "cap_fs", &[], true, true, LessEqual, sides(used, used)),
+            line: make("line_vs", "line_fs", &[Some(seg.clone())], true, false, LessEqual, off()),
+            ghost_line: make("line_vs", "ghost_fs", &[Some(seg)], true, false, Greater, off()),
+            sky: make("sky_vs", "sky_fs", &[], false, false, Always, off()),
             stride: d.limits().min_uniform_buffer_offset_alignment.max(std::mem::size_of::<ItemData>() as u32),
             rs: rs.clone(),
             frame,
@@ -347,6 +379,8 @@ impl Renderer {
             right: ext(v.right),
             up: ext(v.up),
             view: [v.size[0] as f32, v.size[1] as f32, v.scale, 0.0],
+            cut: v.cut.map_or([0.0, 0.0, 0.0, 1.0], |(n, d)| [n.x as f32, n.y as f32, n.z as f32, d as f32]),
+            mid: [v.mid.0.x as f32, v.mid.0.y as f32, v.mid.0.z as f32, v.mid.1 as f32],
         }));
         let mut raw = vec![0u8; self.stride as usize * (items.len() + 1)];
         let data = std::iter::once(ItemData { move_by: [0.0; 4], color: v.sky[0], paint: v.sky[1], look: [0.0; 4] })
@@ -354,7 +388,11 @@ impl Renderer {
                 move_by: ext(i.offset),
                 color: i.color,
                 paint: i.paint,
-                look: [i.glow, 0.0, 0.0, 0.0],
+                look: match i.kind {
+                    ItemKind::Part => [i.glow, 0.0, 1.0, 1.0 - v.sky[0][1]],
+                    // A key shares its skin with the part it belongs to; this puts it in front.
+                    _ => [i.glow, 1e-5, 0.0, 0.0],
+                },
             }));
         for (k, i) in data.enumerate() {
             let at = k * self.stride as usize;
@@ -403,7 +441,7 @@ impl Renderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
-                    stencil_ops: None,
+                    stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
                 }),
                 ..Default::default()
             });
@@ -411,24 +449,48 @@ impl Renderer {
             p.set_bind_group(1, &group, &[0]);
             p.set_pipeline(&self.sky);
             p.draw(0..3, 0..1);
-            for see_through in [false, true] {
-                if see_through {
-                    p.set_bind_group(1, &group, &[0]);
-                    // Seams also show faintly through the model.
-                    for (l, pipe) in [(&lines, &self.line), (&seams, &self.ghost_line), (&seams, &self.line)] {
-                        if let Some((b, n)) = l {
-                            p.set_vertex_buffer(0, b.slice(..));
-                            p.set_pipeline(pipe);
-                            p.draw(0..4, 0..*n);
-                        }
+            let mesh = |p: &mut wgpu::RenderPass, k: usize, i: &Item| {
+                p.set_bind_group(1, &group, &[(k as u32 + 1) * self.stride]);
+                p.set_vertex_buffer(0, i.mesh.corners.slice(..));
+                p.set_vertex_buffer(1, i.mesh.paint.slice(..));
+                p.draw(0..i.mesh.count, 0..1);
+            };
+            let some = |want: &[ItemKind]| -> Vec<(usize, &Item)> {
+                items.iter().enumerate().filter(|(_, i)| i.mesh.count > 0 && want.contains(&i.kind)).collect()
+            };
+            use ItemKind::{Inner, Key, Part};
+            p.set_pipeline(&self.solid);
+            for (k, i) in some(if v.see_through { &[Key, Inner] } else { &[Part, Key] }) {
+                mesh(&mut p, k, i);
+            }
+            if v.cut.is_some() {
+                // Keys go last, over the parts they sit in.
+                for (k, i) in some(&[Part]).into_iter().chain(some(&[Key, Inner])) {
+                    p.set_pipeline(&self.count);
+                    mesh(&mut p, k, i);
+                    p.set_pipeline(&self.cap);
+                    p.draw(0..4, 0..1);
+                }
+            }
+            p.set_bind_group(1, &group, &[0]);
+            // Seams also show faintly through the model.
+            for (l, pipe) in [(&lines, &self.line), (&seams, &self.ghost_line), (&seams, &self.line)] {
+                if let Some((b, n)) = l {
+                    p.set_vertex_buffer(0, b.slice(..));
+                    p.set_pipeline(pipe);
+                    p.draw(0..4, 0..*n);
+                }
+            }
+            if v.see_through {
+                for pipe in [&self.skin, &self.glass] {
+                    p.set_pipeline(pipe);
+                    for (k, i) in some(&[Part]) {
+                        mesh(&mut p, k, i);
                     }
                 }
-                p.set_pipeline(if see_through { &self.clear } else { &self.solid });
-                for (k, i) in items.iter().enumerate().filter(|(_, i)| (i.color[3] < 1.0) == see_through && i.mesh.count > 0) {
-                    p.set_bind_group(1, &group, &[(k as u32 + 1) * self.stride]);
-                    p.set_vertex_buffer(0, i.mesh.corners.slice(..));
-                    p.set_vertex_buffer(1, i.mesh.paint.slice(..));
-                    p.draw(0..i.mesh.count, 0..1);
+                p.set_pipeline(&self.lamp);
+                for (k, i) in some(&[Key, Inner]) {
+                    mesh(&mut p, k, i);
                 }
             }
         }
