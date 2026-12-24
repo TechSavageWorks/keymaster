@@ -6,6 +6,7 @@ use keymaster_core::joints::{self, Joint, Settings};
 use keymaster_core::mesh::{Aabb, TriMesh};
 use keymaster_core::repair;
 use keymaster_core::select::Surface;
+use keymaster_core::solid::Seam;
 use keymaster_core::{io, solid};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -23,6 +24,8 @@ pub struct Part {
     pub visible: bool,
     /// A loose dowel rather than a piece of the model.
     pub pin: bool,
+    /// Cuts this part came from, so it can be combined with the others again.
+    pub seams: Vec<Arc<Seam>>,
 }
 
 impl Part {
@@ -30,15 +33,19 @@ impl Part {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let bounds = m.bounds();
+        let surf = Arc::new(Surface::new(m));
+        // Worked out here, on a background thread, rather than at the first click.
+        surf.shells();
         Part {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             name,
             color,
-            surf: Arc::new(Surface::new(m)),
+            surf,
             bounds,
             spread: DVec3::ZERO,
             visible: true,
             pin: false,
+            seams: vec![],
         }
     }
     pub fn mesh(&self) -> &TriMesh {
@@ -56,7 +63,7 @@ pub enum Spec {
     Plane {
         o: DVec3,
         n: DVec3,
-        /// Only the ring nearest this point.
+        /// Only the cross section nearest this point.
         only: Option<DVec3>,
     },
     Painted {
@@ -76,23 +83,17 @@ pub struct Plan {
 }
 
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
-    let nearest = |rings: &[cut::Ring], p: DVec3| {
-        (0..rings.len()).min_by(|&a, &b| {
-            let d = |i: usize| rings[i].p.iter().map(|q| q.distance_squared(p)).fold(f64::INFINITY, f64::min);
-            d(a).total_cmp(&d(b))
-        })
-    };
     let (field, only, flat) = match spec {
-        Spec::Plane { o, n, only } => (cut::plane_field(&s.m, *o, *n), *only, true),
+        Spec::Plane { o, n, only } => (cut::plane_field(&s.m, *o, *n), only.map(|p| (*o, *n, p)), true),
         Spec::Painted { mask, smooth, flat } => {
             let f = s.seam_field(mask, *smooth);
-            if *flat {
+            // Whole shells painted leave no seam to lay a plane through.
+            let r = if *flat { cut::rings(&s.m, &s.nb, &f) } else { vec![] };
+            if let Some(r) = r.first() {
                 // Lay a plane through the longest seam.
-                let r = cut::rings(&s.m, &s.nb, &f);
-                let r = r.first().ok_or("Paint the area you want to cut off.")?;
                 let c = r.p.iter().sum::<DVec3>() / r.p.len() as f64;
                 let n = -keymaster_core::cap::loop_normal(&r.p).normalize_or(DVec3::Z);
-                (cut::plane_field(&s.m, c, n), Some(r.p[0]), true)
+                (cut::plane_field(&s.m, c, n), Some((c, n, r.p[0])), true)
             } else {
                 (f, None, false)
             }
@@ -100,7 +101,7 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
     };
     let rings = cut::rings(&s.m, &s.nb, &field);
     let chosen: Option<Vec<usize>> = match only {
-        Some(p) => Some(nearest(&rings, p).into_iter().collect()),
+        Some((o, n, p)) => Some(cut::rings_at(&s.m, &rings, o, n, p)),
         // Crumbs where the brush just missed a triangle aren't seams.
         None if !flat => {
             let long = rings.first().map_or(0.0, |r| r.length);
@@ -108,17 +109,19 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
         }
         None => None,
     };
-    if rings.is_empty() {
-        return Err(match spec {
-            Spec::Plane { .. } => "The cut doesn't touch this part.".into(),
-            _ => "Paint the area you want to cut off.".into(),
-        });
-    }
+    let reach = match (only, spec) {
+        (Some(_), _) => cut::Reach::Here,
+        (None, Spec::Painted { .. }) => cut::Reach::Painted,
+        _ => cut::Reach::Everywhere,
+    };
     let shown = match &chosen {
         Some(c) => c.iter().map(|&i| rings[i].p.clone()).collect(),
         None => rings.iter().map(|r| r.p.clone()).collect(),
     };
-    let pieces = cut::cut(&s.m, &s.nb, &field, chosen.as_deref(), flat).map_err(|e| e.to_string())?;
+    let pieces = cut::cut_shells(&s.m, &s.nb, s.shells(), &field, chosen.as_deref(), flat, reach).map_err(|e| match (e, spec) {
+        (cut::CutError::Misses, Spec::Painted { .. }) => "Paint the area you want to cut off.".into(),
+        _ => e.to_string(),
+    })?;
     let total: f64 = s.m.volume();
     if pieces.parts.iter().any(|p| p.volume() < total * 1e-7) {
         return Err("The painted area is flat, so there is nothing to cut off. Paint around the whole part, or use a flat cut.".into());
@@ -131,6 +134,8 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
 pub fn finish(from: &Part, plan: &Plan) -> (Vec<Part>, Vec<String>) {
     let b = joints::build(&plan.pieces, &plan.joints, &plan.settings);
     let n = b.parts.len();
+    let mut seams = from.seams.clone();
+    seams.extend(b.seams.into_iter().map(Arc::new));
     let mut out: Vec<Part> = b
         .parts
         .into_iter()
@@ -138,6 +143,7 @@ pub fn finish(from: &Part, plan: &Plan) -> (Vec<Part>, Vec<String>) {
         .map(|(i, m)| {
             let mut p = Part::new(format!("{} {}", from.name, i + 1), if i == 0 { from.color } else { from.color + i }, m);
             p.spread = from.spread + plan_spread(&plan.pieces, i);
+            p.seams = seams.clone();
             p
         })
         .collect();
@@ -179,7 +185,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings) 
                 continue;
             }
             let s = &p.surf;
-            match cut::cut_but_tips(&s.m, &s.nb, o, n, tiny, spare.dot(n.abs())) {
+            match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
                     let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![] };
@@ -226,6 +232,8 @@ pub enum Done {
     Loaded { parts: Vec<Part>, notes: Vec<String>, errors: Vec<String> },
     /// The listed part becomes these.
     Replaced { id: u64, parts: Vec<Part>, warnings: Vec<String>, what: &'static str, was_cut: bool },
+    /// The listed parts become one.
+    Combined { ids: Vec<u64>, part: Box<Part>, note: String },
     Saved(Result<PathBuf, String>),
     Failed(String),
     Update(Box<crate::update::State>),
@@ -263,10 +271,57 @@ pub fn unite(p: &Part) -> Done {
         Ok(m) => {
             let mut q = Part::new(p.name.clone(), p.color, m);
             q.spread = p.spread;
+            q.seams = p.seams.clone();
             Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "Shells merged into one solid.", was_cut: false }
         }
         Err(e) => Done::Failed(e),
     }
+}
+
+/// Words all the names begin with, or else the first name: "Robot 1" and "Robot 2" are
+/// "Robot" again.
+fn shared_name(parts: &[Part]) -> String {
+    let mut same: Vec<&str> = parts[0].name.split(' ').collect();
+    for p in &parts[1..] {
+        let n = same.iter().zip(p.name.split(' ')).take_while(|(a, b)| **a == *b).count();
+        same.truncate(n);
+    }
+    if same.is_empty() { parts[0].name.clone() } else { same.join(" ") }
+}
+
+/// Makes one part of several, with the color of the largest.
+pub fn combine(mut parts: Vec<Part>) -> Done {
+    let ids: Vec<u64> = parts.iter().map(|p| p.id).collect();
+    parts.sort_by(|a, b| b.mesh().volume().total_cmp(&a.mesh().volume()));
+    let mut seams: Vec<Arc<Seam>> = Vec::new();
+    for s in parts.iter().flat_map(|p| &p.seams) {
+        if !seams.iter().any(|t| Arc::ptr_eq(s, t)) {
+            seams.push(s.clone());
+        }
+    }
+    let meshes: Vec<&TriMesh> = parts.iter().map(|p| p.mesh()).collect();
+    let sum: f64 = meshes.iter().map(|m| m.volume()).sum();
+    let all = bounds(&parts);
+    let solid = solid::rejoin(&meshes, &seams.iter().map(|s| s.as_ref()).collect::<Vec<_>>());
+    // Overlaps count once in the result, so its reach tells more than its volume.
+    let kept = |m: &TriMesh| {
+        let b = m.bounds();
+        (b.min - all.min).abs().max((b.max - all.max).abs()).max_element() < 0.01
+    };
+    let n = parts.len();
+    let (m, note) = match solid.ok().filter(kept) {
+        Some(m) => (m, format!("Combined {n} parts into one.")),
+        // Still one part to cut and export, even where the shapes can't be melted together.
+        None => {
+            let mut m = TriMesh::default();
+            meshes.iter().for_each(|o| m.append(o));
+            (m, format!("Combined {n} parts into one. Their surfaces couldn't be joined, so they stay separate shells inside it."))
+        }
+    };
+    let mut q = Part::new(shared_name(&parts), parts[0].color, m);
+    q.spread = parts.iter().map(|p| p.spread * (p.mesh().volume() / sum)).sum();
+    q.seams = seams;
+    Done::Combined { ids, part: Box::new(q), note }
 }
 
 pub fn separate(p: &Part) -> Done {
@@ -282,6 +337,7 @@ pub fn separate(p: &Part) -> Done {
         .map(|(i, m)| {
             let mut q = Part::new(format!("{} {}", p.name, i + 1), p.color + i, m);
             q.spread = p.spread + (q.bounds.center() - mid) / size;
+            q.seams = p.seams.clone();
             q
         })
         .collect();
@@ -292,6 +348,11 @@ pub fn transform(p: &Part, m: DAffine3) -> Done {
     let mut q = Part::new(p.name.clone(), p.color, p.mesh().transformed(&m));
     q.spread = m.transform_vector3(p.spread).normalize_or_zero() * p.spread.length();
     q.pin = p.pin;
+    q.seams = p
+        .seams
+        .iter()
+        .map(|s| Arc::new(Seam { keys: s.keys.iter().map(|k| k.transformed(&m)).collect(), bridge: s.bridge.transformed(&m) }))
+        .collect();
     Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "", was_cut: false }
 }
 
@@ -382,4 +443,41 @@ impl Previewer {
 pub fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .map_err(|_| "Something went wrong with this shape. Nothing was changed. Try moving the cut a little.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keymaster_core::mesh::box_mesh;
+
+    #[test]
+    fn a_cut_can_be_combined_again() {
+        let whole = Part::new("Robot".into(), 3, box_mesh(DVec3::splat(-20.0), DVec3::splat(20.0)));
+        let k = Settings::default();
+        let cut = |p: &Part, o: DVec3, n: DVec3| {
+            finish(p, &plan(&p.surf, &Spec::Plane { o, n, only: None }, &k).unwrap()).0
+        };
+        let mut parts = cut(&whole, DVec3::Z * 3.0, DVec3::Z);
+        let low = parts.pop().unwrap();
+        parts.extend(cut(&low, DVec3::X * 2.0, DVec3::X));
+        assert_eq!(parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Robot 1", "Robot 2 1", "Robot 2 2"]);
+        let Done::Combined { ids, part, .. } = combine(parts) else { panic!("not combined") };
+        assert_eq!((ids.len(), part.name.as_str()), (3, "Robot"));
+        assert!(part.mesh().health().closed());
+        assert!((part.mesh().volume() - 64000.0).abs() < 0.1, "{}", part.mesh().volume());
+        assert_eq!(part.surf.shells().count, 1);
+    }
+
+    #[test]
+    fn painting_a_whole_shell_takes_it_off() {
+        let mut m = box_mesh(DVec3::ZERO, DVec3::splat(10.0));
+        m.append(&box_mesh(DVec3::new(9.0, 2.0, 2.0), DVec3::new(20.0, 8.0, 8.0)));
+        let s = Arc::new(Surface::new(m));
+        for flat in [false, true] {
+            let spec = |mask| Spec::Painted { mask: Arc::new(mask), smooth: 14, flat };
+            let p = plan(&s, &spec((0..24).map(|t| t >= 12).collect()), &Settings::default()).unwrap();
+            assert_eq!((p.pieces.parts.len(), p.joints.len()), (2, 0));
+            assert!(plan(&s, &spec(vec![true; 24]), &Settings::default()).is_err());
+        }
+    }
 }

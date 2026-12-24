@@ -101,8 +101,8 @@ impl App {
         };
         let split = ready.is_some_and(|r| !r.pieces.is_empty()) && !matches!(self.drag, Drag::Paint { .. });
         for p in self.parts.iter().filter(|p| p.visible) {
-            let on = self.selected == Some(p.id);
-            if on && split {
+            let on = self.is_chosen(p.id);
+            if self.selected == Some(p.id) && split {
                 continue;
             }
             let Some(g) = self.gpu.get(&(Arc::as_ptr(&p.surf) as usize)) else { continue };
@@ -111,7 +111,7 @@ impl App {
                 offset: self.part_offset(p),
                 color: rgba(PARTS[p.color % PARTS.len()]),
                 paint: accent,
-                glow: if on && quiet { 0.10 } else { 0.0 },
+                glow: if on && !self.also.is_empty() { 0.3 } else if on && quiet { 0.10 } else { 0.0 },
             });
         }
         let home = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
@@ -157,7 +157,7 @@ impl App {
                     plane_frame(&b, o, n, self.part_offset(p), pal.accent, &mut seams);
                 }
             }
-            if let Some((o, n)) = self.plane.filter(|_| self.tool.planar() && self.only.is_none() && !split) {
+            if let Some((o, n)) = self.plane.filter(|_| self.tool.planar() && self.also.is_empty() && self.only.is_none() && !split) {
                 plane_frame(&b, o, n, home, pal.accent, &mut lines);
             }
         }
@@ -211,7 +211,7 @@ impl App {
     // ---- Overlay
 
     fn center(&self) -> Option<(DVec3, DVec3)> {
-        let (o, n) = self.plane.filter(|_| self.tool.planar())?;
+        let (o, n) = self.plane.filter(|_| self.tool.planar() && self.also.is_empty())?;
         let p = self.current()?;
         // Handles sit where the plane meets the middle of what is cut.
         let mid = match (&self.ready, self.only) {
@@ -370,7 +370,7 @@ impl App {
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
 
         // Painting starts on the press itself, everything else once the pointer moves.
-        if self.tool == Tool::Paint && self.busy.is_none() && resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) && self.drag == Drag::None {
+        if self.tool == Tool::Paint && self.busy.is_none() && !mods.command && self.also.is_empty() && resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) && self.drag == Drag::None {
             if let Some((o, d)) = self.own_ray(rect, pos) {
                 if self.current().is_some_and(|p| !p.pin && p.surf.pick(o, d).is_some()) && self.part_at(rect, pos).is_some_and(|h| Some(h.0) == self.selected) {
                     self.begin_paint();
@@ -451,7 +451,7 @@ impl App {
             }
         }
         if resp.clicked() && self.busy.is_none() {
-            self.click(rect, pos);
+            self.click(rect, pos, mods.command);
         }
         if resp.double_clicked() && self.tool == Tool::Plane && self.busy.is_none() {
             // Bring the plane to the spot.
@@ -514,7 +514,13 @@ impl App {
         Drag::Orbit
     }
 
-    fn click(&mut self, rect: Rect, p: Pos2) {
+    fn click(&mut self, rect: Rect, p: Pos2, more: bool) {
+        if more {
+            if let Some((id, ..)) = self.part_at(rect, p) {
+                self.choose_also(id);
+            }
+            return;
+        }
         if self.placing_key {
             if let Some((face, at)) = self.on_face(rect, p, None) {
                 self.placing_key = false;
@@ -531,7 +537,7 @@ impl App {
             }
         }
         let Some((id, o, d)) = self.part_at(rect, p) else { return };
-        let same = self.selected == Some(id);
+        let same = self.selected == Some(id) && self.also.is_empty();
         if !same {
             self.select(Some(id));
         }

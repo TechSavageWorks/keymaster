@@ -338,10 +338,10 @@ fn tiny_tips_stay_on_their_neighbor() {
     // A hook whose short end pokes 2 mm through the plane and whose long end goes far past it.
     let v = DVec3::new;
     let m = tube(&[(v(-20., 0., 40.), 4.), (v(-20., 0., 0.), 4.), (v(20., 0., 0.), 4.), (v(20., 0., 12.), 3.)], 24);
-    let nb = m.neighbors();
+    let s = Surface::new(m.clone());
     let (o, n) = (v(0., 0., 10.), DVec3::Z);
     let count = |volume: f64, reach: f64| {
-        let p = cut_but_tips(&m, &nb, o, n, volume, reach).unwrap().unwrap();
+        let p = cut_but_tips(&s, o, n, volume, reach).unwrap().unwrap();
         assert!(p.parts.iter().all(|p| p.health().closed() && p.volume() > 0.0));
         let sum: f64 = p.parts.iter().map(|p| p.volume()).sum();
         assert!((sum - m.volume()).abs() < m.volume() * 1e-6);
@@ -352,5 +352,5 @@ fn tiny_tips_stay_on_their_neighbor() {
     assert_eq!(count(10.0, 5.0), 3, "too big to be a tip");
     // Only a tip above the plane: nothing worth cutting.
     let o = v(0., 0., 39.);
-    assert!(cut_but_tips(&m, &nb, o, n, 200.0, 5.0).unwrap().is_none());
+    assert!(cut_but_tips(&s, o, n, 200.0, 5.0).unwrap().is_none());
 }

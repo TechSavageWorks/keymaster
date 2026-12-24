@@ -40,6 +40,26 @@ impl Aabb {
     pub fn overlaps(&self, o: &Aabb) -> bool {
         self.min.cmple(o.max).all() && o.min.cmple(self.max).all()
     }
+    pub fn grown(&self, by: f64) -> Aabb {
+        Aabb { min: self.min - by, max: self.max + by }
+    }
+    /// The stretch of a segment inside the box.
+    pub fn clip(&self, p: DVec3, q: DVec3) -> Option<(DVec3, DVec3)> {
+        let d = q - p;
+        let (mut lo, mut hi) = (0.0f64, 1.0f64);
+        for k in 0..3 {
+            if d[k] == 0.0 {
+                if p[k] < self.min[k] || p[k] > self.max[k] {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((self.min[k] - p[k]) / d[k], (self.max[k] - p[k]) / d[k]);
+            lo = lo.max(a.min(b));
+            hi = hi.min(a.max(b));
+        }
+        (lo <= hi).then(|| (p + d * lo, p + d * hi))
+    }
     pub fn is_empty(&self) -> bool {
         self.min.x > self.max.x
     }

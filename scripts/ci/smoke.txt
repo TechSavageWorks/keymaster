@@ -3,6 +3,11 @@ frame
 tool limb
 limb 0 -200 104 0 1 0
 cut
+select 0
+also 1
+combine
+list
+undo
 undo
 tool paint
 brush 14

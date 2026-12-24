@@ -1,9 +1,12 @@
 //! Bridge to the boolean kernel (manifold-rust).
 
+use crate::bvh::Bvh;
 use crate::mesh::TriMesh;
 use glam::DVec3;
 use manifold_rust::manifold::Manifold;
 use manifold_rust::types::{BooleanEngine, Error, MeshGL64, OpType};
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 
 fn to_kernel(m: &TriMesh) -> Result<Manifold, String> {
     let gl = MeshGL64 {
@@ -61,6 +64,97 @@ pub fn combine(base: &TriMesh, add: &[TriMesh], cut: &[TriMesh]) -> Result<TriMe
         return Err("A joint could not be built.".into());
     }
     Ok(from_kernel(&m))
+}
+
+/// What it takes to close a cut again: solids that fill the room its keys took, and one a
+/// hair thick that bridges the cut face itself.
+#[derive(Clone, Debug, Default)]
+pub struct Seam {
+    pub keys: Vec<TriMesh>,
+    pub bridge: TriMesh,
+}
+
+/// Half the thickness of a bridge.
+const HAIR: f64 = 1e-3;
+
+/// A lens over a cut face: thin inside, nothing at the rim. The two faces of a cut agree
+/// only up to rounding, so without it a crack with no thickness could stay in the solid.
+pub fn bridge(skin: &TriMesh, n: DVec3) -> TriMesh {
+    let edge = |a: u32, b: u32| (a.min(b), a.max(b));
+    let mut uses: HashMap<(u32, u32), u32> = HashMap::new();
+    for t in &skin.t {
+        (0..3).for_each(|k| *uses.entry(edge(t[k], t[(k + 1) % 3])).or_default() += 1);
+    }
+    let rim: HashSet<u32> = uses.iter().filter(|e| *e.1 == 1).flat_map(|e| [e.0 .0, e.0 .1]).collect();
+    // Every triangle is split round its middle, so nothing but the rim itself has no thickness.
+    let mut v = skin.v.clone();
+    let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut t = Vec::with_capacity(skin.t.len() * 6);
+    for c in &skin.t {
+        let m = v.len() as u32;
+        v.push(c.iter().map(|&k| skin.v[k as usize]).sum::<DVec3>() / 3.0);
+        for k in 0..3 {
+            let (a, b) = (c[k], c[(k + 1) % 3]);
+            if uses[&edge(a, b)] == 1 {
+                t.push([a, b, m]);
+                continue;
+            }
+            let h = *mids.entry(edge(a, b)).or_insert_with(|| {
+                v.push((skin.v[a as usize] + skin.v[b as usize]) * 0.5);
+                v.len() as u32 - 1
+            });
+            t.extend([[a, h, m], [h, b, m]]);
+        }
+    }
+    let below = v.len() as u32;
+    let low = |k: u32| if rim.contains(&k) { k } else { k + below };
+    let under: Vec<[u32; 3]> = t.iter().map(|t| [low(t[0]), low(t[2]), low(t[1])]).collect();
+    let up = |s: f64| {
+        let rim = &rim;
+        move |(k, p): (usize, &DVec3)| if rim.contains(&(k as u32)) { *p } else { *p + n * (HAIR * s) }
+    };
+    let mut all: Vec<DVec3> = v.iter().enumerate().map(up(1.0)).collect();
+    all.extend(v.iter().enumerate().map(up(-1.0)));
+    t.extend(under);
+    TriMesh::from_shared(&all, t)
+}
+
+/// Makes one solid of several parts. Where parts were cut from each other the cut closes
+/// again, keys and all, while hollows that belong to the model stay.
+pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
+    let (first, rest) = parts.split_first().ok_or("Nothing to combine.")?;
+    let trees: Vec<Bvh> = parts.par_iter().map(|m| Bvh::new(m)).collect();
+    // Only seams with a part on both sides have solid all round. Corners can lie on the seam
+    // or the surface, middles of triangles don't. Bridges run across keys, so those count too.
+    let mut fill: Vec<TriMesh> = Vec::new();
+    let mut key_trees: Vec<Bvh> = Vec::new();
+    for bridge in [false, true] {
+        let fits = |k: &TriMesh| {
+            let solid = |p: DVec3| {
+                parts.iter().zip(&trees).any(|(m, t)| t.winding(m, p) > 0)
+                    || fill.iter().zip(&key_trees).any(|(m, t)| t.winding(m, p) > 0)
+            };
+            (0..k.t.len()).into_par_iter().filter(|&i| solid(k.centroid(i))).count() * 20 > k.t.len() * 19
+        };
+        let got: Vec<TriMesh> = seams
+            .iter()
+            .flat_map(|s| if bridge { std::slice::from_ref(&s.bridge) } else { &s.keys[..] })
+            .filter(|k| fits(k))
+            .cloned()
+            .collect();
+        key_trees.extend(got.iter().map(Bvh::new));
+        fill.extend(got);
+    }
+    // They go in before the parts meet. Joining the parts first would leave a film between
+    // the two cut faces, and booleans on a film go wrong.
+    let m = combine(first, &fill, &[])?;
+    let rest: Vec<TriMesh> = rest.iter().map(|m| (*m).clone()).collect();
+    let m = combine(&m, &rest, &[])?;
+    if m.health().closed() && m.volume() > 0.0 {
+        Ok(m)
+    } else {
+        Err("These parts could not be made into one solid.".into())
+    }
 }
 
 /// Merges overlapping shells into one solid with a single outer surface.
