@@ -1,0 +1,180 @@
+//! Runs steps from a text file, for screenshots and for checking a build on a machine nobody
+//! is sitting at: `Keymaster.exe model.stl --script steps.txt`. One step per line.
+
+use crate::app::{App, Dialog, Tool};
+use crate::model::Format;
+use eframe::egui::{ColorImage, ScreenshotCallback, ViewportCommand};
+use keymaster_core::glam::DVec3;
+use std::collections::VecDeque;
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+pub struct Script {
+    steps: VecDeque<String>,
+    log: Option<std::fs::File>,
+    frames: u32,
+    shot: Option<String>,
+    taken: Arc<Mutex<Option<Arc<ColorImage>>>>,
+}
+
+impl Script {
+    pub fn read(p: &Path) -> Script {
+        let text = std::fs::read_to_string(p).unwrap_or_default();
+        Script {
+            steps: text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect(),
+            log: std::fs::File::create(p.with_extension("log")).ok(),
+            frames: 0,
+            shot: None,
+            taken: Arc::default(),
+        }
+    }
+    fn note(&mut self, t: &str) {
+        println!("{t}");
+        if let Some(f) = &mut self.log {
+            let _ = writeln!(f, "{t}");
+            let _ = f.sync_all();
+        }
+    }
+}
+
+pub fn step(a: &mut App) {
+    let Some(mut s) = a.script.take() else { return };
+    a.ctx.request_repaint();
+    let shot = s.taken.lock().ok().and_then(|mut t| t.take());
+    if let (Some(to), Some(img)) = (s.shot.clone(), shot) {
+        s.shot = None;
+        let raw: Vec<u8> = img.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
+        let r = image::save_buffer(&to, &raw, img.resolution()[0] as u32, img.resolution()[1] as u32, image::ColorType::Rgb8);
+        s.note(&format!("shot {to} {r:?}"));
+    }
+    s.frames += 1;
+    // Let work finish and the picture settle between steps.
+    let settled = a.busy.is_none() && !a.checking() && s.shot.is_none() && s.frames > 8;
+    if settled {
+        s.frames = 0;
+        if let Some(l) = s.steps.pop_front() {
+            for n in std::mem::take(&mut a.notes) {
+                s.note(&format!("  message: {}", n.text));
+            }
+            s.note(&format!("> {l}   [checks so far: {}]", a.checks()));
+            run(a, &mut s, &l);
+        }
+    }
+    a.script = Some(s);
+}
+
+fn run(a: &mut App, s: &mut Script, line: &str) {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    let n = |i: usize| w.get(i).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+    let v = |i: usize| DVec3::new(n(i), n(i + 1), n(i + 2));
+    let rest = line.split_once(' ').map_or("", |x| x.1).to_string();
+    match w[0] {
+        "tool" => a.use_tool(match w[1] {
+            "limb" => Tool::Limb,
+            "slice" => Tool::Slice,
+            "paint" => Tool::Paint,
+            "outline" => Tool::Outline,
+            "printer" => Tool::Printer,
+            _ => Tool::Plane,
+        }),
+        // Rays: from a point, along a direction, in model space.
+        "limb" => a.across_limb(v(1), v(4)),
+        "dab" => a.dab(v(1), v(4), false),
+        "stroke" => a.begin_paint(),
+        "preview" => a.preview(),
+        "point" => a.outline_click(v(1), v(4), false),
+        "close" => a.outline_click(DVec3::ZERO, DVec3::X, true),
+        "plane" => {
+            a.plane = Some((v(1), v(4).normalize()));
+            a.only = None;
+            a.preview();
+        }
+        "brush" => a.prefs.brush_size = n(1),
+        "kind" => {
+            a.prefs.kind = n(1) as u8;
+            a.refresh_keys();
+        }
+        "shape" => {
+            a.prefs.shape = n(1) as u8;
+            a.refresh_keys();
+        }
+        "largest" => {
+            a.prefs.largest = n(1);
+            a.refresh_keys();
+        }
+        "bed" => {
+            a.prefs.printer = usize::MAX;
+            a.prefs.bed = v(1).to_array();
+            a.count_grid();
+        }
+        "cut" => {
+            if a.can_cut() {
+                a.cut()
+            } else {
+                let why = match &a.ready {
+                    Some(Err(e)) => e.clone(),
+                    _ => "nothing set up".into(),
+                };
+                s.note(&format!("  cannot cut: {why}"));
+            }
+        }
+        "undo" => a.undo(),
+        "redo" => a.redo(),
+        "select" => {
+            let id = a.parts.get(n(1) as usize).map(|p| p.id);
+            a.select(id);
+        }
+        "spread" => a.spread = n(1),
+        "look" => {
+            a.cam.yaw = n(1);
+            a.cam.pitch = n(2);
+        }
+        "frame" => {
+            let b = crate::model::bounds(&a.parts);
+            a.cam.frame(b, true);
+            if n(1) > 0.0 {
+                a.cam.dist /= n(1);
+            }
+        }
+        "theme" => {
+            a.prefs.theme = if w[1] == "light" { 1 } else { 2 };
+            a.apply_theme();
+        }
+        "help" => a.dialog = Dialog::Help,
+        "about" => a.dialog = Dialog::About,
+        "done" => a.dialog = Dialog::None,
+        "unite" => a.unite(),
+        "separate" => a.separate(),
+        "save" => {
+            let f = match rest.rsplit('.').next() {
+                Some("zip") => Format::Zip,
+                Some("3mf") => Format::ThreeMf,
+                _ => Format::Stl,
+            };
+            a.export_to(a.parts.clone(), f, rest.into());
+        }
+        "list" => {
+            for p in &a.parts {
+                let h = p.mesh().health();
+                let l = format!("  part {}: {} triangles, {:.1} mm3, closed {}", p.name, p.mesh().t.len(), p.mesh().volume(), h.closed());
+                s.note(&l);
+            }
+        }
+        "shot" => {
+            s.shot = Some(rest);
+            let to = s.taken.clone();
+            a.ctx.send_viewport_cmd(ViewportCommand::Screenshot(ScreenshotCallback::new(move |img| {
+                if let Ok(mut t) = to.lock() {
+                    *t = Some(img);
+                }
+            })));
+        }
+        "wait" => s.frames = 0,
+        "quit" => {
+            a.saved = true;
+            a.ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        x => s.note(&format!("  unknown step {x}")),
+    }
+}

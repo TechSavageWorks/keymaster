@@ -1,0 +1,121 @@
+name: Release
+
+# Builds Keymaster.exe, signs it with Azure Artifact Signing and publishes it with SHA256SUMS.
+# Actions > Release > Run workflow, with the version in Cargo.toml. Leave the version empty to
+# build and sign only. An unsigned build is never published, and a release is never replaced.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish, e.g. 2.0.0 (empty = build and sign only)'
+        required: false
+        default: ''
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+# Not secret. The identifiers used to sign in are secrets of the release environment.
+env:
+  SIGN_ENDPOINT: https://eus.codesigning.azure.net
+  SIGN_ACCOUNT: networktoolkit-signing
+  SIGN_PROFILE: jpaull-codesign
+  SIGN_TOOL_VERSION: '0.9.1-beta.25278.1'
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    # The Entra federated credential matches this environment.
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check the version
+        id: ver
+        env:
+          WANTED: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(\d+\.\d+\.\d+)"').Groups[1].Value
+          if (-not $v) { throw 'No version in Cargo.toml' }
+          $publish = [bool]$env:WANTED
+          if ($publish) {
+            if (($env:WANTED.Trim() -replace '^v', '') -ne $v) { throw "Cargo.toml says $v, not $env:WANTED" }
+            if ('${{ github.ref }}' -ne 'refs/heads/main') { throw 'Releases are published from main only' }
+            if (-not (Test-Path "docs/releases/v$v.md")) { throw "Write docs/releases/v$v.md first" }
+            $tags = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name'
+            if ($LASTEXITCODE) { throw 'Could not list the releases' }
+            if ($tags -contains "v$v") { throw "v$v is already published; it is never replaced" }
+          }
+          "version=$v", "publish=$($publish.ToString().ToLower())" | Add-Content $env:GITHUB_OUTPUT
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build
+        run: |
+          cargo build --release --locked -p keymaster
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/Keymaster.exe dist/
+
+      - name: Sign in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: |
+          . scripts/ci/signing.ps1
+          Invoke-Sign (Resolve-Path dist/Keymaster.exe).Path
+
+      - name: Refuse an unsigned file, then write SHA256SUMS
+        run: |
+          $sig = Get-AuthenticodeSignature dist/Keymaster.exe
+          "Signature: $($sig.Status) - $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "Not validly signed: $($sig.StatusMessage)" }
+          $got = (Get-Item dist/Keymaster.exe).VersionInfo.ProductVersion
+          if ($got -notlike '${{ steps.ver.outputs.version }}*') { throw "Keymaster.exe says version $got" }
+          $sum = (Get-FileHash dist/Keymaster.exe -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$pwd/dist/SHA256SUMS", "$sum  Keymaster.exe`n")
+          Get-Content dist/SHA256SUMS
+
+      - name: Run the signed app
+        run: |
+          cargo run --release --locked -p keymaster-core --example sample -- dist/dragon.stl 150 100
+          if ($LASTEXITCODE) { exit 1 }
+          scripts/ci/smoke.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Keymaster-signed
+          path: |
+            dist/Keymaster.exe
+            dist/SHA256SUMS
+
+      - name: Publish
+        if: steps.ver.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.ver.outputs.version }}
+        run: |
+          # A draft first, so a failed upload never leaves a public release without its files.
+          gh release create $env:TAG dist/Keymaster.exe dist/SHA256SUMS --draft --target $env:GITHUB_SHA --title "Keymaster $env:TAG" --notes-file "docs/releases/$env:TAG.md" --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE) { exit 1 }
+          gh release edit $env:TAG --draft=false --latest --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE) { exit 1 }

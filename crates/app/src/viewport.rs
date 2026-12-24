@@ -1,0 +1,724 @@
+//! The 3D view: drawing the scene, the cut plane's handles, and what the mouse does.
+
+use crate::app::{App, BrushKind, Ready, Tool};
+use crate::model::{bounds, plan_spread, Part};
+use crate::render::{rgba, Item, Line, View};
+use crate::theme::{self, PARTS};
+use eframe::egui::*;
+use keymaster_core::glam::{DVec2, DVec3};
+use keymaster_core::mesh::Aabb;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Drag {
+    None,
+    Orbit,
+    Pan,
+    Paint { erase: bool },
+    /// Along the normal: how far along the handle was grabbed.
+    Slide { grab: f64 },
+    /// Round one of the plane's own axes.
+    Tilt { axis: DVec3, last: f64 },
+    Key(usize),
+    Slice(Pos2),
+}
+
+const HANDLE: f32 = 74.0;
+
+impl App {
+    fn spread_mm(&self) -> f64 {
+        self.spread * bounds(&self.parts).size().max_element().max(1.0) * 0.45
+    }
+
+    pub fn part_offset(&self, p: &Part) -> DVec3 {
+        p.spread * self.spread_mm()
+    }
+
+    fn piece_offset(&self, r: &Ready, i: usize) -> DVec3 {
+        plan_spread(&r.plan.pieces, i) * self.spread_mm()
+    }
+
+    /// Part under a screen point, with the ray in that part's space.
+    fn part_at(&self, rect: Rect, p: Pos2) -> Option<(u64, DVec3, DVec3)> {
+        let (o, d) = self.cam.ray(rect, p);
+        self.parts
+            .iter()
+            .filter(|p| p.visible)
+            .filter_map(|p| {
+                let o = o - self.part_offset(p);
+                p.surf.pick(o, d).map(|h| (h.t, p.id, o))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, id, o)| (id, o, d))
+    }
+
+    /// The ray in the current part's space.
+    fn own_ray(&self, rect: Rect, p: Pos2) -> Option<(DVec3, DVec3)> {
+        let part = self.current()?;
+        let (o, d) = self.cam.ray(rect, p);
+        Some((o - self.part_offset(part), d))
+    }
+
+    pub fn viewport(&mut self, ui: &mut Ui) {
+        let rect = ui.available_rect_before_wrap();
+        let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, "3D view"));
+        let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
+        if self.cam.step(dt) {
+            ui.ctx().request_repaint();
+        }
+        self.mouse(ui, &resp, rect);
+        let tex = self.scene(ui, rect);
+        ui.painter().image(tex, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        let paint = ui.painter().with_clip_rect(rect);
+        self.overlay(&paint, rect);
+        self.view_buttons(ui, rect);
+    }
+
+    // ---- Scene
+
+    fn scene(&mut self, ui: &Ui, rect: Rect) -> TextureId {
+        let pal = theme::of(ui);
+        for i in 0..self.parts.len() {
+            let s = self.parts[i].surf.clone();
+            let key = Arc::as_ptr(&s) as usize;
+            if self.parts[i].visible && !self.gpu.contains_key(&key) {
+                let g = self.render.upload(&s.m, Some(&s.nb));
+                self.gpu.insert(key, g);
+                if self.paint.as_ref().is_some_and(|p| Arc::ptr_eq(&p.surf, &s)) {
+                    self.repaint_mask();
+                }
+            }
+        }
+        let mut items = Vec::new();
+        let mut lines = Vec::new();
+        let mut seams = Vec::new();
+        let accent = rgba(pal.accent);
+        let quiet = self.parts.len() > 1 && self.selected.is_some();
+        let ready = match &self.ready {
+            Some(Ok(r)) if self.current().is_some_and(|p| Arc::ptr_eq(&p.surf, &r.plan.surf)) => Some(r),
+            _ => None,
+        };
+        let split = ready.is_some_and(|r| !r.pieces.is_empty()) && !matches!(self.drag, Drag::Paint { .. });
+        for p in self.parts.iter().filter(|p| p.visible) {
+            let on = self.selected == Some(p.id);
+            if on && split {
+                continue;
+            }
+            let Some(g) = self.gpu.get(&(Arc::as_ptr(&p.surf) as usize)) else { continue };
+            items.push(Item {
+                mesh: g,
+                offset: self.part_offset(p),
+                color: rgba(PARTS[p.color % PARTS.len()]),
+                paint: accent,
+                glow: if on && quiet { 0.10 } else { 0.0 },
+            });
+        }
+        let home = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
+        if let Some(r) = ready {
+            let base = self.current().map_or(0, |p| p.color);
+            if split {
+                for (i, g) in r.pieces.iter().enumerate() {
+                    items.push(Item {
+                        mesh: g,
+                        offset: home + self.piece_offset(r, i),
+                        color: rgba(PARTS[(base + i) % PARTS.len()]),
+                        paint: accent,
+                        glow: 0.0,
+                    });
+                }
+            }
+            for (g, j) in r.keys.iter().zip(&r.plan.joints) {
+                let f = &r.plan.pieces.faces[j.face];
+                let own = if r.plan.settings.swap { f.b } else { f.a };
+                let c = if j.problem.is_some() { pal.bad } else { pal.accent };
+                items.push(Item {
+                    mesh: g,
+                    offset: home + if split { self.piece_offset(r, own) } else { DVec3::ZERO },
+                    color: rgba(c),
+                    paint: accent,
+                    glow: 0.0,
+                });
+            }
+            if self.spread < 0.02 || !split {
+                for ring in &r.plan.rings {
+                    for i in 0..ring.len() {
+                        seams.push(Line::new(home + ring[i], home + ring[(i + 1) % ring.len()], pal.accent, 2.6));
+                    }
+                }
+            }
+        }
+
+        let all = bounds(self.parts.iter().filter(|p| p.visible));
+        self.floor(&all, pal, &mut lines);
+        if let (Some(b), Some(p)) = (self.current().map(|p| p.bounds), self.current()) {
+            if self.tool == Tool::Printer {
+                for (o, n) in self.grid_planes() {
+                    plane_frame(&b, o, n, self.part_offset(p), pal.accent, &mut seams);
+                }
+            }
+            if let Some((o, n)) = self.plane.filter(|_| self.tool.planar() && self.only.is_none() && !split) {
+                plane_frame(&b, o, n, home, pal.accent, &mut lines);
+            }
+        }
+        if let Some(p) = self.paint.as_ref().filter(|_| self.tool == Tool::Outline) {
+            for w in p.line.windows(2) {
+                let v = |k: u32| home + p.surf.m.v[k as usize];
+                seams.push(Line::new(v(w[0]), v(w[1]), pal.accent, 3.0));
+            }
+        }
+
+        let ppp = ui.ctx().pixels_per_point();
+        let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
+        let span = all.size().length().max(300.0) + self.spread_mm() * 2.0;
+        let view = View {
+            clip: self.cam.matrix(rect.aspect_ratio() as f64, span),
+            eye: self.cam.eye(),
+            right: self.cam.right(),
+            up: self.cam.up(),
+            size,
+            scale: ppp,
+            sky: pal.sky.map(rgba),
+        };
+        self.render.draw(&view, &items, &lines, &seams)
+    }
+
+    fn floor(&self, all: &Aabb, pal: &theme::Palette, out: &mut Vec<Line>) {
+        let (c, z, size) = if all.is_empty() { (DVec3::ZERO, 0.0, 100.0) } else { (all.center(), all.min.z, all.size().max_element()) };
+        let step = [1.0, 5.0, 10.0, 50.0, 100.0, 500.0].into_iter().find(|s| size / s < 24.0).unwrap_or(1000.0);
+        let at = DVec3::new((c.x / step).round() * step, (c.y / step).round() * step, z);
+        let n = 16;
+        for i in -n..=n {
+            // Fade toward the edge by drawing each line in pieces.
+            for j in -n..n {
+                let r = (((i * i) as f64 + (j as f64 + 0.5).powi(2)).sqrt() / n as f64).min(1.0);
+                let col = pal.grid.gamma_multiply((0.42 * (1.0 - r)) as f32);
+                if col.a() < 3 {
+                    continue;
+                }
+                let (a, b) = (i as f64 * step, j as f64 * step);
+                out.push(Line::new(at + DVec3::new(a, b, 0.0), at + DVec3::new(a, b + step, 0.0), col, 1.0));
+                out.push(Line::new(at + DVec3::new(b, a, 0.0), at + DVec3::new(b + step, a, 0.0), col, 1.0));
+            }
+        }
+        if self.prefs.show_bed || self.tool == Tool::Printer {
+            let b = DVec3::from(self.prefs.bed);
+            let lo = DVec3::new(c.x - b.x / 2.0, c.y - b.y / 2.0, z);
+            box_lines(&Aabb { min: lo, max: lo + b }, pal.muted.gamma_multiply(0.7), 1.4, out);
+        }
+    }
+
+    // ---- Overlay
+
+    fn center(&self) -> Option<(DVec3, DVec3)> {
+        let (o, n) = self.plane.filter(|_| self.tool.planar())?;
+        let p = self.current()?;
+        // Handles sit where the plane meets the middle of what is cut.
+        let mid = match (&self.ready, self.only) {
+            (Some(Ok(r)), _) if !r.plan.pieces.faces.is_empty() && self.drag == Drag::None => r.plan.pieces.faces[0].frame.o,
+            (_, Some(a)) => (a + o) * 0.5,
+            _ => p.bounds.center(),
+        };
+        Some((mid - n * (mid - o).dot(n) + self.part_offset(p), n))
+    }
+
+    fn overlay(&mut self, paint: &Painter, rect: Rect) {
+        let pal = theme::palette(self.dark);
+        if self.parts.is_empty() {
+            return;
+        }
+        if let Some((c, n)) = self.center() {
+            if !matches!(self.drag, Drag::Slice(_)) {
+                let s = self.cam.pixel(rect, c);
+                for (axis, r) in tilt_axes(n) {
+                    let hot = matches!(self.drag, Drag::Tilt { axis: a, .. } if a == axis)
+                        || self.drag == Drag::None && self.hover.is_some_and(|h| self.on_ring(rect, h, c, axis));
+                    let col = if hot { pal.accent } else { r };
+                    let pts: Vec<Pos2> = ring(axis, c, HANDLE as f64 * s).iter().filter_map(|p| self.cam.project(rect, *p)).collect();
+                    // The far half is fainter, which shows the way it turns.
+                    let world = ring(axis, c, HANDLE as f64 * s);
+                    for i in 0..pts.len().saturating_sub(1) {
+                        let near = (world[i] - c).dot(self.cam.back()) > 0.0;
+                        paint.line_segment([pts[i], pts[i + 1]], Stroke::new(if hot { 4.0 } else { 2.5 }, if near { col } else { col.gamma_multiply(0.35) }));
+                    }
+                }
+                let hot = matches!(self.drag, Drag::Slide { .. }) || self.drag == Drag::None && self.hover.is_some_and(|h| self.on_arrow(rect, h, c, n));
+                let col = if hot { pal.text } else { pal.accent };
+                for sign in [1.0, -1.0] {
+                    let tip = c + n * (sign * HANDLE as f64 * 0.95 * s);
+                    if let (Some(a), Some(b)) = (self.cam.project(rect, c), self.cam.project(rect, tip)) {
+                        paint.line_segment([a, b], Stroke::new(3.0, col));
+                        let d = (b - a).normalized();
+                        if (b - a).length() > 6.0 {
+                            let w = vec2(-d.y, d.x) * 7.0;
+                            paint.add(Shape::convex_polygon(vec![b + d * 9.0, b - d * 7.0 + w, b - d * 7.0 - w], col, Stroke::new(1.0, pal.bg)));
+                        } else {
+                            paint.circle(b, 7.0, col, Stroke::new(1.0, pal.bg));
+                        }
+                    }
+                }
+            }
+        }
+        for (i, p) in self.key_dots(rect).into_iter().enumerate() {
+            let hot = self.drag == Drag::Key(i) || self.hover.is_some_and(|h| h.distance(p) < 10.0);
+            paint.circle(p, if hot { 7.0 } else { 5.0 }, pal.text, Stroke::new(2.0, pal.bg));
+        }
+        if let Drag::Slice(from) = self.drag {
+            if let Some(to) = self.hover {
+                paint.line_segment([from, to], Stroke::new(2.5, pal.accent));
+                paint.circle_filled(from, 4.0, pal.accent);
+                paint.circle_filled(to, 4.0, pal.accent);
+            }
+        }
+        if let Some(h) = self.hover {
+            if self.tool == Tool::Paint && self.prefs.brush != BrushKind::Fill && !matches!(self.drag, Drag::Orbit | Drag::Pan) {
+                if let Some((o, d)) = self.own_ray(rect, h) {
+                    if let Some(hit) = self.current().and_then(|p| p.surf.pick(o, d).map(|x| x.p + self.part_offset(p))) {
+                        let r = (self.prefs.brush_size / self.cam.pixel(rect, hit)) as f32;
+                        paint.circle_stroke(h, r + 1.0, Stroke::new(1.0, pal.bg));
+                        paint.circle_stroke(h, r, Stroke::new(1.8, pal.accent));
+                    }
+                }
+            }
+        }
+        if self.tool == Tool::Outline {
+            for (i, p) in self.stop_dots(rect).into_iter().enumerate() {
+                let hot = i == 0 && self.hover.is_some_and(|h| h.distance(p) < 12.0);
+                paint.circle(p, if hot { 8.0 } else { 5.0 }, if i == 0 { pal.accent } else { pal.text }, Stroke::new(2.0, pal.bg));
+            }
+        }
+    }
+
+    fn stop_dots(&self, rect: Rect) -> Vec<Pos2> {
+        let Some(p) = &self.paint else { return vec![] };
+        let off = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
+        p.stops.iter().filter_map(|&k| self.cam.project(rect, off + p.surf.m.v[k as usize])).collect()
+    }
+
+    fn key_dots(&self, rect: Rect) -> Vec<Pos2> {
+        let Some(Ok(r)) = &self.ready else { return vec![] };
+        let off = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
+        r.plan
+            .joints
+            .iter()
+            .filter_map(|j| {
+                let f = &r.plan.pieces.faces[j.face];
+                let own = if r.plan.settings.swap { f.b } else { f.a };
+                let up = if r.plan.settings.swap { -j.length } else { j.length };
+                let at = f.frame.at(j.at, f.height(j.at) + up);
+                self.cam.project(rect, off + self.piece_offset(r, own) + at)
+            })
+            .collect()
+    }
+
+    fn on_ring(&self, rect: Rect, p: Pos2, c: DVec3, axis: DVec3) -> bool {
+        let s = self.cam.pixel(rect, c) * HANDLE as f64;
+        let pts: Vec<Pos2> = ring(axis, c, s).iter().filter_map(|q| self.cam.project(rect, *q)).collect();
+        pts.windows(2).any(|w| seg(p, w[0], w[1]) < 7.0)
+    }
+
+    fn on_arrow(&self, rect: Rect, p: Pos2, c: DVec3, n: DVec3) -> bool {
+        let s = self.cam.pixel(rect, c) * HANDLE as f64;
+        match (self.cam.project(rect, c + n * s), self.cam.project(rect, c - n * s)) {
+            (Some(a), Some(b)) => seg(p, a, b) < 10.0,
+            _ => false,
+        }
+    }
+
+    /// Where the pointer is along the plane's normal.
+    fn along(&self, rect: Rect, p: Pos2, c: DVec3, n: DVec3) -> Option<f64> {
+        let (o, d) = self.cam.ray(rect, p);
+        let k = d.dot(n);
+        let den = 1.0 - k * k;
+        (den > 1e-3).then(|| {
+            let w = o - c;
+            (w.dot(n) - k * w.dot(d)) / den
+        })
+    }
+
+    fn turn_angle(&self, rect: Rect, p: Pos2, c: DVec3, axis: DVec3) -> Option<f64> {
+        let (o, d) = self.cam.ray(rect, p);
+        let u = axis.any_orthonormal_vector();
+        let v = axis.cross(u);
+        let k = d.dot(axis);
+        if k.abs() > 0.15 {
+            let q = o + d * ((c - o).dot(axis) / k) - c;
+            return Some(q.dot(v).atan2(q.dot(u)));
+        }
+        // Seen edge on, the ring turns by how far the pointer goes along it.
+        let q = self.cam.project(rect, c)?;
+        let side = self.cam.right() * (p.x - q.x) as f64 - self.cam.up() * (p.y - q.y) as f64;
+        let run = axis.cross(self.cam.back()).normalize_or(self.cam.right());
+        Some(side.dot(run) / HANDLE as f64)
+    }
+
+    // ---- Mouse
+
+    fn mouse(&mut self, ui: &Ui, resp: &Response, rect: Rect) {
+        self.hover = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
+        let (mods, delta) = ui.input(|i| (i.modifiers, i.pointer.delta()));
+        if resp.hovered() {
+            let z = ui.input(|i| (i.smooth_scroll_delta.y as f64 * 0.0035).exp() * i.zoom_delta() as f64);
+            if (z - 1.0).abs() > 1e-6 {
+                self.cam.zoom(z, self.hover, rect);
+            }
+        }
+        if self.busy.is_some() {
+            self.drag = Drag::None;
+        }
+        let Some(pos) = resp.interact_pointer_pos().or(self.hover) else { return };
+        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+
+        // Painting starts on the press itself, everything else once the pointer moves.
+        if self.tool == Tool::Paint && self.busy.is_none() && resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) && self.drag == Drag::None {
+            if let Some((o, d)) = self.own_ray(rect, pos) {
+                if self.current().is_some_and(|p| !p.pin && p.surf.pick(o, d).is_some()) && self.part_at(rect, pos).is_some_and(|h| Some(h.0) == self.selected) {
+                    self.begin_paint();
+                    self.drag = Drag::Paint { erase: mods.shift };
+                    self.dab(o, d, mods.shift);
+                }
+            }
+        }
+        if resp.drag_started() && self.drag == Drag::None {
+            self.drag = self.start_drag(ui, rect, origin, mods);
+        }
+        match self.drag {
+            Drag::None => {}
+            Drag::Orbit => self.cam.orbit(delta),
+            Drag::Pan => self.cam.pan(delta, rect),
+            Drag::Paint { erase } => {
+                if delta != Vec2::ZERO && self.prefs.brush != BrushKind::Fill {
+                    // Fill the gaps of a quick stroke.
+                    let from = pos - delta;
+                    let step = self
+                        .current()
+                        .map_or(8.0, |p| (self.prefs.brush_size / self.cam.pixel(rect, p.bounds.center())) as f32 * 0.4)
+                        .max(3.0);
+                    let n = ((delta.length() / step).ceil() as usize).clamp(1, 24);
+                    for i in 1..=n {
+                        if let Some((o, d)) = self.own_ray(rect, from + delta * (i as f32 / n as f32)) {
+                            self.dab(o, d, erase);
+                        }
+                    }
+                }
+            }
+            Drag::Slide { grab } => {
+                if let (Some((c, n)), Some((o, _))) = (self.center(), self.plane) {
+                    if let Some(t) = self.along(rect, pos, c, n) {
+                        let by = n * (t - grab);
+                        if by.length() > 1e-9 {
+                            self.plane = Some((o + by, n));
+                            if let Some(a) = &mut self.only {
+                                *a += by;
+                            }
+                            self.preview();
+                        }
+                    }
+                }
+            }
+            Drag::Tilt { axis, last } => {
+                if let (Some((c, n)), Some(a)) = (self.center(), self.center().and_then(|(c, _)| self.turn_angle(rect, pos, c, axis))) {
+                    let mut by = a - last;
+                    by -= (by / std::f64::consts::TAU).round() * std::f64::consts::TAU;
+                    if by.abs() > 1e-5 {
+                        let q = keymaster_core::glam::DQuat::from_axis_angle(axis, by);
+                        let off = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
+                        self.plane = Some((c - off, (q * n).normalize()));
+                        self.drag = Drag::Tilt { axis, last: a };
+                        self.preview();
+                    }
+                }
+            }
+            Drag::Key(i) => {
+                if delta != Vec2::ZERO {
+                    if let Some((face, at)) = self.on_face(rect, pos, Some(i)) {
+                        if let Some(Ok(r)) = &mut self.ready {
+                            r.plan.joints[i].at = at;
+                            r.plan.joints[i].face = face;
+                        }
+                        self.recheck_keys();
+                    }
+                }
+            }
+            Drag::Slice(_) => {}
+        }
+        if self.drag != Drag::None && !ui.input(|i| i.pointer.any_down()) {
+            let was = std::mem::replace(&mut self.drag, Drag::None);
+            match was {
+                Drag::Slice(from) => self.slice(rect, from, pos),
+                Drag::Paint { .. } | Drag::Slide { .. } | Drag::Tilt { .. } => self.preview(),
+                _ => {}
+            }
+        }
+        if resp.clicked() && self.busy.is_none() {
+            self.click(rect, pos);
+        }
+        if resp.double_clicked() && self.tool == Tool::Plane && self.busy.is_none() {
+            // Bring the plane to the spot.
+            if let (Some((o, d)), Some((_, n))) = (self.own_ray(rect, pos), self.plane) {
+                if let Some(h) = self.current().and_then(|p| p.surf.pick(o, d)) {
+                    self.plane = Some((h.p, n));
+                    self.preview();
+                }
+            }
+        }
+        if resp.secondary_clicked() {
+            if let Some(i) = self.key_dots(rect).iter().position(|k| k.distance(pos) < 12.0) {
+                if let Some(Ok(r)) = &mut self.ready {
+                    r.plan.joints.remove(i);
+                    self.recheck_keys();
+                }
+            } else if self.tool == Tool::Outline {
+                self.outline_back();
+            }
+        }
+        let c = match self.drag {
+            Drag::Orbit | Drag::Pan => Some(CursorIcon::Grabbing),
+            Drag::Slide { .. } | Drag::Tilt { .. } | Drag::Key(_) => Some(CursorIcon::Grabbing),
+            _ if self.tool == Tool::Slice || self.placing_key || self.tool == Tool::Outline || self.tool == Tool::Limb => Some(CursorIcon::Crosshair),
+            _ => None,
+        };
+        if let Some(c) = c.filter(|_| resp.hovered()) {
+            ui.ctx().set_cursor_icon(c);
+        }
+    }
+
+    fn start_drag(&self, ui: &Ui, rect: Rect, p: Pos2, mods: Modifiers) -> Drag {
+        let (first, middle) = ui.input(|i| (i.pointer.primary_down(), i.pointer.middle_down()));
+        if middle || (!first && mods.shift) {
+            return Drag::Pan;
+        }
+        if !first || mods.alt || self.busy.is_some() {
+            return Drag::Orbit;
+        }
+        if let Some(i) = self.key_dots(rect).iter().position(|k| k.distance(p) < 12.0) {
+            return Drag::Key(i);
+        }
+        if let Some((c, n)) = self.center() {
+            if self.on_arrow(rect, p, c, n) {
+                if let Some(grab) = self.along(rect, p, c, n) {
+                    return Drag::Slide { grab };
+                }
+            }
+            for (axis, _) in tilt_axes(n) {
+                if self.on_ring(rect, p, c, axis) {
+                    if let Some(last) = self.turn_angle(rect, p, c, axis) {
+                        return Drag::Tilt { axis, last };
+                    }
+                }
+            }
+        }
+        if self.tool == Tool::Slice {
+            return Drag::Slice(p);
+        }
+        Drag::Orbit
+    }
+
+    fn click(&mut self, rect: Rect, p: Pos2) {
+        if self.placing_key {
+            if let Some((face, at)) = self.on_face(rect, p, None) {
+                self.placing_key = false;
+                self.add_key(face, at);
+            }
+            return;
+        }
+        if self.tool == Tool::Outline {
+            if self.stop_dots(rect).first().is_some_and(|d| d.distance(p) < 12.0) {
+                if let Some((o, d)) = self.own_ray(rect, p) {
+                    self.outline_click(o, d, true);
+                }
+                return;
+            }
+        }
+        let Some((id, o, d)) = self.part_at(rect, p) else { return };
+        let same = self.selected == Some(id);
+        if !same {
+            self.select(Some(id));
+        }
+        match self.tool {
+            Tool::Limb => self.across_limb(o, d),
+            Tool::Outline if same => self.outline_click(o, d, false),
+            _ => {}
+        }
+    }
+
+    /// Cut face and place on it under the pointer. A key being dragged stays on its face.
+    fn on_face(&self, rect: Rect, p: Pos2, key: Option<usize>) -> Option<(usize, DVec2)> {
+        let Some(Ok(r)) = &self.ready else { return None };
+        let (o, d) = self.own_ray(rect, p)?;
+        let swap = r.plan.settings.swap;
+        let hit = |i: usize| {
+            let f = &r.plan.pieces.faces[i];
+            let o = o - self.piece_offset(r, if swap { f.b } else { f.a });
+            let k = d.dot(f.frame.n);
+            (k.abs() > 1e-6).then(|| {
+                let mut h = key.map_or(0.0, |k| r.plan.joints[k].length * if swap { -1.0 } else { 1.0 });
+                let mut at = DVec2::ZERO;
+                for _ in 0..3 {
+                    at = f.frame.to_2d(o + d * ((h - f.frame.height(o)) / k));
+                    h = f.height(at) + key.map_or(0.0, |k| r.plan.joints[k].length * if swap { -1.0 } else { 1.0 });
+                }
+                at
+            })
+        };
+        if let Some(k) = key {
+            let i = r.plan.joints[k].face;
+            return hit(i).map(|a| (i, a));
+        }
+        (0..r.plan.pieces.faces.len()).find_map(|i| {
+            let a = hit(i)?;
+            (keymaster_core::cap::clearance(a, &r.plan.pieces.faces[i].outline) > 0.0).then_some((i, a))
+        })
+    }
+
+    /// A line drawn on the screen becomes a plane seen edge on.
+    fn slice(&mut self, rect: Rect, a: Pos2, b: Pos2) {
+        if a.distance(b) < 12.0 {
+            return;
+        }
+        let Some((o, d1)) = self.own_ray(rect, a) else { return };
+        let Some((_, d2)) = self.own_ray(rect, b) else { return };
+        let n = d1.cross(d2).normalize_or(DVec3::Z);
+        // Point it up, so the first piece is the upper one.
+        let n = if n.z < -1e-6 { -n } else { n };
+        let c = self.current().map_or(DVec3::ZERO, |p| p.bounds.center());
+        self.plane = Some((c - n * (c - o).dot(n), n));
+        self.only = None;
+        self.preview();
+    }
+
+    fn view_buttons(&mut self, ui: &mut Ui, rect: Rect) {
+        // Axis widget, top right: click a ball to look from that side.
+        let c = rect.right_top() + vec2(-54.0, 54.0);
+        let pal = theme::of(ui);
+        let axes = [
+            (DVec3::X, "X", Color32::from_rgb(232, 84, 84)),
+            (DVec3::Y, "Y", Color32::from_rgb(92, 178, 92)),
+            (DVec3::Z, "Z", Color32::from_rgb(78, 136, 236)),
+        ];
+        let mut balls: Vec<(f64, Pos2, DVec3, &str, Color32, bool)> = axes
+            .iter()
+            .flat_map(|&(a, l, col)| [(a, l, col, true), (-a, l, col, false)])
+            .map(|(a, l, col, plus)| {
+                let p = c + vec2(a.dot(self.cam.right()) as f32, -a.dot(self.cam.up()) as f32) * 32.0;
+                (a.dot(self.cam.back()), p, a, l, col, plus)
+            })
+            .collect();
+        balls.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, p, a, l, col, plus) in balls {
+            let r = ui.interact(Rect::from_center_size(p, vec2(20.0, 20.0)), ui.scope_id().with(("axis", l, plus)), Sense::click());
+            let name = match (l, plus) {
+                ("X", true) => "Look from the right",
+                ("X", _) => "Look from the left",
+                ("Y", true) => "Look from the back",
+                ("Y", _) => "Look from the front",
+                (_, true) => "Look from above",
+                _ => "Look from below",
+            };
+            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+            if plus {
+                ui.painter().line_segment([c, p], Stroke::new(2.0, col));
+                ui.painter().circle_filled(p, 9.0, col);
+                ui.painter().text(p, Align2::CENTER_CENTER, l, FontId::proportional(11.0), Color32::WHITE);
+            } else {
+                ui.painter().circle(p, 6.0, col.gamma_multiply(0.35), Stroke::new(1.5, col));
+            }
+            if r.hovered() {
+                ui.painter().circle_stroke(p, 11.0, Stroke::new(1.5, pal.text));
+            }
+            if r.on_hover_text(name).clicked() {
+                let half = std::f64::consts::FRAC_PI_2;
+                let (yaw, pitch) = if a.z.abs() > 0.5 {
+                    (0.0, a.z * 1.55)
+                } else if a.x.abs() > 0.5 {
+                    (a.x * half, 0.0)
+                } else {
+                    (if a.y > 0.0 { half * 2.0 } else { 0.0 }, 0.0)
+                };
+                self.cam.look(yaw, pitch);
+            }
+        }
+    }
+}
+
+fn tilt_axes(n: DVec3) -> [(DVec3, Color32); 2] {
+    let u = DVec3::Z.cross(n);
+    let u = if u.length() > 1e-3 { u.normalize() } else { DVec3::X };
+    [(u, Color32::from_rgb(96, 158, 240)), (n.cross(u), Color32::from_rgb(120, 200, 150))]
+}
+
+fn ring(axis: DVec3, c: DVec3, r: f64) -> Vec<DVec3> {
+    let u = axis.any_orthonormal_vector();
+    let v = axis.cross(u);
+    (0..=72)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / 72.0;
+            c + (u * a.cos() + v * a.sin()) * r
+        })
+        .collect()
+}
+
+fn seg(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let d = b - a;
+    let t = if d.length_sq() > 0.0 { ((p - a).dot(d) / d.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+    p.distance(a + d * t)
+}
+
+fn box_lines(b: &Aabb, c: Color32, w: f32, out: &mut Vec<Line>) {
+    let p = |i: usize| {
+        DVec3::new(
+            if i & 1 == 0 { b.min.x } else { b.max.x },
+            if i & 2 == 0 { b.min.y } else { b.max.y },
+            if i & 4 == 0 { b.min.z } else { b.max.z },
+        )
+    };
+    for i in 0..8 {
+        for k in [1, 2, 4] {
+            if i & k == 0 {
+                out.push(Line::new(p(i), p(i | k), c, w));
+            }
+        }
+    }
+}
+
+/// Outline of a cut plane where it passes the part's box, a little larger than the part.
+fn plane_frame(b: &Aabb, o: DVec3, n: DVec3, off: DVec3, c: Color32, out: &mut Vec<Line>) {
+    let pad = b.size().max_element() * 0.06;
+    let b = Aabb { min: b.min - pad, max: b.max + pad };
+    let f = keymaster_core::cap::Frame::new(o, n);
+    let corner = |i: usize| {
+        DVec3::new(
+            if i & 1 == 0 { b.min.x } else { b.max.x },
+            if i & 2 == 0 { b.min.y } else { b.max.y },
+            if i & 4 == 0 { b.min.z } else { b.max.z },
+        )
+    };
+    let mut pts = Vec::new();
+    for i in 0..8 {
+        for k in [1, 2, 4] {
+            if i & k == 0 {
+                let (p, q) = (corner(i), corner(i | k));
+                let (hp, hq) = ((p - o).dot(n), (q - o).dot(n));
+                if (hp < 0.0) != (hq < 0.0) {
+                    pts.push(p.lerp(q, hp / (hp - hq)));
+                }
+            }
+        }
+    }
+    if pts.len() < 3 {
+        return;
+    }
+    let mid = pts.iter().sum::<DVec3>() / pts.len() as f64;
+    let m = f.to_2d(mid);
+    pts.sort_by(|a, b| {
+        let g = |p: &DVec3| {
+            let d = f.to_2d(*p) - m;
+            d.y.atan2(d.x)
+        };
+        g(a).total_cmp(&g(b))
+    });
+    for i in 0..pts.len() {
+        out.push(Line::new(off + pts[i], off + pts[(i + 1) % pts.len()], c.gamma_multiply(0.8), 1.8));
+    }
+}
+

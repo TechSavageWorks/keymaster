@@ -1,0 +1,438 @@
+//! Draws the scene into a texture the interface shows.
+
+use bytemuck::{Pod, Zeroable};
+use eframe::egui;
+use eframe::egui_wgpu::{wgpu, RenderState};
+use keymaster_core::glam::{DMat4, DVec3};
+use keymaster_core::mesh::{TriMesh, NONE};
+use rayon_lite::par_chunks;
+use wgpu::util::DeviceExt;
+
+/// Small stand-in so the app doesn't need its own thread pool dependency.
+mod rayon_lite {
+    pub fn par_chunks<T: Send>(out: &mut [T], size: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let per = (out.len() / size).div_ceil(threads).max(1024);
+        std::thread::scope(|s| {
+            for (i, c) in out.chunks_mut(per * size).enumerate() {
+                let f = &f;
+                s.spawn(move || c.chunks_mut(size).enumerate().for_each(|(k, c)| f(i * per + k, c)));
+            }
+        });
+    }
+}
+
+const SAMPLES: u32 = 4;
+const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FrameData {
+    clip: [f32; 16],
+    eye: [f32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+    view: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ItemData {
+    move_by: [f32; 4],
+    color: [f32; 4],
+    paint: [f32; 4],
+    look: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct Corner {
+    p: [f32; 3],
+    n: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Line {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub color: [f32; 4],
+    pub width: f32,
+}
+
+impl Line {
+    pub fn new(a: DVec3, b: DVec3, color: egui::Color32, width: f32) -> Line {
+        Line { a: a.as_vec3().to_array(), b: b.as_vec3().to_array(), color: rgba(color), width }
+    }
+}
+
+pub fn rgba(c: egui::Color32) -> [f32; 4] {
+    c.to_srgba_unmultiplied().map(|x| x as f32 / 255.0)
+}
+
+/// Mesh on the graphics card.
+pub struct GpuMesh {
+    corners: wgpu::Buffer,
+    paint: wgpu::Buffer,
+    count: u32,
+}
+
+/// One thing to draw.
+pub struct Item<'a> {
+    pub mesh: &'a GpuMesh,
+    pub offset: DVec3,
+    /// Alpha under one draws it see-through, after everything solid.
+    pub color: [f32; 4],
+    /// Color of painted triangles; also the highlight color.
+    pub paint: [f32; 4],
+    /// How strongly the whole mesh takes the highlight color, 0 to 1.
+    pub glow: f32,
+}
+
+pub struct View {
+    pub clip: DMat4,
+    pub eye: DVec3,
+    pub right: DVec3,
+    pub up: DVec3,
+    pub size: [u32; 2],
+    pub scale: f32,
+    pub sky: [[f32; 4]; 2],
+}
+
+struct Target {
+    size: [u32; 2],
+    msaa: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    out: wgpu::Texture,
+    id: egui::TextureId,
+}
+
+pub struct Renderer {
+    rs: RenderState,
+    solid: wgpu::RenderPipeline,
+    clear: wgpu::RenderPipeline,
+    line: wgpu::RenderPipeline,
+    ghost_line: wgpu::RenderPipeline,
+    sky: wgpu::RenderPipeline,
+    frame: wgpu::Buffer,
+    frame_group: wgpu::BindGroup,
+    item_layout: wgpu::BindGroupLayout,
+    target: Option<Target>,
+    stride: u32,
+}
+
+impl Renderer {
+    pub fn new(rs: &RenderState) -> Renderer {
+        let d = &rs.device;
+        let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
+        });
+        let layout = |dynamic: bool| {
+            d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: dynamic,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            })
+        };
+        let (frame_layout, item_layout) = (layout(false), layout(true));
+        let both = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&frame_layout), Some(&item_layout)],
+            immediate_size: 0,
+        });
+        let corner = wgpu::VertexBufferLayout {
+            array_stride: 24,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+        };
+        let paint = wgpu::VertexBufferLayout {
+            array_stride: 4,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![2 => Float32],
+        };
+        let seg = wgpu::VertexBufferLayout {
+            array_stride: 44,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32],
+        };
+        let make = |vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>], strip: bool, write: bool, cmp: wgpu::CompareFunction| {
+            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(vs),
+                layout: Some(&both),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers,
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: if strip { wgpu::PrimitiveTopology::TriangleStrip } else { wgpu::PrimitiveTopology::TriangleList },
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(write),
+                    depth_compare: Some(cmp),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COLOR,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        use wgpu::CompareFunction::{Always, Greater, LessEqual};
+        let frame = d.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: std::mem::size_of::<FrameData>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let frame_group = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &frame_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame.as_entire_binding() }],
+        });
+        let mesh_bufs = [Some(corner), Some(paint)];
+        Renderer {
+            solid: make("mesh_vs", "mesh_fs", &mesh_bufs, false, true, LessEqual),
+            clear: make("mesh_vs", "mesh_fs", &mesh_bufs, false, false, LessEqual),
+            line: make("line_vs", "line_fs", &[Some(seg.clone())], true, false, LessEqual),
+            ghost_line: make("line_vs", "ghost_fs", &[Some(seg)], true, false, Greater),
+            sky: make("sky_vs", "sky_fs", &[], false, false, Always),
+            stride: d.limits().min_uniform_buffer_offset_alignment.max(std::mem::size_of::<ItemData>() as u32),
+            rs: rs.clone(),
+            frame,
+            frame_group,
+            item_layout,
+            target: None,
+        }
+    }
+
+    /// Uploads a mesh, smoothing across edges flatter than 40 degrees.
+    pub fn upload(&self, m: &TriMesh, nb: Option<&[[u32; 3]]>) -> GpuMesh {
+        let own;
+        let nb = match nb {
+            Some(n) => n,
+            None => {
+                own = m.neighbors();
+                &own
+            }
+        };
+        let mut cross = vec![DVec3::ZERO; m.t.len()];
+        par_chunks(&mut cross, 1, |i, c| c[0] = m.cross(i));
+        let unit: Vec<DVec3> = cross.iter().map(|c| c.normalize_or_zero()).collect();
+        let mut data = vec![Corner::default(); m.t.len() * 3];
+        par_chunks(&mut data, 3, |i, out| {
+            for k in 0..3 {
+                let v = m.t[i][k];
+                let mut n = cross[i];
+                // Walk the fan both ways until a crease or the start.
+                for dir in [0usize, 1] {
+                    let (mut t, mut prev) = (i, i);
+                    for _ in 0..24 {
+                        let Some(c) = m.t[t].iter().position(|&x| x == v) else { break };
+                        let next = nb[t][if dir == 0 { c } else { (c + 2) % 3 }];
+                        if next == NONE || next as usize == i || next as usize == prev {
+                            break;
+                        }
+                        prev = t;
+                        t = next as usize;
+                        if unit[t].dot(unit[i]) < 0.77 {
+                            break;
+                        }
+                        n += cross[t];
+                    }
+                }
+                let n = n.normalize_or(DVec3::Z).as_vec3().to_array();
+                out[k] = Corner { p: m.v[v as usize].as_vec3().to_array(), n };
+            }
+        });
+        let d = &self.rs.device;
+        let empty = [Corner::default(); 3];
+        let data = if data.is_empty() { &empty[..] } else { &data };
+        GpuMesh {
+            corners: d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("corners"),
+                contents: bytemuck::cast_slice(data),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            paint: d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("paint"),
+                size: data.len() as u64 * 4,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            count: m.t.len() as u32 * 3,
+        }
+    }
+
+    /// Colors all triangles.
+    pub fn paint_all(&self, g: &GpuMesh, on: &[bool]) {
+        let data: Vec<f32> = on.iter().flat_map(|&o| [o as u8 as f32; 3]).collect();
+        self.rs.queue.write_buffer(&g.paint, 0, bytemuck::cast_slice(&data));
+    }
+
+    /// Colors just a few triangles.
+    pub fn paint_some(&self, g: &GpuMesh, tris: &[usize], on: bool) {
+        for &t in tris {
+            self.rs.queue.write_buffer(&g.paint, t as u64 * 12, bytemuck::cast_slice(&[on as u8 as f32; 3]));
+        }
+    }
+
+    fn resize(&mut self, size: [u32; 2]) {
+        if self.target.as_ref().is_some_and(|t| t.size == size) {
+            return;
+        }
+        let d = &self.rs.device;
+        let tex = |format, samples, usage| {
+            d.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let draw = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let out = tex(COLOR, 1, draw | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC);
+        let view = out.create_view(&Default::default());
+        let mut r = self.rs.renderer.write();
+        let id = match &self.target {
+            Some(t) => {
+                r.update_egui_texture_from_wgpu_texture(d, &view, wgpu::FilterMode::Linear, t.id);
+                t.id
+            }
+            None => r.register_native_texture(d, &view, wgpu::FilterMode::Linear),
+        };
+        self.target = Some(Target {
+            size,
+            msaa: tex(COLOR, SAMPLES, draw).create_view(&Default::default()),
+            depth: tex(DEPTH, SAMPLES, draw).create_view(&Default::default()),
+            out,
+            id,
+        });
+    }
+
+    pub fn draw(&mut self, v: &View, items: &[Item], lines: &[Line], seams: &[Line]) -> egui::TextureId {
+        self.resize([v.size[0].max(1), v.size[1].max(1)]);
+        let (d, q) = (&self.rs.device, &self.rs.queue);
+        let ext = |p: DVec3| [p.x as f32, p.y as f32, p.z as f32, 0.0];
+        q.write_buffer(&self.frame, 0, bytemuck::bytes_of(&FrameData {
+            clip: v.clip.as_mat4().to_cols_array(),
+            eye: ext(v.eye),
+            right: ext(v.right),
+            up: ext(v.up),
+            view: [v.size[0] as f32, v.size[1] as f32, v.scale, 0.0],
+        }));
+        let mut raw = vec![0u8; self.stride as usize * (items.len() + 1)];
+        let data = std::iter::once(ItemData { move_by: [0.0; 4], color: v.sky[0], paint: v.sky[1], look: [0.0; 4] })
+            .chain(items.iter().map(|i| ItemData {
+                move_by: ext(i.offset),
+                color: i.color,
+                paint: i.paint,
+                look: [i.glow, 0.0, 0.0, 0.0],
+            }));
+        for (k, i) in data.enumerate() {
+            let at = k * self.stride as usize;
+            raw[at..at + std::mem::size_of::<ItemData>()].copy_from_slice(bytemuck::bytes_of(&i));
+        }
+        let buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("items"),
+            contents: &raw,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let group = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.item_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<ItemData>() as u64),
+                }),
+            }],
+        });
+        let load = |l: &[Line]| {
+            (!l.is_empty()).then(|| {
+                let b = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("lines"),
+                    contents: bytemuck::cast_slice(l),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                (b, l.len() as u32)
+            })
+        };
+        let (lines, seams) = (load(lines), load(seams));
+        let t = self.target.as_ref().unwrap();
+        let out = t.out.create_view(&Default::default());
+        let mut enc = d.create_command_encoder(&Default::default());
+        {
+            let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.msaa,
+                    depth_slice: None,
+                    resolve_target: Some(&out),
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Discard },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            p.set_bind_group(0, &self.frame_group, &[]);
+            p.set_bind_group(1, &group, &[0]);
+            p.set_pipeline(&self.sky);
+            p.draw(0..3, 0..1);
+            for see_through in [false, true] {
+                if see_through {
+                    p.set_bind_group(1, &group, &[0]);
+                    // Seams also show faintly through the model.
+                    for (l, pipe) in [(&lines, &self.line), (&seams, &self.ghost_line), (&seams, &self.line)] {
+                        if let Some((b, n)) = l {
+                            p.set_vertex_buffer(0, b.slice(..));
+                            p.set_pipeline(pipe);
+                            p.draw(0..4, 0..*n);
+                        }
+                    }
+                }
+                p.set_pipeline(if see_through { &self.clear } else { &self.solid });
+                for (k, i) in items.iter().enumerate().filter(|(_, i)| (i.color[3] < 1.0) == see_through && i.mesh.count > 0) {
+                    p.set_bind_group(1, &group, &[(k as u32 + 1) * self.stride]);
+                    p.set_vertex_buffer(0, i.mesh.corners.slice(..));
+                    p.set_vertex_buffer(1, i.mesh.paint.slice(..));
+                    p.draw(0..i.mesh.count, 0..1);
+                }
+            }
+        }
+        q.submit([enc.finish()]);
+        t.id
+    }
+}

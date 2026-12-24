@@ -1,0 +1,1010 @@
+//! Application state and everything that changes it. Drawing lives in `panels` and `viewport`.
+
+use crate::camera::Camera;
+use crate::model::{self, *};
+use crate::render::{GpuMesh, Renderer};
+use crate::update;
+use eframe::egui::{self, Context, Pos2, ViewportCommand};
+use keymaster_core::bvh::closest_on_tri;
+use keymaster_core::glam::{DAffine3, DVec3};
+use keymaster_core::joints::{self, Kind, Settings, Shape};
+use keymaster_core::mesh::{Aabb, TriMesh};
+use keymaster_core::select::Surface;
+use keymaster_core::{fit, joints::Joint};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Tool {
+    Plane,
+    Limb,
+    Slice,
+    Paint,
+    Outline,
+    Printer,
+}
+
+impl Tool {
+    /// Tools that end in a flat cut placed with the plane handles.
+    pub fn planar(self) -> bool {
+        matches!(self, Tool::Plane | Tool::Limb | Tool::Slice)
+    }
+    pub fn painting(self) -> bool {
+        matches!(self, Tool::Paint | Tool::Outline)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum BrushKind {
+    Surface,
+    Ball,
+    Fill,
+}
+
+/// Everything remembered between runs. Unknown or missing fields fall back to defaults.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub theme: u8,
+    pub kind: u8,
+    pub shape: u8,
+    pub count: usize,
+    pub auto_size: bool,
+    pub largest: f64,
+    pub size: f64,
+    pub length: f64,
+    pub gap: f64,
+    pub taper: f64,
+    pub wall: f64,
+    pub magnet_width: f64,
+    pub magnet_height: f64,
+    pub brush: BrushKind,
+    pub brush_size: f64,
+    pub crease: f64,
+    pub smooth: f64,
+    pub flat: bool,
+    pub snap: bool,
+    pub printer: usize,
+    pub bed: [f64; 3],
+    pub margin: f64,
+    pub show_bed: bool,
+    pub format: Format,
+    pub folder: Option<PathBuf>,
+    pub check_updates: bool,
+    pub skip_version: String,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        let k = Settings::default();
+        Prefs {
+            theme: 0,
+            kind: 0,
+            shape: 0,
+            count: 0,
+            auto_size: true,
+            largest: k.largest,
+            size: 5.0,
+            length: k.length_ratio,
+            gap: k.gap,
+            taper: k.taper,
+            wall: k.wall,
+            magnet_width: k.magnet_width,
+            magnet_height: k.magnet_height,
+            brush: BrushKind::Surface,
+            brush_size: 6.0,
+            crease: 30.0,
+            smooth: 14.0,
+            flat: false,
+            snap: true,
+            printer: 1,
+            bed: fit::PRINTERS[1].bed,
+            margin: 5.0,
+            show_bed: false,
+            format: Format::ThreeMf,
+            folder: None,
+            check_updates: true,
+            skip_version: String::new(),
+        }
+    }
+}
+
+pub const KINDS: [(Kind, &str); 4] =
+    [(Kind::Peg, "Pegs"), (Kind::Dowel, "Dowels"), (Kind::Magnet, "Magnets"), (Kind::None, "None")];
+pub const SHAPES: [(Shape, &str); 6] = [
+    (Shape::Square, "Square"),
+    (Shape::Round, "Round"),
+    (Shape::Hex, "Hexagon"),
+    (Shape::DShape, "D shape"),
+    (Shape::Slot, "Slot"),
+    (Shape::Cross, "Cross"),
+];
+
+impl Prefs {
+    pub fn settings(&self, swap: bool) -> Settings {
+        Settings {
+            kind: KINDS[self.kind as usize % KINDS.len()].0,
+            shape: SHAPES[self.shape as usize % SHAPES.len()].0,
+            count: (self.count > 0).then_some(self.count),
+            size: (!self.auto_size).then_some(self.size),
+            largest: self.largest,
+            length_ratio: self.length,
+            gap: self.gap,
+            taper: self.taper,
+            wall: self.wall,
+            magnet_width: self.magnet_width,
+            magnet_height: self.magnet_height,
+            swap,
+        }
+    }
+}
+
+pub struct Paint {
+    /// Surface the mask belongs to.
+    pub surf: Arc<Surface>,
+    pub mask: Vec<bool>,
+    pub undo: Vec<(Arc<Surface>, Vec<bool>)>,
+    /// Corners clicked with the outline tool.
+    pub stops: Vec<u32>,
+    pub line: Vec<u32>,
+}
+
+impl Paint {
+    fn new(s: &Arc<Surface>) -> Paint {
+        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], stops: vec![], line: vec![] }
+    }
+    pub fn any(&self) -> bool {
+        self.mask.iter().any(|m| *m)
+    }
+}
+
+pub struct Note {
+    pub text: String,
+    pub bad: bool,
+    pub until: f64,
+}
+
+/// Something shown in front of everything else.
+#[derive(PartialEq)]
+pub enum Dialog {
+    None,
+    Help,
+    About,
+    Install,
+    /// Leave without saving?
+    Quit,
+}
+
+pub struct Ready {
+    pub plan: Plan,
+    /// Graphics for the pieces and the keys, made when first drawn.
+    pub pieces: Vec<GpuMesh>,
+    pub keys: Vec<GpuMesh>,
+}
+
+pub struct App {
+    pub ctx: Context,
+    pub render: Renderer,
+    pub cam: Camera,
+    pub gpu: HashMap<usize, GpuMesh>,
+    pub dark: bool,
+    pub prefs: Prefs,
+
+    pub parts: Vec<Part>,
+    undo: Vec<Vec<Part>>,
+    redo: Vec<Vec<Part>>,
+    pub selected: Option<u64>,
+    pub renaming: Option<(u64, String)>,
+    pub saved: bool,
+
+    pub tool: Tool,
+    pub swap: bool,
+    /// The cut plane, once placed.
+    pub plane: Option<(DVec3, DVec3)>,
+    pub only: Option<DVec3>,
+    pub paint: Option<Paint>,
+    /// Cuts for the printer tool, along each axis.
+    pub grid: [usize; 3],
+    pub spread: f64,
+
+    previewer: Previewer,
+    ticket: u64,
+    answered: u64,
+    pub ready: Option<Result<Ready, String>>,
+    pub placing_key: bool,
+    /// Keys were moved by hand, so they stay put while settings change.
+    pub keys_by_hand: bool,
+
+    jobs: (Sender<Done>, Receiver<Done>),
+    pub busy: Option<&'static str>,
+    pub notes: Vec<Note>,
+    pub dialog: Dialog,
+    pub leaving: bool,
+    pub update: update::State,
+    last_check: f64,
+    pub drag: crate::viewport::Drag,
+    pub hover: Option<Pos2>,
+    pub scale: f64,
+    /// Automated screenshots: steps from the command line.
+    pub script: Option<crate::script::Script>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext) -> Result<App, String> {
+        crate::theme::install(&cc.egui_ctx);
+        let rs = cc.wgpu_render_state.as_ref().ok_or("No graphics adapter was found.")?;
+        let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
+        let ctx = cc.egui_ctx.clone();
+        let wake = ctx.clone();
+        let mut app = App {
+            render: Renderer::new(rs),
+            cam: Camera::default(),
+            gpu: HashMap::new(),
+            dark: true,
+            prefs,
+            parts: vec![],
+            undo: vec![],
+            redo: vec![],
+            selected: None,
+            renaming: None,
+            saved: true,
+            tool: Tool::Plane,
+            swap: false,
+            plane: None,
+            only: None,
+            paint: None,
+            grid: [0; 3],
+            spread: 0.0,
+            previewer: Previewer::new(move || wake.request_repaint()),
+            ticket: 0,
+            answered: 0,
+            ready: None,
+            placing_key: false,
+            keys_by_hand: false,
+            jobs: std::sync::mpsc::channel(),
+            busy: None,
+            notes: vec![],
+            dialog: Dialog::None,
+            leaving: false,
+            update: update::State::Idle,
+            last_check: f64::NEG_INFINITY,
+            drag: crate::viewport::Drag::None,
+            hover: None,
+            scale: 100.0,
+            script: None,
+            ctx,
+        };
+        app.apply_theme();
+        update::clean_up();
+        let mut files = Vec::new();
+        let mut args = std::env::args_os().skip(1);
+        while let Some(a) = args.next() {
+            if a == "--script" {
+                app.script = args.next().map(|p| crate::script::Script::read(p.as_ref()));
+            } else if !a.to_string_lossy().starts_with("--") {
+                files.push(PathBuf::from(a));
+            }
+        }
+        if !files.is_empty() {
+            app.open(files);
+        }
+        Ok(app)
+    }
+
+    pub fn apply_theme(&mut self) {
+        use egui::ThemePreference::*;
+        self.ctx.set_theme(match self.prefs.theme {
+            1 => Light,
+            2 => Dark,
+            _ => System,
+        });
+    }
+
+    // ---- Messages and background work
+
+    pub fn say(&mut self, text: impl Into<String>, bad: bool) {
+        let text = text.into();
+        if text.is_empty() {
+            return;
+        }
+        let now = self.ctx.input(|i| i.time);
+        self.notes.retain(|n| n.text != text);
+        self.notes.push(Note { until: now + if bad { 12.0 } else { 5.0 }, text, bad });
+        if self.notes.len() > 4 {
+            self.notes.remove(0);
+        }
+        self.ctx.request_repaint();
+    }
+
+    pub fn sender(&self) -> (Sender<Done>, Context) {
+        (self.jobs.0.clone(), self.ctx.clone())
+    }
+
+    fn work(&mut self, what: &'static str, f: impl FnOnce() -> Done + Send + 'static) {
+        self.busy = Some(what);
+        let (tx, ctx) = self.sender();
+        std::thread::spawn(move || {
+            let _ = tx.send(guarded(f).unwrap_or_else(Done::Failed));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn poll(&mut self) {
+        while let Ok(d) = self.jobs.1.try_recv() {
+            if !matches!(d, Done::Update(_)) {
+                self.busy = None;
+            }
+            match d {
+                Done::Loaded { parts, notes, errors } => {
+                    notes.into_iter().for_each(|n| self.say(n, false));
+                    errors.into_iter().for_each(|e| self.say(e, true));
+                    if !parts.is_empty() {
+                        self.remember();
+                        let first = parts[0].id;
+                        self.parts.extend(parts);
+                        self.fit_keys_to_model();
+                        self.select(Some(first));
+                        self.cam.frame(bounds(&self.parts), true);
+                        self.saved = true;
+                    }
+                }
+                Done::Replaced { id, parts, warnings, what, was_cut } => {
+                    self.remember();
+                    let biggest = parts
+                        .iter()
+                        .filter(|p| !p.pin)
+                        .max_by(|a, b| a.mesh().volume().total_cmp(&b.mesh().volume()))
+                        .map(|p| p.id);
+                    if let Some(at) = self.parts.iter().position(|p| p.id == id) {
+                        let n = parts.iter().filter(|p| !p.pin).count();
+                        self.parts.splice(at..=at, parts);
+                        if was_cut {
+                            self.spread = self.spread.max(0.35);
+                            self.say(if what.is_empty() { format!("Cut into {n} parts.") } else { what.into() }, false);
+                        } else {
+                            self.say(what, false);
+                        }
+                    }
+                    self.select(biggest);
+                    warnings.into_iter().for_each(|w| self.say(w, true));
+                    self.saved = false;
+                }
+                Done::Saved(Ok(p)) => {
+                    self.saved = true;
+                    self.say(format!("Saved to {}", p.display()), false);
+                    if self.leaving {
+                        self.ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
+                Done::Saved(Err(e)) => {
+                    self.leaving = false;
+                    self.say(e, true)
+                }
+                Done::Failed(e) => self.say(e, true),
+                Done::Update(s) => self.update = *s,
+            }
+        }
+        while let Ok((t, r)) = self.previewer.results.try_recv() {
+            self.answered = self.answered.max(t);
+            if t != self.ticket {
+                // Still useful while dragging: shows roughly where the seam runs.
+                if !matches!(self.drag, crate::viewport::Drag::None) && r.is_ok() {
+                    self.show(r);
+                }
+                continue;
+            }
+            self.show(r);
+        }
+        let now = self.ctx.input(|i| i.time);
+        self.notes.retain(|n| n.until > now);
+        if let Some(n) = self.notes.iter().map(|n| n.until).reduce(f64::min) {
+            self.ctx.request_repaint_after(std::time::Duration::from_secs_f64((n - now).max(0.05)));
+        }
+        self.look_for_updates(now);
+    }
+
+    fn look_for_updates(&mut self, now: f64) {
+        if !self.prefs.check_updates || self.script.is_some() || self.update.working() {
+            return;
+        }
+        let focused = self.ctx.input(|i| i.focused);
+        let age = now - self.last_check;
+        // Every five minutes while the window is in use.
+        if focused && age > 300.0 {
+            self.check_updates();
+        }
+        self.ctx.request_repaint_after(std::time::Duration::from_secs(60));
+    }
+
+    pub fn check_updates(&mut self) {
+        self.last_check = self.ctx.input(|i| i.time);
+        let (tx, ctx) = self.sender();
+        let before = self.update.clone();
+        if !matches!(before, update::State::Available(_) | update::State::Ready(..)) {
+            self.update = update::State::Checking;
+            update::check(tx, ctx);
+        }
+    }
+
+    fn show(&mut self, r: Result<Plan, String>) {
+        self.keys_by_hand = false;
+        self.ready = Some(r.map(|plan| {
+            // Big models keep showing as they are until the drag ends.
+            let still = matches!(self.drag, crate::viewport::Drag::None);
+            let pieces = if still || plan.surf.m.t.len() < 150_000 {
+                plan.pieces.parts.iter().map(|p| self.render.upload(p, None)).collect()
+            } else {
+                vec![]
+            };
+            let keys = self.key_meshes(&plan);
+            Ready { plan, pieces, keys }
+        }));
+    }
+
+    fn key_meshes(&self, plan: &Plan) -> Vec<GpuMesh> {
+        plan.joints
+            .iter()
+            .map(|j| self.render.upload(&joints::preview(&plan.pieces.faces[j.face], j, &plan.settings), None))
+            .collect()
+    }
+
+    /// How many times a cut has been worked out, for scripts to watch.
+    pub fn checks(&self) -> u64 {
+        self.ticket
+    }
+
+    pub fn checking(&self) -> bool {
+        self.answered < self.ticket
+    }
+
+    // ---- Parts and history
+
+    pub fn current(&self) -> Option<&Part> {
+        self.selected.and_then(|id| self.parts.iter().find(|p| p.id == id))
+    }
+
+    pub fn remember(&mut self) {
+        self.undo.push(self.parts.clone());
+        if self.undo.len() > 40 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.paint.as_ref().is_some_and(|p| self.tool.painting() && !p.undo.is_empty()) || !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        if self.tool.painting() {
+            if let Some((s, mask)) = self.paint.as_mut().and_then(|p| p.undo.pop()) {
+                let p = self.paint.as_mut().unwrap();
+                p.stops.clear();
+                p.line.clear();
+                p.surf = s.clone();
+                p.mask = mask;
+                self.replace_surface(s);
+                self.repaint_mask();
+                self.preview();
+                return;
+            }
+        }
+        if let Some(p) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.parts, p));
+            self.after_history();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        if let Some(p) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.parts, p));
+            self.after_history();
+        }
+    }
+
+    fn after_history(&mut self) {
+        self.saved = self.parts.is_empty();
+        let keep = self.selected.filter(|id| self.parts.iter().any(|p| p.id == *id));
+        self.select(keep.or(self.parts.first().map(|p| p.id)));
+    }
+
+    /// Chooses the part tools work on and clears what was being set up.
+    pub fn select(&mut self, id: Option<u64>) {
+        self.selected = id;
+        self.paint = None;
+        self.only = None;
+        self.ready = None;
+        self.placing_key = false;
+        self.scale = 100.0;
+        self.plane = None;
+        self.trim_gpu();
+        if self.tool == Tool::Plane {
+            self.center_plane(None);
+        }
+        self.count_grid();
+        self.preview();
+    }
+
+    fn trim_gpu(&mut self) {
+        let live: Vec<usize> = self.parts.iter().map(|p| Arc::as_ptr(&p.surf) as usize).collect();
+        self.gpu.retain(|k, _| live.contains(k));
+    }
+
+    pub fn use_tool(&mut self, t: Tool) {
+        if self.tool == t {
+            return;
+        }
+        let was = self.tool;
+        self.tool = t;
+        self.placing_key = false;
+        if !(t.painting() && was.painting()) {
+            self.ready = None;
+        }
+        if t == Tool::Plane && self.plane.is_none() {
+            self.only = None;
+            self.center_plane(None);
+        }
+        self.preview();
+    }
+
+    /// Puts the plane through the middle of the part, level or along the given normal.
+    pub fn center_plane(&mut self, n: Option<DVec3>) {
+        if let Some(p) = self.current() {
+            let b = p.bounds;
+            // A hair off center, away from the symmetry line many models have an edge on.
+            self.plane = Some((b.center() + b.size() * 0.0007, n.unwrap_or(DVec3::Z)));
+            self.only = None;
+        }
+    }
+
+    /// Asks for a fresh preview of whatever is set up.
+    pub fn preview(&mut self) {
+        self.ticket += 1;
+        let settings = self.prefs.settings(self.swap);
+        let spec = match self.tool {
+            t if t.planar() => self.plane.map(|(o, n)| Spec::Plane { o, n, only: self.only }),
+            t if t.painting() => self.paint.as_ref().filter(|p| p.any()).map(|p| Spec::Painted {
+                mask: Arc::new(p.mask.clone()),
+                smooth: self.prefs.smooth as usize,
+                flat: self.prefs.flat,
+            }),
+            _ => None,
+        };
+        let pinned = self.current().is_none_or(|p| p.pin);
+        match (self.current(), spec) {
+            (Some(p), Some(spec)) if !pinned => {
+                self.previewer.ask(Request { ticket: self.ticket, surf: p.surf.clone(), spec, settings });
+            }
+            _ => {
+                self.ready = None;
+                self.answered = self.ticket;
+            }
+        }
+    }
+
+    /// Key settings changed: the cut stays, only the keys are placed again.
+    pub fn refresh_keys(&mut self) {
+        let k = self.prefs.settings(self.swap);
+        let Some(Ok(mut r)) = self.ready.take() else { return self.preview() };
+        let p = &mut r.plan;
+        if self.keys_by_hand && k.kind != Kind::None && p.settings.kind == k.kind {
+            let faces = &p.pieces.faces;
+            for i in 0..p.joints.len() {
+                let old = p.joints[i].clone();
+                let mut j = joints::at_spot(&p.surf.m, &p.surf.tree, faces, old.face, old.at, &p.joints[..i], &k);
+                j.angle = old.angle;
+                p.joints[i] = j;
+            }
+        } else {
+            self.keys_by_hand = false;
+            p.joints = joints::place(&p.surf.m, &p.surf.tree, &p.pieces.faces, &k);
+        }
+        p.settings = k;
+        r.keys = self.key_meshes(&r.plan);
+        self.ready = Some(Ok(r));
+    }
+
+    /// Keys were moved, added or removed by hand.
+    pub fn recheck_keys(&mut self) {
+        self.keys_by_hand = true;
+        let Some(Ok(mut r)) = self.ready.take() else { return };
+        let p = &mut r.plan;
+        joints::check_all(&p.surf.m, &p.surf.tree, &p.pieces.faces, &mut p.joints, &p.settings);
+        r.keys = self.key_meshes(&r.plan);
+        self.ready = Some(Ok(r));
+    }
+
+    pub fn add_key(&mut self, face: usize, at: keymaster_core::glam::DVec2) {
+        let Some(Ok(r)) = &mut self.ready else { return };
+        let p = &mut r.plan;
+        let j: Joint = joints::at_spot(&p.surf.m, &p.surf.tree, &p.pieces.faces, face, at, &p.joints, &p.settings);
+        let why = j.problem;
+        if let Some(w) = why {
+            self.say(format!("No key fits there. {w}."), true);
+        } else {
+            p.joints.push(j);
+            self.recheck_keys();
+        }
+    }
+
+    pub fn can_cut(&self) -> bool {
+        self.busy.is_none()
+            && match self.tool {
+                Tool::Printer => self.current().is_some_and(|p| !p.pin) && self.grid.iter().sum::<usize>() > 0,
+                _ => !self.checking() && matches!(self.ready, Some(Ok(_))),
+            }
+    }
+
+    pub fn cut(&mut self) {
+        if !self.can_cut() {
+            return;
+        }
+        let Some(part) = self.current().cloned() else { return };
+        let id = part.id;
+        if self.tool == Tool::Printer {
+            let planes = self.grid_planes();
+            let k = self.prefs.settings(false);
+            self.work("Cutting to fit the printer", move || {
+                let (parts, warnings) = model::many(&part, &planes, &k);
+                Done::Replaced { id, parts, warnings, what: "", was_cut: true }
+            });
+            return;
+        }
+        let Some(Ok(r)) = self.ready.take() else { return };
+        self.work("Cutting and adding keys", move || {
+            let (parts, warnings) = model::finish(&part, &r.plan);
+            Done::Replaced { id, parts, warnings, what: "", was_cut: true }
+        });
+    }
+
+    // ---- Files
+
+    pub fn open_dialog(&mut self) {
+        let mut d = rfd::FileDialog::new()
+            .set_title("Open models")
+            .add_filter("3D models", keymaster_core::io::EXTENSIONS);
+        if let Some(f) = &self.prefs.folder {
+            d = d.set_directory(f);
+        }
+        if let Some(f) = d.pick_files() {
+            self.open(f);
+        }
+    }
+
+    pub fn open(&mut self, files: Vec<PathBuf>) {
+        if self.busy.is_some() || files.is_empty() {
+            return;
+        }
+        self.prefs.folder = files[0].parent().map(|p| p.to_path_buf()).filter(|p| p.is_dir());
+        let color = self.parts.len();
+        self.work("Opening and checking the model", move || model::load(files, color));
+    }
+
+    pub fn export(&mut self, parts: Vec<Part>) {
+        if parts.is_empty() || self.busy.is_some() {
+            return;
+        }
+        let format = self.prefs.format;
+        let name = if parts.len() == 1 {
+            parts[0].name.clone()
+        } else {
+            let n = &parts[0].name;
+            n.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ').to_string() + " parts"
+        };
+        let name = keymaster_core::io::safe_name(&name);
+        let mut d = rfd::FileDialog::new().set_title("Export parts");
+        if let Some(f) = &self.prefs.folder {
+            d = d.set_directory(f);
+        }
+        let to = match format {
+            Format::Stl if parts.len() > 1 => d.set_title("Choose a folder for the STL files").pick_folder(),
+            _ => {
+                let (label, ext) = match format {
+                    Format::Stl => ("STL", "stl"),
+                    Format::ThreeMf => ("3MF", "3mf"),
+                    Format::Zip => ("ZIP of STL files", "zip"),
+                };
+                d.add_filter(label, &[ext]).set_file_name(format!("{name}.{ext}")).save_file()
+            }
+        };
+        match to {
+            Some(to) => self.export_to(parts, format, to),
+            None => self.leaving = false,
+        }
+    }
+
+    pub fn export_to(&mut self, parts: Vec<Part>, format: Format, to: PathBuf) {
+        // A folder of STL files must not quietly replace what is there.
+        if to.is_dir() {
+            let list: Vec<_> = parts.iter().map(|p| (p.name.clone(), p.mesh())).collect();
+            let clash = keymaster_core::io::unique_names(&list).into_iter().find(|(n, _)| to.join(format!("{n}.stl")).exists());
+            if let Some((n, _)) = clash {
+                self.leaving = false;
+                return self.say(format!("{n}.stl is already in that folder. Choose an empty folder, or rename the part."), true);
+            }
+        }
+        self.work("Saving", move || model::save(parts, format, to));
+    }
+
+    // ---- Whole-part changes
+
+    pub fn transform(&mut self, m: DAffine3) {
+        if let Some(p) = self.current().cloned() {
+            self.work("Changing the model", move || model::transform(&p, m));
+        }
+    }
+
+    /// Transforms about the part's middle, then stands it on the floor.
+    pub fn turn(&mut self, m: keymaster_core::glam::DMat3) {
+        let Some(p) = self.current() else { return };
+        let c = p.bounds.center();
+        let mut b = Aabb::EMPTY;
+        p.mesh().v.iter().for_each(|v| b.add(m * (*v - c)));
+        let to = DVec3::new(c.x, c.y, p.bounds.min.z - b.min.z);
+        self.transform(DAffine3 { matrix3: m, translation: to - m * c });
+    }
+
+    pub fn separate(&mut self) {
+        if let Some(p) = self.current().cloned() {
+            self.work("Looking for loose pieces", move || model::separate(&p));
+        }
+    }
+
+    pub fn unite(&mut self) {
+        if let Some(p) = self.current().cloned() {
+            self.work("Merging shells", move || model::unite(&p));
+        }
+    }
+
+    pub fn remove(&mut self, id: u64) {
+        self.remember();
+        self.parts.retain(|p| p.id != id);
+        self.saved = false;
+        self.after_history();
+        self.saved = self.parts.is_empty();
+    }
+
+    fn fit_keys_to_model(&mut self) {
+        // Large figures want sturdier keys: about a twentieth of the longest side.
+        let s = bounds(&self.parts).size().max_element();
+        self.prefs.largest = (s * 0.05).clamp(4.0, 16.0).round();
+        self.prefs.brush_size = (s * 0.03).clamp(0.5, 20.0);
+    }
+
+    // ---- Printer grid
+
+    pub fn count_grid(&mut self) {
+        if let Some(p) = self.current() {
+            let planes = fit::planes(p.bounds.min, p.bounds.max, self.prefs.bed.into(), self.prefs.margin);
+            self.grid = [DVec3::X, DVec3::Y, DVec3::Z].map(|a| planes.iter().filter(|p| p.1 == a).count());
+        }
+    }
+
+    pub fn grid_planes(&self) -> Vec<(DVec3, DVec3)> {
+        let Some(p) = self.current() else { return vec![] };
+        [DVec3::X, DVec3::Y, DVec3::Z]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(k, n)| fit::even(p.bounds.min, p.bounds.max, k, self.grid[k]).into_iter().map(move |o| (o, n)))
+            .collect()
+    }
+
+    pub fn fits_bed(&self, b: &Aabb) -> bool {
+        let s = b.size();
+        let m = self.prefs.margin;
+        let bed = self.prefs.bed;
+        let ok = |x: f64, y: f64| x <= bed[0] - 2.0 * m && y <= bed[1] - 2.0 * m;
+        s.z <= bed[2] - m + 1e-6 && (ok(s.x - 1e-6, s.y - 1e-6) || ok(s.y - 1e-6, s.x - 1e-6))
+    }
+
+    // ---- Painting
+
+    /// Paint for the current part, started if need be.
+    fn paint_on(&mut self) -> Option<&mut Paint> {
+        let s = self.current().filter(|p| !p.pin)?.surf.clone();
+        if self.paint.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.surf, &s)) {
+            self.paint = Some(Paint::new(&s));
+        }
+        self.paint.as_mut()
+    }
+
+    pub fn begin_paint(&mut self) {
+        if let Some(p) = self.paint_on() {
+            let s = (p.surf.clone(), p.mask.clone());
+            p.undo.push(s);
+            if p.undo.len() > 30 {
+                p.undo.remove(0);
+            }
+        }
+    }
+
+    /// Same shape, finer triangles: swapped in without a history step.
+    fn replace_surface(&mut self, s: Arc<Surface>) {
+        let id = self.selected;
+        if let Some(p) = self.parts.iter_mut().find(|p| Some(p.id) == id) {
+            p.surf = s;
+        }
+        self.trim_gpu();
+    }
+
+    fn refine(&mut self, pick: impl Fn(&TriMesh, usize) -> bool, longest: f64) -> bool {
+        let Some(p) = self.paint_on() else { return false };
+        let Some(m) = p.surf.clone().refine(pick, longest, &mut p.mask) else { return false };
+        let s = Arc::new(Surface::new(m));
+        p.surf = s.clone();
+        self.replace_surface(s);
+        self.repaint_mask();
+        true
+    }
+
+    /// Sends the whole mask to the graphics card.
+    pub fn repaint_mask(&mut self) {
+        let Some(p) = &self.paint else { return };
+        let key = Arc::as_ptr(&p.surf) as usize;
+        let g = self.gpu.entry(key).or_insert_with(|| self.render.upload(&p.surf.m, Some(&p.surf.nb)));
+        self.render.paint_all(g, &p.mask);
+    }
+
+    /// One touch of the brush. `eye` and `dir` are a ray in the part's own space.
+    pub fn dab(&mut self, eye: DVec3, dir: DVec3, erase: bool) {
+        let r = self.prefs.brush_size;
+        let kind = self.prefs.brush;
+        let crease = self.prefs.crease;
+        let Some(p) = self.paint_on() else { return };
+        let Some(mut hit) = p.surf.pick(eye, dir) else { return };
+        if kind != BrushKind::Fill {
+            let at = hit.p;
+            let near = move |m: &TriMesh, i: usize| closest_on_tri(at, m.tri(i)).distance(at) < r * 1.15;
+            // Only coarse triangles need splitting; dense sculpts skip the search.
+            let coarse = p.surf.tree.in_sphere(&p.surf.m, at, r).into_iter().any(|t| {
+                let [a, b, c] = p.surf.m.tri(t);
+                a.distance(b).max(b.distance(c)).max(c.distance(a)) > r * 0.4
+            });
+            if coarse && self.refine(near, r * 0.4) {
+                let Some(h) = self.paint.as_ref().and_then(|p| p.surf.pick(eye, dir)) else { return };
+                hit = h;
+            }
+        }
+        let Some(p) = &mut self.paint else { return };
+        let mut tris = match kind {
+            BrushKind::Surface => p.surf.brush(&hit, r, true),
+            BrushKind::Ball => p.surf.brush(&hit, r, false),
+            BrushKind::Fill => p.surf.fill_to_creases(hit.tri, crease),
+        };
+        tris.retain(|&t| p.mask[t] == erase);
+        tris.iter().for_each(|&t| p.mask[t] = !erase);
+        if tris.len() > 20_000 {
+            self.repaint_mask();
+        } else if let Some(g) = self.gpu.get(&(Arc::as_ptr(&p.surf) as usize)) {
+            self.render.paint_some(g, &tris, !erase);
+        }
+    }
+
+    pub fn change_mask(&mut self, f: impl Fn(bool) -> bool) {
+        self.begin_paint();
+        if let Some(p) = &mut self.paint {
+            p.mask.iter_mut().for_each(|m| *m = f(*m));
+            p.stops.clear();
+            p.line.clear();
+        }
+        self.repaint_mask();
+        self.preview();
+    }
+
+    /// Next corner of a drawn outline; clicking the first one again closes it.
+    pub fn outline_click(&mut self, eye: DVec3, dir: DVec3, close: bool) {
+        let snap = self.prefs.snap;
+        let Some(size) = self.current().map(|p| p.bounds.size().length()) else { return };
+        let Some(p) = self.paint_on() else { return };
+        let fine = size / 90.0;
+        if !close {
+            let Some(h) = p.surf.pick(eye, dir) else { return };
+            let at = h.p;
+            self.refine(move |m, i| closest_on_tri(at, m.tri(i)).distance(at) < fine * 2.0, fine);
+            let p = self.paint.as_mut().unwrap();
+            let Some(h) = p.surf.pick(eye, dir) else { return };
+            let c = p.surf.nearest_corner(&h);
+            if p.stops.last() == Some(&c) {
+                return;
+            }
+            p.stops.push(c);
+        } else if p.stops.len() < 3 {
+            return self.say("Click at least three points before closing the outline.", true);
+        }
+        // Coarse models get finer triangles along the line, so it can run straight.
+        for _ in 0..4 {
+            let p = self.paint.as_mut().unwrap();
+            p.line = route(&p.surf, &p.stops, close, snap);
+            let on: std::collections::HashSet<u32> = p.line.iter().copied().collect();
+            if !self.refine(|m, i| m.t[i].iter().any(|k| on.contains(k)), fine) {
+                break;
+            }
+        }
+        if close {
+            let p = self.paint.as_mut().unwrap();
+            p.line = route(&p.surf, &p.stops, true, snap);
+            let inside = p.surf.enclosed(&p.line);
+            p.stops.clear();
+            p.line.clear();
+            match inside {
+                Some(tris) => {
+                    self.begin_paint();
+                    let p = self.paint.as_mut().unwrap();
+                    tris.into_iter().for_each(|t| p.mask[t] = true);
+                    self.repaint_mask();
+                    self.preview();
+                }
+                None => self.say("That outline doesn't close off an area. Take it all the way around the part.", true),
+            }
+        }
+    }
+
+    pub fn outline_back(&mut self) {
+        let snap = self.prefs.snap;
+        if let Some(p) = &mut self.paint {
+            p.stops.pop();
+            p.line = route(&p.surf, &p.stops, false, snap);
+        }
+    }
+
+    /// A click on a limb puts the plane squarely across it.
+    pub fn across_limb(&mut self, eye: DVec3, dir: DVec3) {
+        let Some(p) = self.current().filter(|p| !p.pin) else { return };
+        let found = p.surf.pick(eye, dir).and_then(|h| p.surf.limb(&h).map(|l| (h.p, l)));
+        match found {
+            Some((at, (o, n))) => {
+                self.plane = Some((o, n));
+                self.only = Some(at);
+                self.preview();
+            }
+            None => self.say("No way around the model was found there. Try a narrower spot.", true),
+        }
+    }
+}
+
+fn route(s: &Surface, stops: &[u32], close: bool, snap: bool) -> Vec<u32> {
+    let n = stops.len();
+    let legs = if close { n } else { n.saturating_sub(1) };
+    let mut out = Vec::new();
+    for i in 0..legs {
+        if let Some(p) = s.path(stops[i], stops[(i + 1) % n], snap) {
+            out.extend(&p[..p.len() - 1]);
+        }
+    }
+    if !close {
+        out.extend(stops.last());
+    }
+    out
+}
+
+impl eframe::App for App {
+    fn save(&mut self, s: &mut dyn eframe::Storage) {
+        if self.script.is_none() {
+            eframe::set_value(s, "prefs", &self.prefs);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.dark = ui.visuals().dark_mode;
+        self.poll();
+        crate::script::step(self);
+        self.keys_and_drops();
+        self.panels(ui);
+        if self.ctx.input(|i| i.viewport().close_requested()) && !self.saved && !self.leaving && self.script.is_none() {
+            self.ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.dialog = Dialog::Quit;
+        }
+    }
+}
