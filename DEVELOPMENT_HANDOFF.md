@@ -1,7 +1,7 @@
 # Development handoff
 
-- **Version:** 2.1.0 in the code: see-through and section views, cuts through many blocks, and combining parts. 2.0.0, the first native Windows version, is the last one published.
-- **Approved by the owner (history, not a standing yes):** merging, signing and publishing 2.0.0, and turning the web address into a download page.
+- **Version:** 2.1.0, published 2026-12-24: see-through and section views, cuts through many blocks, and combining parts.
+- **Approved by the owner:** publishing each version once its checks pass, and using the web address as a download page.
 - **Settings:** `%APPDATA%\Keymaster` (eframe's storage). Updates: `%LOCALAPPDATA%\Keymaster\updates`.
 
 ## Checked
