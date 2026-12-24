@@ -1,11 +1,11 @@
 //! The 3D view: drawing the scene, the cut plane's handles, and what the mouse does.
 
-use crate::app::{App, BrushKind, Ready, Tool};
+use crate::app::{App, BrushKind, Ready, Section, Tool};
 use crate::model::{bounds, plan_spread, Part};
-use crate::render::{rgba, Item, Line, View};
+use crate::render::{rgba, Item, ItemKind, Line, View};
 use crate::theme::{self, PARTS};
 use eframe::egui::*;
-use keymaster_core::glam::{DVec2, DVec3};
+use keymaster_core::glam::{DVec2, DVec3, Vec3 as Vec3f};
 use keymaster_core::mesh::Aabb;
 use std::sync::Arc;
 
@@ -38,15 +38,75 @@ impl App {
         plan_spread(&r.plan.pieces, i) * self.spread_mm()
     }
 
+    /// Everything in view, with the parts where the spread puts them.
+    pub fn shown_box(&self) -> Aabb {
+        let mut b = Aabb::EMPTY;
+        for p in self.parts.iter().filter(|p| p.visible) {
+            let o = self.part_offset(p);
+            b.add(p.bounds.min + o);
+            b.add(p.bounds.max + o);
+        }
+        if let (Some(Ok(r)), Some(p)) = (&self.ready, self.current()) {
+            for i in 0..r.pieces.len() {
+                let o = self.part_offset(p) + self.piece_offset(r, i);
+                r.plan.pieces.parts[i].v.iter().for_each(|v| b.add(*v + o));
+            }
+        }
+        b
+    }
+
+    /// Opens the model at the side facing the viewer, through a key where there is one.
+    pub fn toggle_section(&mut self) {
+        if self.section.take().is_some() {
+            return;
+        }
+        let back = self.cam.back();
+        let axis = if back.x.abs() > back.y.abs() { 0 } else { 1 };
+        self.section = Some(self.section_on(axis, back[axis] < 0.0));
+    }
+
+    pub fn section_on(&self, axis: usize, flip: bool) -> Section {
+        let planned = || match (&self.ready, self.current()) {
+            (Some(Ok(r)), Some(p)) => r.plan.joints.first().map(|j| {
+                let f = &r.plan.pieces.faces[j.face];
+                let own = if r.plan.settings.swap { f.b } else { f.a };
+                let split = if r.pieces.is_empty() { DVec3::ZERO } else { self.piece_offset(r, own) };
+                f.frame.at(j.at, f.height(j.at)) + self.part_offset(p) + split
+            }),
+            _ => None,
+        };
+        let built = |p: &Part| p.keys.first().map(|k| k.bounds().center() + self.part_offset(p));
+        let key = planned().or_else(|| self.current().and_then(built)).or_else(|| self.parts.iter().filter(|p| p.visible).find_map(built));
+        Section { axis, at: key.unwrap_or_else(|| self.shown_box().center())[axis], flip }
+    }
+
+    /// Moves the start of a ray past what the section hides. `None` when all of it is hidden.
+    fn into_view(&self, o: DVec3, d: DVec3) -> Option<DVec3> {
+        let Some((n, at)) = self.section.map(|s| s.plane()) else { return Some(o) };
+        let (out, toward) = (o.dot(n) - at, -d.dot(n));
+        if out <= 0.0 {
+            Some(o)
+        } else if toward > 1e-9 {
+            Some(o + d * (out / toward))
+        } else {
+            None
+        }
+    }
+
+    fn in_view(&self, p: DVec3) -> bool {
+        self.section.map(|s| s.plane()).is_none_or(|(n, at)| p.dot(n) <= at + 1e-6)
+    }
+
     /// Part under a screen point, with the ray in that part's space.
     fn part_at(&self, rect: Rect, p: Pos2) -> Option<(u64, DVec3, DVec3)> {
         let (o, d) = self.cam.ray(rect, p);
+        let o = self.into_view(o, d)?;
         self.parts
             .iter()
             .filter(|p| p.visible)
             .filter_map(|p| {
-                let o = o - self.part_offset(p);
-                p.surf.pick(o, d).map(|h| (h.t, p.id, o))
+                let off = self.part_offset(p);
+                p.surf.pick(o - off, d).filter(|h| self.in_view(h.p + off)).map(|h| (h.t, p.id, o - off))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, id, o)| (id, o, d))
@@ -57,6 +117,13 @@ impl App {
         let part = self.current()?;
         let (o, d) = self.cam.ray(rect, p);
         Some((o - self.part_offset(part), d))
+    }
+
+    /// The same, starting where the section leaves something to see.
+    fn seen_ray(&self, rect: Rect, p: Pos2) -> Option<(DVec3, DVec3)> {
+        let off = self.part_offset(self.current()?);
+        let (o, d) = self.cam.ray(rect, p);
+        Some((self.into_view(o, d)? - off, d))
     }
 
     pub fn viewport(&mut self, ui: &mut Ui) {
@@ -90,6 +157,12 @@ impl App {
                 }
             }
         }
+        let inside = self.see_through || self.section.is_some();
+        if inside {
+            for k in self.parts.iter().filter(|p| p.visible).flat_map(|p| &p.keys) {
+                self.gpu.entry(Arc::as_ptr(k) as usize).or_insert_with(|| self.render.upload(k, None));
+            }
+        }
         let mut items = Vec::new();
         let mut lines = Vec::new();
         let mut seams = Vec::new();
@@ -101,6 +174,9 @@ impl App {
         };
         let split = ready.is_some_and(|r| !r.pieces.is_empty()) && !matches!(self.drag, Drag::Paint { .. });
         for p in self.parts.iter().filter(|p| p.visible) {
+            for g in p.keys.iter().filter(|_| inside).filter_map(|k| self.gpu.get(&(Arc::as_ptr(k) as usize))) {
+                items.push(Item { mesh: g, offset: self.part_offset(p), color: accent, paint: accent, glow: 0.0, kind: ItemKind::Inner });
+            }
             let on = self.is_chosen(p.id);
             if self.selected == Some(p.id) && split {
                 continue;
@@ -112,19 +188,22 @@ impl App {
                 color: rgba(PARTS[p.color % PARTS.len()]),
                 paint: accent,
                 glow: if on && !self.also.is_empty() { 0.3 } else if on && quiet { 0.10 } else { 0.0 },
+                kind: ItemKind::Part,
             });
         }
         let home = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
         if let Some(r) = ready {
-            let base = self.current().map_or(0, |p| p.color);
+            let detail: Vec<usize> = r.plan.pieces.parts.iter().map(|m| m.t.len()).collect();
+            let colors = self.current().map_or(vec![], |p| self.piece_colors(p, &detail));
             if split {
                 for (i, g) in r.pieces.iter().enumerate() {
                     items.push(Item {
                         mesh: g,
                         offset: home + self.piece_offset(r, i),
-                        color: rgba(PARTS[(base + i) % PARTS.len()]),
+                        color: rgba(PARTS[colors.get(i).map_or(i, |c| *c) % PARTS.len()]),
                         paint: accent,
                         glow: 0.0,
+                        kind: ItemKind::Part,
                     });
                 }
             }
@@ -138,6 +217,7 @@ impl App {
                     color: rgba(c),
                     paint: accent,
                     glow: 0.0,
+                    kind: ItemKind::Key,
                 });
             }
             if self.spread < 0.02 || !split {
@@ -168,6 +248,10 @@ impl App {
             }
         }
 
+        // Seams on the hidden side would float in the air.
+        let there = |l: &Line| self.in_view((Vec3f::from(l.a) + Vec3f::from(l.b)).as_dvec3() * 0.5);
+        seams.retain(there);
+
         let ppp = ui.ctx().pixels_per_point();
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
         let span = all.size().length().max(300.0) + self.spread_mm() * 2.0;
@@ -179,6 +263,9 @@ impl App {
             size,
             scale: ppp,
             sky: pal.sky.map(rgba),
+            see_through: self.see_through,
+            cut: self.section.map(|s| s.plane()),
+            mid: (all.center(), all.size().length() + self.spread_mm() * 2.0),
         };
         self.render.draw(&view, &items, &lines, &seams)
     }
@@ -272,7 +359,7 @@ impl App {
         }
         if let Some(h) = self.hover {
             if self.tool == Tool::Paint && self.prefs.brush != BrushKind::Fill && !matches!(self.drag, Drag::Orbit | Drag::Pan) {
-                if let Some((o, d)) = self.own_ray(rect, h) {
+                if let Some((o, d)) = self.seen_ray(rect, h) {
                     if let Some(hit) = self.current().and_then(|p| p.surf.pick(o, d).map(|x| x.p + self.part_offset(p))) {
                         let r = (self.prefs.brush_size / self.cam.pixel(rect, hit)) as f32;
                         paint.circle_stroke(h, r + 1.0, Stroke::new(1.0, pal.bg));
@@ -371,7 +458,7 @@ impl App {
 
         // Painting starts on the press itself, everything else once the pointer moves.
         if self.tool == Tool::Paint && self.busy.is_none() && !mods.command && self.also.is_empty() && resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) && self.drag == Drag::None {
-            if let Some((o, d)) = self.own_ray(rect, pos) {
+            if let Some((o, d)) = self.seen_ray(rect, pos) {
                 if self.current().is_some_and(|p| !p.pin && p.surf.pick(o, d).is_some()) && self.part_at(rect, pos).is_some_and(|h| Some(h.0) == self.selected) {
                     self.begin_paint();
                     self.drag = Drag::Paint { erase: mods.shift };
@@ -396,7 +483,7 @@ impl App {
                         .max(3.0);
                     let n = ((delta.length() / step).ceil() as usize).clamp(1, 24);
                     for i in 1..=n {
-                        if let Some((o, d)) = self.own_ray(rect, from + delta * (i as f32 / n as f32)) {
+                        if let Some((o, d)) = self.seen_ray(rect, from + delta * (i as f32 / n as f32)) {
                             self.dab(o, d, erase);
                         }
                     }
@@ -455,7 +542,7 @@ impl App {
         }
         if resp.double_clicked() && self.tool == Tool::Plane && self.busy.is_none() {
             // Bring the plane to the spot.
-            if let (Some((o, d)), Some((_, n))) = (self.own_ray(rect, pos), self.plane) {
+            if let (Some((o, d)), Some((_, n))) = (self.seen_ray(rect, pos), self.plane) {
                 if let Some(h) = self.current().and_then(|p| p.surf.pick(o, d)) {
                     self.plane = Some((h.p, n));
                     self.preview();

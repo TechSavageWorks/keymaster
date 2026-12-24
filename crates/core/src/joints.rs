@@ -450,6 +450,8 @@ pub struct Built {
     pub parts: Vec<TriMesh>,
     /// Loose dowels to print, standing at the origin.
     pub pins: Vec<TriMesh>,
+    /// False when the keys had to be left out.
+    pub keyed: bool,
     /// One per cut face, for closing it again.
     pub seams: Vec<Seam>,
     pub warnings: Vec<String>,
@@ -513,7 +515,7 @@ pub fn build(p: &Pieces, joints: &[Joint], s: &Settings) -> Built {
         // Half a joint is worse than none: a peg needs its socket.
         let why = done.iter().find_map(|d| d.as_ref().err()).unwrap();
         warnings.push(format!("Cut without keys. {why}"));
-        return Built { parts: p.parts.clone(), pins: vec![], seams, warnings };
+        return Built { parts: p.parts.clone(), pins: vec![], keyed: false, seams, warnings };
     }
-    Built { parts: done.into_iter().map(|d| d.unwrap()).collect(), pins, seams, warnings }
+    Built { parts: done.into_iter().map(|d| d.unwrap()).collect(), pins, keyed: true, seams, warnings }
 }

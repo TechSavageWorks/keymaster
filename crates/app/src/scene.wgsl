@@ -5,19 +5,23 @@ struct Frame {
     up: vec4<f32>,
     // Width, height, pixels per point, unused.
     view: vec4<f32>,
+    // Cross section: what lies beyond this plane is hidden. Normal and distance.
+    cut: vec4<f32>,
+    // Middle and half size of the scene, to know how large to draw the cut plane.
+    mid: vec4<f32>,
 }
 struct Item {
     move_by: vec4<f32>,
     color: vec4<f32>,
     paint: vec4<f32>,
-    // Emphasis, flat shading off/on, unused, unused.
+    // Emphasis, step toward the eye, hatched when cut, darkness behind.
     look: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var<uniform> item: Item;
 
 struct MeshOut {
-    @builtin(position) clip: vec4<f32>,
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) paint: f32,
@@ -28,13 +32,15 @@ fn mesh_vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) pa
     var o: MeshOut;
     o.world = p + item.move_by.xyz;
     o.clip = frame.clip * vec4(o.world, 1.0);
+    o.clip.z -= item.look.y * o.clip.w;
     o.normal = n;
     o.paint = paint;
     return o;
 }
 
-@fragment
-fn mesh_fs(i: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn hidden(p: vec3<f32>) -> bool { return dot(p, frame.cut.xyz) > frame.cut.w; }
+
+fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     let v = normalize(frame.eye.xyz - i.world);
     var n = normalize(i.normal);
     if (dot(n, v) < 0.0) { n = -n; }
@@ -42,7 +48,7 @@ fn mesh_fs(i: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<
     let key = normalize(frame.right.xyz * -0.45 + frame.up.xyz * 0.65 + back * 0.75);
     let fill = normalize(frame.right.xyz * 0.8 + frame.up.xyz * -0.1 + back * 0.5);
     var c = mix(item.color.rgb, item.paint.rgb, i.paint * item.paint.a);
-    if (!front && item.color.a >= 1.0) { c = mix(c, vec3(0.55, 0.16, 0.12), 0.6); }
+    if (!front) { c = mix(c, vec3(0.55, 0.16, 0.12), 0.6); }
     let sky = 0.5 + 0.5 * n.z;
     let wrap = max(dot(n, key) * 0.8 + 0.2, 0.0);
     var lit = c * (0.20 + 0.16 * sky + 0.78 * wrap * wrap + 0.16 * max(dot(n, fill), 0.0));
@@ -51,8 +57,56 @@ fn mesh_fs(i: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<
     // A soft darkening toward the silhouette makes folds readable.
     let rim = 1.0 - max(dot(n, v), 0.0);
     lit *= 1.0 - 0.28 * rim * rim * rim;
-    lit = mix(lit, item.paint.rgb, item.look.x);
-    return vec4(lit * item.color.a, item.color.a);
+    return mix(lit, item.paint.rgb, item.look.x);
+}
+
+@fragment
+fn mesh_fs(i: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (hidden(i.world)) { discard; }
+    return vec4(shade(i, front), 1.0);
+}
+
+// Like tinted glass: clear where it faces you, denser toward the edges.
+@fragment
+fn glass_fs(i: MeshOut) -> @location(0) vec4<f32> {
+    if (hidden(i.world)) { discard; }
+    let facing = abs(dot(normalize(i.normal), normalize(frame.eye.xyz - i.world)));
+    let a = mix(0.80, 0.34, smoothstep(0.0, 0.8, facing));
+    return vec4(shade(i, true) * a * (1.15 + 0.65 * item.look.w), a);
+}
+
+// Keys behind the glass, lit up again so they stand out.
+@fragment
+fn lamp_fs(i: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (hidden(i.world) || !front) { discard; }
+    return vec4(shade(i, true) * 0.7, 0.7);
+}
+
+// Only depth or the stencil is written.
+@fragment
+fn mark_fs(i: MeshOut) -> @location(0) vec4<f32> {
+    if (hidden(i.world)) { discard; }
+    return vec4(0.0);
+}
+
+// The cut plane, drawn only where the stencil says it is inside something.
+struct CapOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32> }
+@vertex
+fn cap_vs(@builtin(vertex_index) i: u32) -> CapOut {
+    let n = frame.cut.xyz;
+    let c = frame.mid.xyz - n * (dot(frame.mid.xyz, n) - frame.cut.w);
+    let u = abs(n.yzx) * (f32(i & 1u) * 2.0 - 1.0);
+    let v = abs(n.zxy) * (f32(i >> 1u) * 2.0 - 1.0);
+    var o: CapOut;
+    o.world = c + (u + v) * frame.mid.w;
+    o.clip = frame.clip * vec4(o.world, 1.0);
+    return o;
+}
+@fragment
+fn cap_fs(i: CapOut) -> @location(0) vec4<f32> {
+    let across = abs(fract((i.clip.x + i.clip.y) / (9.0 * frame.view.z)) - 0.5) * 9.0;
+    let hatch = (1.0 - smoothstep(0.35, 1.1, across)) * item.look.z;
+    return vec4(item.color.rgb * mix(0.94, 0.62, hatch), 1.0);
 }
 
 struct LineOut {

@@ -1,7 +1,7 @@
 //! Top bar, parts list, tool settings, messages and dialogs.
 
 use crate::app::{App, BrushKind, Dialog, Tool, KINDS, SHAPES};
-use crate::model::{bounds, Format};
+use crate::model::Format;
 use crate::theme::{self, bold, heading, hint, icon_button, number, primary, row, segmented, slider, PARTS};
 use crate::update;
 use eframe::egui::*;
@@ -52,7 +52,13 @@ impl App {
             self.cut();
         }
         if hit(Modifiers::NONE, Key::F) {
-            self.cam.frame(self.scene_box(), false);
+            self.cam.frame(self.shown_box(), false);
+        }
+        if hit(Modifiers::NONE, Key::X) {
+            self.see_through ^= true;
+        }
+        if hit(Modifiers::NONE, Key::C) && !self.parts.is_empty() {
+            self.toggle_section();
         }
         if hit(Modifiers::NONE, Key::Escape) {
             self.placing_key = false;
@@ -80,10 +86,6 @@ impl App {
                 self.prefs.brush_size = (self.prefs.brush_size * by).clamp(0.2, 60.0);
             }
         }
-    }
-
-    fn scene_box(&self) -> keymaster_core::mesh::Aabb {
-        bounds(self.parts.iter().filter(|p| p.visible))
     }
 
     pub fn panels(&mut self, ui: &mut Ui) {
@@ -708,27 +710,61 @@ impl App {
 
     fn view_bar(&mut self, ui: &mut Ui, rect: Rect) {
         let pal = theme::of(ui);
-        let size = vec2(380.0f32.min(rect.width() - 20.0), 44.0);
-        let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 34.0), size);
-        ui.painter().rect(r, 10.0, pal.panel.gamma_multiply(0.94), Stroke::new(1.0, pal.line), StrokeKind::Inside);
-        ui.scope_builder(UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+        let width = 600.0f32.min(rect.width() - 20.0);
+        let place = |ui: &mut Ui, up: f32| {
+            let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 34.0 - up), vec2(width, 44.0));
+            ui.painter().rect(r, 10.0, pal.panel.gamma_multiply(0.94), Stroke::new(1.0, pal.line), StrokeKind::Inside);
+            UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(Layout::left_to_right(Align::Center))
+        };
+        let wide = width > 520.0;
+        let b = place(ui, 0.0);
+        ui.scope_builder(b, |ui| {
             ui.label("Together");
-            ui.spacing_mut().slider_width = (ui.available_width() - 166.0).max(50.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - if wide { 372.0 } else { 236.0 }).max(40.0);
             let s = ui.add(Slider::new(&mut self.spread, 0.0..=1.0).show_value(false));
-            s.on_hover_text("Moves the pieces apart to look inside. The parts themselves don't change.");
+            s.on_hover_text("Moves the pieces apart. The parts themselves don't change.");
             ui.label("Apart");
             ui.separator();
+            let name = |i: &str, l: &str| if wide { format!("{i}  {l}") } else { i.to_string() };
+            if theme::toggle(ui, &name(icon::CUBE_TRANSPARENT, "See through"), "See through", self.see_through, "Shows the keys inside the parts  (X)").clicked() {
+                self.see_through ^= true;
+            }
+            if theme::toggle(ui, &name(icon::SQUARE_HALF, "Section"), "Section", self.section.is_some(), "Opens the model to look at a cross section  (C)").clicked() {
+                self.toggle_section();
+            }
+            ui.separator();
             if icon_button(ui, icon::CORNERS_OUT, "Show everything  (F)").clicked() {
-                self.cam.frame(self.scene_box(), false);
+                self.cam.frame(self.shown_box(), false);
             }
-            let r = icon_button(ui, icon::CUBE, "Show the printer's build volume");
-            if self.prefs.show_bed {
-                ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
-            }
-            if r.clicked() {
+            if theme::toggle(ui, icon::PRINTER, "Build volume", self.prefs.show_bed, "Show the printer's build volume").clicked() {
                 self.prefs.show_bed ^= true;
             }
         });
+        let Some(mut s) = self.section else { return };
+        let b = place(ui, 52.0);
+        ui.scope_builder(b, |ui| {
+            ui.label("Section");
+            let mut axis = s.axis;
+            ui.allocate_ui(vec2(132.0, 32.0), |ui| segmented(ui, "section", &mut axis, &[(0, "X"), (1, "Y"), (2, "Z")]));
+            if axis != s.axis {
+                // Open the side the person is looking at.
+                s = self.section_on(axis, self.cam.back()[axis] < 0.0);
+            }
+            let all = self.shown_box();
+            ui.spacing_mut().slider_width = (ui.available_width() - 146.0).max(40.0);
+            let (lo, hi) = (all.min[s.axis], all.max[s.axis].max(all.min[s.axis] + 0.1));
+            // Counted from the edge of the model. Showing a value rounds it, which isn't a move.
+            let was = (s.at - lo).clamp(0.0, hi - lo);
+            let mut at = was;
+            ui.add(Slider::new(&mut at, 0.0..=hi - lo).max_decimals(1).suffix(" mm"));
+            if (at - was).abs() > ROUNDING {
+                s.at = lo + at;
+            }
+            if ui.button("Flip").on_hover_text("Look at the other half").clicked() {
+                s.flip ^= true;
+            }
+        });
+        self.section = Some(s);
     }
 
     fn welcome(&mut self, ui: &mut Ui, rect: Rect) {
@@ -819,6 +855,8 @@ impl App {
                             ("Middle-drag, or Shift + right-drag", "Move the view"),
                             ("Wheel", "Zoom to the pointer"),
                             ("F", "Show everything"),
+                            ("X", "See through the parts to the keys"),
+                            ("C", "Show a cross section"),
                             ("1 to 6", "Choose a cutting tool"),
                             ("Enter", "Cut"),
                             ("Ctrl+click, Ctrl+J", "Choose more parts, combine them"),

@@ -237,6 +237,20 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
     r.on_hover_text(tip)
 }
 
+/// A button that stays pressed. `name` is what a screen reader says.
+pub fn toggle(ui: &mut Ui, text: &str, name: &str, on: bool, tip: &str) -> Response {
+    let p = of(ui);
+    let mut b = Button::new(text).min_size(vec2(32.0, 30.0));
+    if on {
+        b = b.fill(p.soft).stroke(Stroke::new(1.0, p.accent));
+    } else {
+        b = b.frame_when_inactive(false);
+    }
+    let r = ui.add(b);
+    r.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), on, name));
+    r.on_hover_text(tip)
+}
+
 /// Label on the left, control on the right.
 pub fn row<R>(ui: &mut Ui, label: &str, tip: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal(|ui| {
