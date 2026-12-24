@@ -56,7 +56,7 @@ Many models are dozens of closed shells pushed into each other. A flat cut at on
 
 - The version is in `Cargo.toml` (`[workspace.package]`). Bump it when the program changes, not for documentation.
 - To release: merge, write `docs/releases/v<version>.md`, run **Actions > Release** with the version. It builds, signs, checks the signature, runs the signed program and publishes. Unsigned builds are never published and releases are never replaced. See [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md).
-- **Publishing needs the owner's yes each time.** The owner approved 2.0.0 only.
+- **Publish when ready** (owner's standing yes, 2026-12-24): once the checks pass, merge, sign and publish without asking, then tell the owner.
 - The app finds updates through `/releases/latest`, so the asset must stay named `Keymaster.exe`.
 
 ## Working with the owner
