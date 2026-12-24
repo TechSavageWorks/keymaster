@@ -9,6 +9,7 @@ pub mod joints;
 pub mod mesh;
 pub mod repair;
 pub mod select;
+pub mod shells;
 pub mod solid;
 
 pub use glam;

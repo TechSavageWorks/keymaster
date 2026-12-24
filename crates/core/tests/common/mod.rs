@@ -88,3 +88,41 @@ pub fn assert_solid(m: &TriMesh, what: &str) {
 pub fn near(a: f64, b: f64, tol: f64, what: &str) {
     assert!((a - b).abs() <= tol, "{what}: {a} is not within {tol} of {b}");
 }
+
+/// A toy robot from separate blocks, the way hard-surface models are usually made. Some
+/// blocks sink into their neighbor, some only rest against it. The blocks, by name, are in
+/// the order of [`ROBOT`].
+pub fn robot() -> TriMesh {
+    let b = |c: [f64; 3], s: [f64; 3]| {
+        let (c, s) = (DVec3::from(c), DVec3::from(s) / 2.0);
+        box_mesh(c - s, c + s)
+    };
+    let mut list = vec![
+        b([0., 0., 75.], [40., 22., 34.]),   // chest
+        b([0., 0., 98.], [16., 16., 18.]),   // head
+        b([-5., -9., 100.], [3., 4., 3.]),   // eye
+        b([0., 0., 54.], [26., 16., 12.]),   // hips
+        b([-9., 0., 25.], [13., 15., 50.]),  // legs
+        b([9., 0., 25.], [13., 15., 50.]),
+        b([-27., 0., 78.], [16., 12., 12.]), // left arm
+        b([-31., 0., 60.], [11., 11., 28.]),
+        b([27., 0., 78.], [16., 12., 12.]),  // right arm
+        b([31., 0., 60.], [11., 11., 28.]),
+        b([31., 0., 40.], [9., 11., 14.]),   // right palm, up inside the forearm
+        b([25.5, 0., 36.], [4., 3., 8.]),    // thumb
+    ];
+    // Fingers rest flush against the bottom of the palm.
+    list.extend((0..4).map(|i| b([31., -4.2 + 2.8 * i as f64, 28.5], [6., 2.6, 9.])));
+    joined(&list)
+}
+
+pub const ROBOT: [&str; 16] = [
+    "chest", "head", "eye", "hips", "left leg", "right leg", "left shoulder", "left forearm", "right shoulder",
+    "right forearm", "palm", "thumb", "finger 1", "finger 2", "finger 3", "finger 4",
+];
+/// Middle of each block of the robot.
+pub fn robot_block(name: &str) -> DVec3 {
+    let i = ROBOT.iter().position(|n| *n == name).unwrap();
+    let m = robot();
+    m.v[i * 8..i * 8 + 8].iter().sum::<DVec3>() / 8.0
+}

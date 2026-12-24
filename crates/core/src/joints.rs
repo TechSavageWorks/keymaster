@@ -4,7 +4,7 @@ use crate::bvh::Bvh;
 use crate::cap::{self, Frame};
 use crate::cut::{CutFace, Pieces};
 use crate::mesh::TriMesh;
-use crate::solid;
+use crate::solid::{self, Seam};
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
 use std::f64::consts::{PI, TAU};
@@ -431,6 +431,8 @@ pub struct Built {
     pub parts: Vec<TriMesh>,
     /// Loose dowels to print, standing at the origin.
     pub pins: Vec<TriMesh>,
+    /// One per cut face, for closing it again.
+    pub seams: Vec<Seam>,
     pub warnings: Vec<String>,
 }
 
@@ -440,16 +442,21 @@ pub fn build(p: &Pieces, joints: &[Joint], s: &Settings) -> Built {
     let mut add: Vec<Vec<TriMesh>> = vec![vec![]; n];
     let mut sub: Vec<Vec<TriMesh>> = vec![vec![]; n];
     let mut pins = Vec::new();
+    let mut seams: Vec<Seam> =
+        p.faces.par_iter().map(|f| Seam { keys: vec![], bridge: solid::bridge(&f.skin, f.frame.n) }).collect();
     for j in joints.iter().filter(|j| j.problem.is_none()) {
         let f = &p.faces[j.face];
         match s.kind {
             Kind::None => {}
             Kind::Peg => {
+                seams[j.face].keys.push(body(f, j, s, !s.swap, 0.6, s.gap + 0.05, s.taper));
                 let (own, other) = if s.swap { (f.b, f.a) } else { (f.a, f.b) };
                 add[own].push(body(f, j, s, !s.swap, ROOT * 0.8, 0.0, s.taper));
                 sub[other].push(body(f, j, s, !s.swap, 0.5, s.gap, s.taper));
             }
             Kind::Dowel | Kind::Magnet => {
+                let grow = s.gap + 0.05;
+                seams[j.face].keys.push(body(f, j, s, true, j.length + grow, grow, 0.0));
                 sub[f.b].push(body(f, j, s, true, 0.5, s.gap, 0.0));
                 sub[f.a].push(body(f, j, s, false, 0.5, s.gap, 0.0));
                 if s.kind == Kind::Dowel {
@@ -487,7 +494,7 @@ pub fn build(p: &Pieces, joints: &[Joint], s: &Settings) -> Built {
         // Half a joint is worse than none: a peg needs its socket.
         let why = done.iter().find_map(|d| d.as_ref().err()).unwrap();
         warnings.push(format!("Cut without keys. {why}"));
-        return Built { parts: p.parts.clone(), pins: vec![], warnings };
+        return Built { parts: p.parts.clone(), pins: vec![], seams, warnings };
     }
-    Built { parts: done.into_iter().map(|d| d.unwrap()).collect(), pins, warnings }
+    Built { parts: done.into_iter().map(|d| d.unwrap()).collect(), pins, seams, warnings }
 }

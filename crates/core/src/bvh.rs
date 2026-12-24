@@ -145,6 +145,56 @@ impl Bvh {
         w
     }
 
+    /// Every place a ray meets the surface, nearest first, and whether it goes in there.
+    pub fn hits(&self, m: &TriMesh, o: DVec3, d: DVec3) -> Vec<(f64, bool)> {
+        let mut out = Vec::new();
+        let mut far = f64::INFINITY;
+        self.walk_ray(m, o, d, 0.0, &mut far, &mut |h, _| {
+            out.push((h.t, m.cross(h.tri).dot(d) < 0.0));
+        });
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    }
+
+    /// Triangles a plane may cross: a few too many, never too few.
+    pub fn near_plane(&self, o: DVec3, n: DVec3) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut stack = if self.nodes.is_empty() { vec![] } else { vec![0u32] };
+        while let Some(i) = stack.pop() {
+            let node = &self.nodes[i as usize];
+            let reach = (node.b.size() * 0.5).dot(n.abs());
+            if (node.b.center() - o).dot(n).abs() > reach * (1.0 + 1e-9) + 1e-9 {
+                continue;
+            }
+            if node.count > 0 {
+                out.extend(&self.order[node.at as usize..(node.at + node.count) as usize]);
+            } else {
+                stack.extend([i + 1, node.at]);
+            }
+        }
+        out
+    }
+
+    /// Whether the surface comes within `r` of a point.
+    pub fn within(&self, m: &TriMesh, p: DVec3, r: f64) -> bool {
+        let mut stack = if self.nodes.is_empty() { vec![] } else { vec![0u32] };
+        while let Some(i) = stack.pop() {
+            let n = &self.nodes[i as usize];
+            if box_dist2(&n.b, p) > r * r {
+                continue;
+            }
+            if n.count == 0 {
+                stack.extend([i + 1, n.at]);
+            } else if self.order[n.at as usize..(n.at + n.count) as usize]
+                .iter()
+                .any(|&t| closest_on_tri(p, m.tri(t as usize)).distance_squared(p) <= r * r)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Nearest point of the surface.
     pub fn nearest(&self, m: &TriMesh, p: DVec3) -> Option<Hit> {
         let mut best: Option<Hit> = None;

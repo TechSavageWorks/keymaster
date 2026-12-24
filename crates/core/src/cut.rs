@@ -6,10 +6,13 @@
 
 use crate::bvh::Bvh;
 use crate::cap::{self, Frame};
-use crate::mesh::{TriMesh, NONE};
+use crate::mesh::{Aabb, TriMesh, NONE};
+use crate::select::Surface;
+use crate::shells::{contact, tolerance, Shells};
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// A closed line where a cut crosses the surface.
 #[derive(Clone, Debug)]
@@ -105,10 +108,11 @@ fn settle(f: &[f64], scale: f64) -> Vec<f64> {
 /// A tip is a piece joined at one plain face, smaller than `volume`, that reaches no
 /// further than `reach` past the plane. `None` when nothing but tips would come off.
 pub fn cut_but_tips(
-    m: &TriMesh, nb: &[[u32; 3]], o: DVec3, n: DVec3, volume: f64, reach: f64,
+    s: &Surface, o: DVec3, n: DVec3, volume: f64, reach: f64,
 ) -> Result<Option<Pieces>, CutError> {
+    let (m, nb) = (&s.m, &s.nb);
     let field = plane_field(m, o, n);
-    let whole = cut(m, nb, &field, None, true)?;
+    let whole = cut_shells(m, nb, s.shells(), &field, None, true, Reach::Everywhere)?;
     let all = rings(m, nb, &field);
     let mut keep: Vec<bool> = vec![true; all.len()];
     for (i, p) in whole.parts.iter().enumerate() {
@@ -132,7 +136,7 @@ pub fn cut_but_tips(
         return Ok(None);
     }
     // Where what is left doesn't separate anything, the plain cut stands.
-    Ok(Some(cut(m, nb, &field, Some(&chosen), true).unwrap_or(whole)))
+    Ok(Some(cut_shells(m, nb, s.shells(), &field, Some(&chosen), true, Reach::Everywhere).unwrap_or(whole)))
 }
 
 /// Every closed line where the field changes sign, longest first.
@@ -141,18 +145,104 @@ pub fn rings(m: &TriMesh, nb: &[[u32; 3]], field: &[f64]) -> Vec<Ring> {
     rings_settled(m, nb, &settle(field, scale))
 }
 
-fn rings_settled(m: &TriMesh, nb: &[[u32; 3]], f: &[f64]) -> Vec<Ring> {
-    let neg = |k: u32| f[k as usize] < 0.0;
-    let crossed: Vec<u32> = (0..m.t.len() as u32)
-        .into_par_iter()
-        .filter(|&i| {
-            let t = m.t[i as usize];
-            neg(t[0]) != neg(t[1]) || neg(t[1]) != neg(t[2])
+/// The rings of a plane, found through the tree instead of going over every vertex.
+pub fn plane_rings(s: &Surface, o: DVec3, n: DVec3) -> Vec<Ring> {
+    let f = |k: u32| {
+        let d = (s.m.v[k as usize] - o).dot(n);
+        if d == 0.0 { 1e-12 } else { d }
+    };
+    let mut near = s.tree.near_plane(o, n);
+    near.retain(|&i| crosses(&s.m, &f, i));
+    trace(&s.m, &s.nb, &f, &near)
+}
+
+/// The ring that passes nearest to a point.
+pub fn nearest_ring(rings: &[Ring], p: DVec3) -> Option<usize> {
+    let d = |r: &Ring| r.p.iter().map(|q| q.distance_squared(p)).fold(f64::INFINITY, f64::min);
+    (0..rings.len()).min_by(|&a, &b| d(&rings[a]).total_cmp(&d(&rings[b])))
+}
+
+/// The rings to cut for a flat cut at one spot: the whole cross section nearest to `p`.
+pub fn rings_at(m: &TriMesh, rings: &[Ring], o: DVec3, n: DVec3, p: DVec3) -> Vec<usize> {
+    nearest_ring(rings, p).map_or(vec![], |r| section(rings, &Frame::new(o, n), r, tolerance(&m.bounds())))
+}
+
+/// Ring `from` and all rings of a flat cut it touches, overlaps or lies in, and so on: the
+/// whole cross section at that spot, however many shells it is made of.
+pub fn section(rings: &[Ring], f: &Frame, from: usize, tol: f64) -> Vec<usize> {
+    struct Flat {
+        p: Vec<DVec2>,
+        lo: DVec2,
+        hi: DVec2,
+    }
+    let flat: Vec<Flat> = rings
+        .iter()
+        .map(|r| {
+            let p: Vec<DVec2> = r.p.iter().map(|q| f.to_2d(*q)).collect();
+            let lo = p.iter().copied().fold(DVec2::INFINITY, DVec2::min);
+            let hi = p.iter().copied().fold(DVec2::NEG_INFINITY, DVec2::max);
+            Flat { p, lo, hi }
         })
         .collect();
+    let meet = |a: &Flat, b: &Flat| {
+        let (lo, hi) = (a.lo.max(b.lo) - tol, a.hi.min(b.hi) + tol);
+        if lo.cmpgt(hi).any() {
+            return false;
+        }
+        if cap::inside(a.p[0], &b.p) || cap::inside(b.p[0], &a.p) {
+            return true;
+        }
+        let near = |l: &Flat| -> Vec<(DVec2, DVec2)> {
+            (0..l.p.len())
+                .map(|i| (l.p[i], l.p[(i + 1) % l.p.len()]))
+                .filter(|(p, q)| p.min(*q).cmple(hi).all() && p.max(*q).cmpge(lo).all())
+                .collect()
+        };
+        let other = near(b);
+        near(a).iter().any(|&(p, q)| {
+            other.iter().any(|&(r, s)| {
+                let side = |a: DVec2, b: DVec2, c: DVec2| (b - a).perp_dot(c - a);
+                side(p, q, r) * side(p, q, s) < 0.0 && side(r, s, p) * side(r, s, q) < 0.0
+                    || cap::seg_dist(p, r, s).min(cap::seg_dist(q, r, s)) <= tol
+                    || cap::seg_dist(r, p, q).min(cap::seg_dist(s, p, q)) <= tol
+            })
+        })
+    };
+    let mut got = vec![from];
+    let mut left: Vec<usize> = (0..rings.len()).filter(|&i| i != from).collect();
+    let mut i = 0;
+    while i < got.len() {
+        let a = got[i];
+        i += 1;
+        left.retain(|&b| {
+            let on = meet(&flat[a], &flat[b]);
+            if on {
+                got.push(b);
+            }
+            !on
+        });
+    }
+    got.sort_unstable();
+    got
+}
+
+fn crosses(m: &TriMesh, f: &impl Fn(u32) -> f64, i: u32) -> bool {
+    let s = m.t[i as usize].map(|k| f(k) < 0.0);
+    s[0] != s[1] || s[1] != s[2]
+}
+
+fn rings_settled(m: &TriMesh, nb: &[[u32; 3]], f: &[f64]) -> Vec<Ring> {
+    let f = |k: u32| f[k as usize];
+    let crossed: Vec<u32> = (0..m.t.len() as u32).into_par_iter().filter(|&i| crosses(m, &f, i)).collect();
+    trace(m, nb, &f, &crossed)
+}
+
+/// Links crossed triangles into closed rings, longest first.
+fn trace(m: &TriMesh, nb: &[[u32; 3]], f: &impl Fn(u32) -> f64, crossed: &[u32]) -> Vec<Ring> {
+    let neg = |k: u32| f(k) < 0.0;
     let mut seen: HashSet<u32> = HashSet::with_capacity(crossed.len());
     let mut out = Vec::new();
-    for &s in &crossed {
+    for &s in crossed {
         if seen.contains(&s) {
             continue;
         }
@@ -185,11 +275,23 @@ fn rings_settled(m: &TriMesh, nb: &[[u32; 3]], f: &[f64]) -> Vec<Ring> {
     out
 }
 
-fn crossing(m: &TriMesh, f: &[f64], a: u32, b: u32) -> DVec3 {
+fn crossing(m: &TriMesh, f: &impl Fn(u32) -> f64, a: u32, b: u32) -> DVec3 {
     // Same order for both triangles, so the point is bit for bit the same.
     let (a, b) = if a < b { (a, b) } else { (b, a) };
-    let (fa, fb) = (f[a as usize], f[b as usize]);
+    let (fa, fb) = (f(a), f(b));
     m.v[a as usize].lerp(m.v[b as usize], fa / (fa - fb))
+}
+
+/// Which side shells go to when no chosen ring crosses them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The cut is at one spot, so shells follow whatever they are most firmly attached to.
+    Here,
+    /// The cut divides everything: shells go to the side they are on.
+    Everywhere,
+    /// Like `Everywhere`, but shells hidden inside painted ones go with those, because
+    /// nobody could have painted them.
+    Painted,
 }
 
 /// Cuts along the chosen rings (indices into [`rings`]), or along all of them.
@@ -197,19 +299,29 @@ fn crossing(m: &TriMesh, f: &[f64], a: u32, b: u32) -> DVec3 {
 pub fn cut(
     m: &TriMesh, nb: &[[u32; 3]], field: &[f64], chosen: Option<&[usize]>, flat: bool,
 ) -> Result<Pieces, CutError> {
+    let reach = if chosen.is_some() { Reach::Here } else { Reach::Everywhere };
+    cut_shells(m, nb, &Shells::new(m, nb), field, chosen, flat, reach)
+}
+
+/// [`cut`] for a mesh whose shells are known. Except with `Reach::Here`, whole shells on
+/// different sides come apart even where no ring runs between them.
+pub fn cut_shells(
+    m: &TriMesh, nb: &[[u32; 3]], shells: &Shells, field: &[f64], chosen: Option<&[usize]>, flat: bool, reach: Reach,
+) -> Result<Pieces, CutError> {
     if nb.iter().any(|n| n.contains(&NONE)) {
         return Err(CutError::OpenMesh);
     }
     let f = settle(field, m.bounds().size().max_element());
     let all = rings_settled(m, nb, &f);
-    if all.is_empty() {
+    let divides = || f.iter().any(|x| *x < 0.0) && f.iter().any(|x| *x >= 0.0);
+    if all.is_empty() && (reach == Reach::Here || !divides()) {
         return Err(CutError::Misses);
     }
     let rings: Vec<&Ring> = match chosen {
         Some(c) => c.iter().filter_map(|&i| all.get(i)).collect(),
         None => all.iter().collect(),
     };
-    if rings.is_empty() {
+    if rings.is_empty() && !all.is_empty() {
         return Err(CutError::NoRingChosen);
     }
 
@@ -370,7 +482,43 @@ pub fn cut(
     }
 
     parts.par_iter_mut().for_each(|p| *p = TriMesh::from_shared(&v, std::mem::take(&mut p.t)));
-    settle_shells(&mut parts, &comp_side, &mut faces, &mut out);
+
+    // Which pieces each shell became.
+    let mut from: Vec<Vec<usize>> = vec![Vec::new(); shells.count];
+    let mut last = (NONE, usize::MAX);
+    for (tri, &s) in m.t.iter().zip(&shells.label) {
+        for k in *tri {
+            let mut c = label[k as usize];
+            if last == (s, c) {
+                continue;
+            }
+            last = (s, c);
+            while moved_to[c] != c {
+                c = moved_to[c];
+            }
+            if !from[s as usize].contains(&c) {
+                from[s as usize].push(c);
+            }
+        }
+    }
+    let mut lean = vec![0i64; count];
+    if reach != Reach::Here {
+        for (k, x) in f.iter().enumerate() {
+            lean[label[k]] += if *x >= 0.0 { 1 } else { -1 };
+        }
+    }
+    let crossed: Vec<bool> = comp_side.iter().map(|s| *s != 0).collect();
+    let mut g = Gather { parts, side: comp_side, crossed, trees: (0..count).map(|_| OnceLock::new()).collect(), tol: tolerance(&m.bounds()) };
+    if reach != Reach::Here {
+        for c in (0..count).filter(|&c| !g.crossed[c]) {
+            g.side[c] = if lean[c] >= 0 { 1 } else { 2 };
+        }
+    }
+    let pairs = g.pairs(shells, &from);
+    if reach == Reach::Painted {
+        g.take_hidden(&pairs);
+    }
+    g.settle(&pairs, faces, &mut out);
     Ok(out)
 }
 
@@ -435,91 +583,171 @@ fn group_rings(m: &TriMesh, f: &[f64], rings: &[&Ring]) -> Vec<Vec<usize>> {
     groups
 }
 
-/// Puts shells the cut never touched (eyes, inner hollows, loose bits) with the piece they
-/// sit in, and keeps overlapping shells of one side together as one part.
-fn settle_shells(parts: &mut Vec<TriMesh>, side: &[u8], faces: &mut Vec<CutFace>, out: &mut Pieces) {
-    let n = parts.len();
-    let mut home: Vec<usize> = (0..n).collect();
-    let live: Vec<usize> = (0..n).filter(|&i| !parts[i].t.is_empty()).collect();
-    let trees: HashMap<usize, Bvh> =
-        live.par_iter().map(|&i| (i, Bvh::new(&parts[i]))).collect();
-    let boxes: Vec<_> = parts.iter().map(|p| p.bounds()).collect();
-    fn find(h: &mut [usize], mut i: usize) -> usize {
-        while h[i] != i {
-            h[i] = h[h[i]];
-            i = h[i];
-        }
-        i
-    }
-    let cut: Vec<usize> = live.iter().copied().filter(|&i| side[i] != 0).collect();
-    for (x, &i) in cut.iter().enumerate() {
-        for &j in &cut[x + 1..] {
-            if side[i] == side[j]
-                && boxes[i].overlaps(&boxes[j])
-                && find(&mut home, i) != find(&mut home, j)
-                && touching(&parts[i], &trees[&i], &parts[j], &trees[&j])
-            {
-                let (a, b) = (find(&mut home, i), find(&mut home, j));
-                home[b] = a;
-            }
-        }
-    }
-    for &i in live.iter().filter(|&&i| side[i] == 0) {
-        let p = parts[i].v[0];
-        let best = cut
-            .iter()
-            .map(|&j| {
-                let d = trees[&j].nearest(&parts[j], p).map_or(f64::INFINITY, |h| h.t);
-                (if trees[&j].winding(&parts[j], p) > 0 { -1.0 } else { d }, j)
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((_, j)) = best {
-            home[i] = find(&mut home, j);
-        }
-    }
-    let mut index = vec![usize::MAX; n];
-    // Positive side first, biggest first, so the order is steady while a cut is moved.
-    let mut roots: Vec<(usize, f64)> = Vec::new();
-    for &i in &live {
-        let r = find(&mut home, i);
-        let vol = parts[i].volume();
-        match roots.iter_mut().find(|x| x.0 == r) {
-            Some(x) => x.1 += vol,
-            None => roots.push((r, vol)),
-        }
-    }
-    roots.sort_by(|a, b| side[a.0].cmp(&side[b.0]).then(b.1.total_cmp(&a.1)));
-    for (k, (r, _)) in roots.iter().enumerate() {
-        index[*r] = k;
-        out.parts.push(TriMesh::default());
-        out.positive.push(side[*r] == 1);
-    }
-    for i in live {
-        let k = index[find(&mut home, i)];
-        out.parts[k].append(&parts[i]);
-    }
-    for fc in faces.iter_mut() {
-        fc.a = index[find(&mut home, fc.a)];
-        fc.b = index[find(&mut home, fc.b)];
-    }
-    out.faces = std::mem::take(faces);
+/// Sorts the pieces of a cut into parts.
+struct Gather {
+    parts: Vec<TriMesh>,
+    /// 1 positive, 2 negative, 0 not known yet.
+    side: Vec<u8>,
+    /// Pieces the cut runs through, rather than shells it left whole.
+    crossed: Vec<bool>,
+    trees: Vec<OnceLock<Bvh>>,
+    tol: f64,
 }
 
-/// Whether two solids overlap.
-fn touching(a: &TriMesh, ta: &Bvh, b: &TriMesh, tb: &Bvh) -> bool {
-    if ta.winding(a, b.v[0]) > 0 || tb.winding(b, a.v[0]) > 0 {
-        return true;
+impl Gather {
+    fn tree(&self, i: usize) -> &Bvh {
+        self.trees[i].get_or_init(|| Bvh::new(&self.parts[i]))
     }
-    let hits = |m: &TriMesh, o: &TriMesh, t: &Bvh| {
-        let ob = o.bounds();
-        m.t.par_iter().any(|t3| {
-            (0..3).any(|k| {
-                let (p, q) = (m.v[t3[k] as usize], m.v[t3[(k + 1) % 3] as usize]);
-                p.min(q).cmple(ob.max).all()
-                    && p.max(q).cmpge(ob.min).all()
-                    && t.ray(o, p, q - p, 0.0, 1.0).is_some()
+
+    fn may_join(&self, i: usize, j: usize) -> bool {
+        self.side[i] == self.side[j] || self.side[i] == 0 || self.side[j] == 0
+    }
+
+    /// Pieces that touch, with the size of the place, largest first. Whole shells touch
+    /// where they did before; only what the cut changed is looked at again.
+    fn pairs(&self, shells: &Shells, from: &[Vec<usize>]) -> Vec<(f64, usize, usize)> {
+        let mut ask: Vec<(usize, usize, f64)> = Vec::new();
+        for list in from {
+            for (x, &i) in list.iter().enumerate() {
+                ask.extend(list[x + 1..].iter().map(|&j| (i.min(j), i.max(j), 0.0)));
+            }
+        }
+        for &(s, t, w) in &shells.links {
+            for &i in &from[s as usize] {
+                ask.extend(from[t as usize].iter().filter(|&&j| j != i).map(|&j| (i.min(j), i.max(j), w)));
+            }
+        }
+        ask.sort_by_key(|a| (a.0, a.1));
+        ask.dedup_by_key(|a| (a.0, a.1));
+        let mut out: Vec<(f64, usize, usize)> = ask
+            .into_par_iter()
+            .filter_map(|(i, j, w)| {
+                if !self.crossed[i] && !self.crossed[j] {
+                    return Some((w, i, j));
+                }
+                if !self.may_join(i, j) || self.parts[i].t.is_empty() || self.parts[j].t.is_empty() {
+                    return None;
+                }
+                contact(&self.parts[i], self.tree(i), &self.parts[j], self.tree(j), self.tol).map(|w| (w, i, j))
             })
-        })
-    };
-    hits(a, b, tb) || hits(b, a, ta)
+            .collect();
+        out.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+        out
+    }
+
+    /// Unpainted shells wholly inside painted ones change sides.
+    fn take_hidden(&mut self, pairs: &[(f64, usize, usize)]) {
+        loop {
+            let hidden: Vec<usize> = (0..self.parts.len())
+                .into_par_iter()
+                .filter(|&i| self.side[i] == 2 && !self.crossed[i] && !self.parts[i].t.is_empty())
+                .filter(|&i| {
+                    let round: Vec<usize> = pairs
+                        .iter()
+                        .filter_map(|&(_, a, b)| if a == i { Some(b) } else if b == i { Some(a) } else { None })
+                        .filter(|&j| self.side[j] == 1)
+                        .collect();
+                    !round.is_empty()
+                        && some(&self.parts[i], 40).all(|p| round.iter().any(|&j| self.tree(j).winding(&self.parts[j], p) > 0))
+                })
+                .collect();
+            if hidden.is_empty() {
+                return;
+            }
+            hidden.into_iter().for_each(|i| self.side[i] = 1);
+        }
+    }
+
+    /// Joins pieces that touch into parts, never across the cut. The firmest contacts count
+    /// first, so a hand resting on a hip doesn't take the hip along. Loose shells that touch
+    /// nothing stay with the nearest part.
+    fn settle(mut self, pairs: &[(f64, usize, usize)], mut faces: Vec<CutFace>, out: &mut Pieces) {
+        let n = self.parts.len();
+        let mut home: Vec<usize> = (0..n).collect();
+        fn find(h: &mut [usize], mut i: usize) -> usize {
+            while h[i] != i {
+                h[i] = h[h[i]];
+                i = h[i];
+            }
+            i
+        }
+        // Side and crossing are kept up to date for the first piece of each group.
+        let join = |g: &mut Gather, home: &mut Vec<usize>, i: usize, j: usize| {
+            let (a, b) = (find(home, i), find(home, j));
+            if a != b && g.may_join(a, b) {
+                home[b] = a;
+                g.side[a] |= g.side[b];
+                g.crossed[a] |= g.crossed[b];
+            }
+        };
+        for &(_, i, j) in pairs {
+            join(&mut self, &mut home, i, j);
+        }
+
+        let live: Vec<usize> = (0..n).filter(|&i| !self.parts[i].t.is_empty()).collect();
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &i in &live {
+            groups.entry(find(&mut home, i)).or_default().push(i);
+        }
+        let mut heads: Vec<(usize, f64)> =
+            groups.iter().map(|(&r, l)| (r, l.iter().map(|&i| self.parts[i].volume()).sum())).collect();
+        heads.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        // Parts are what the cut runs through. A side it doesn't touch has its largest group.
+        let mut firm: Vec<usize> = heads.iter().map(|h| h.0).filter(|&r| self.crossed[r]).collect();
+        for s in [1, 2] {
+            if !firm.iter().any(|&r| self.side[r] == s) {
+                firm.extend(heads.iter().map(|h| h.0).find(|&r| self.side[r] == s));
+            }
+        }
+        for &(r, _) in heads.iter().filter(|h| !firm.contains(&h.0)) {
+            let mut best = (f64::INFINITY, None);
+            for &q in firm.iter().filter(|&&q| self.may_join(r, q)) {
+                for &j in &groups[&q] {
+                    let b = self.parts[j].bounds();
+                    for p in groups[&r].iter().flat_map(|&i| some(&self.parts[i], 24)) {
+                        if box_gap(&b, p) < best.0 {
+                            let d = self.tree(j).nearest(&self.parts[j], p).map_or(f64::INFINITY, |h| h.t);
+                            if d < best.0 {
+                                best = (d, Some(q));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(q) = best.1 {
+                join(&mut self, &mut home, q, r);
+            }
+        }
+
+        // Positive side first, biggest first, so the order is steady while a cut is moved.
+        let mut volume: HashMap<usize, f64> = HashMap::new();
+        for &i in &live {
+            *volume.entry(find(&mut home, i)).or_default() += self.parts[i].volume();
+        }
+        let mut roots: Vec<(usize, f64)> = volume.into_iter().collect();
+        roots.sort_by(|a, b| self.side[a.0].cmp(&self.side[b.0]).then(b.1.total_cmp(&a.1)).then(a.0.cmp(&b.0)));
+        let mut index = vec![usize::MAX; n];
+        for (k, (r, _)) in roots.iter().enumerate() {
+            index[*r] = k;
+            out.parts.push(TriMesh::default());
+            out.positive.push(self.side[*r] == 1);
+        }
+        for i in live {
+            out.parts[index[find(&mut home, i)]].append(&self.parts[i]);
+        }
+        for fc in &mut faces {
+            fc.a = index[find(&mut home, fc.a)];
+            fc.b = index[find(&mut home, fc.b)];
+        }
+        out.faces = faces;
+    }
+}
+
+/// Up to about `n` corners spread over a mesh.
+fn some(m: &TriMesh, n: usize) -> impl Iterator<Item = DVec3> + '_ {
+    m.v.iter().step_by(m.v.len().div_ceil(n).max(1)).copied()
+}
+
+fn box_gap(b: &Aabb, p: DVec3) -> f64 {
+    (b.min - p).max(p - b.max).max(DVec3::ZERO).length()
 }
