@@ -5,6 +5,7 @@ use crate::mesh::TriMesh;
 use glam::DVec3;
 use manifold_rust::manifold::Manifold;
 use manifold_rust::types::{BooleanEngine, Error, MeshGL64, OpType};
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 fn to_kernel(m: &TriMesh) -> Result<Manifold, String> {
@@ -122,25 +123,33 @@ pub fn bridge(skin: &TriMesh, n: DVec3) -> TriMesh {
 /// again, keys and all, while hollows that belong to the model stay.
 pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
     let (first, rest) = parts.split_first().ok_or("Nothing to combine.")?;
-    let rest: Vec<TriMesh> = rest.iter().map(|m| (*m).clone()).collect();
-    let mut m = combine(first, &rest, &[])?;
-    // Only seams with a part on both sides have solid all round. Keys come first, because
-    // the bridge runs across them.
-    let mut fill = |list: Vec<&TriMesh>| -> Result<(), String> {
-        let tree = Bvh::new(&m);
-        let fits: Vec<TriMesh> = list
-            .into_iter()
-            .filter(|k| {
-                // Corners can lie on the seam or the surface; middles of triangles don't.
-                (0..k.t.len()).filter(|&i| tree.winding(&m, k.centroid(i)) > 0).count() * 20 > k.t.len() * 19
-            })
+    let trees: Vec<Bvh> = parts.par_iter().map(|m| Bvh::new(m)).collect();
+    // Only seams with a part on both sides have solid all round. Corners can lie on the seam
+    // or the surface, middles of triangles don't. Bridges run across keys, so those count too.
+    let mut fill: Vec<TriMesh> = Vec::new();
+    let mut key_trees: Vec<Bvh> = Vec::new();
+    for bridge in [false, true] {
+        let fits = |k: &TriMesh| {
+            let solid = |p: DVec3| {
+                parts.iter().zip(&trees).any(|(m, t)| t.winding(m, p) > 0)
+                    || fill.iter().zip(&key_trees).any(|(m, t)| t.winding(m, p) > 0)
+            };
+            (0..k.t.len()).into_par_iter().filter(|&i| solid(k.centroid(i))).count() * 20 > k.t.len() * 19
+        };
+        let got: Vec<TriMesh> = seams
+            .iter()
+            .flat_map(|s| if bridge { std::slice::from_ref(&s.bridge) } else { &s.keys[..] })
+            .filter(|k| fits(k))
             .cloned()
             .collect();
-        m = combine(&m, &fits, &[])?;
-        Ok(())
-    };
-    fill(seams.iter().flat_map(|s| &s.keys).collect())?;
-    fill(seams.iter().map(|s| &s.bridge).collect())?;
+        key_trees.extend(got.iter().map(Bvh::new));
+        fill.extend(got);
+    }
+    // They go in before the parts meet. Joining the parts first would leave a film between
+    // the two cut faces, and booleans on a film go wrong.
+    let m = combine(first, &fill, &[])?;
+    let rest: Vec<TriMesh> = rest.iter().map(|m| (*m).clone()).collect();
+    let m = combine(&m, &rest, &[])?;
     if m.health().closed() && m.volume() > 0.0 {
         Ok(m)
     } else {

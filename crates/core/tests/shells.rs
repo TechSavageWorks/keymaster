@@ -221,12 +221,15 @@ fn a_seam_with_one_side_missing_adds_nothing() {
 }
 
 #[test]
-fn a_combined_part_can_be_cut_again() {
-    let m = ball(DVec3::ZERO, 20.0, 30);
-    let f = plane_field(&m, DVec3::Z * 2.0, DVec3::Z);
-    let one = again(&keyed(&m, &f, true, &Settings::default()), &m, "once");
-    let f = plane_field(&one, DVec3::Z * 2.0, DVec3::X);
-    again(&keyed(&one, &f, true, &Settings::default()), &one, "twice");
+fn a_combined_part_can_be_cut_again_and_again() {
+    let mut m = ball(DVec3::ZERO, 20.0, 30);
+    for i in 0..15 {
+        let a = i as f64 * 2.399963;
+        let n = DVec3::new(a.cos(), a.sin(), (i % 7) as f64 * 0.3 - 0.9).normalize();
+        let f = plane_field(&m, n * ((i % 5) as f64 * 2.0 - 3.9), n);
+        m = again(&keyed(&m, &f, true, &Settings::default()), &m, &format!("round {i}"));
+    }
+    near(m.volume(), ball(DVec3::ZERO, 20.0, 30).volume(), 0.01, "still the same ball");
 }
 
 #[test]

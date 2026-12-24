@@ -8,7 +8,7 @@ Read [DEVELOPMENT_HANDOFF.md](DEVELOPMENT_HANDOFF.md) next, then [docs/REPOSITOR
 
 ## Layout
 
-- `crates/core` (`keymaster-core`): all geometry, no interface. `mesh` (triangles, welding, health), `bvh` (rays, inside tests), `cut` (splitting along a field), `cap` (filling cut faces), `joints` (placing, checking and building keys), `select` (limbs, painting, outlines), `repair`, `solid` (booleans through `manifold-rust`), `fit` (printers), `io` (STL, OBJ, 3MF, ZIP).
+- `crates/core` (`keymaster-core`): all geometry, no interface. `mesh` (triangles, welding, health), `bvh` (rays, inside tests), `cut` (splitting along a field), `cap` (filling cut faces), `joints` (placing, checking and building keys), `select` (limbs, painting, outlines), `shells` (which closed shells touch), `repair`, `solid` (booleans through `manifold-rust`, closing cuts again), `fit` (printers), `io` (STL, OBJ, 3MF, ZIP).
 - `crates/app` (`Keymaster.exe`): egui on wgpu, Direct3D 12 on Windows. `app` (state and actions), `panels` (everything around the 3D view), `viewport` (3D view, handles, mouse), `render` and `scene.wgsl`, `model` (background jobs), `theme`, `update`, `script`.
 - `scripts/make_icon.py` draws the icon; `logo` in `panels.rs` draws the same mark. `scripts/third_party.py` writes `docs/THIRD_PARTY.md`; run it when `Cargo.lock` changes.
 - `index.html` and `CNAME`: the download page at keymaster.techsavage3d.com, served by GitHub Pages from the root of `main`.
@@ -39,7 +39,11 @@ The app also builds and runs on Linux (with `xvfb-run` when there is no screen),
 
 ## How a cut works
 
-A cut is a number at every vertex (a field): the seam is where it crosses zero, and `chosen` can limit it to one seam. `cut` splits the crossing triangles, links the new points into rings, and fills each ring once so both parts share exactly the same face. A plane gives a flat field; painted areas give a smoothed one (`seam_field`), whose face is lifted to follow the seam. `joints::place` finds the roomiest spots on each face, `check_all` measures the wall around each key, and `build` carves the keys with exact booleans.
+A cut is a number at every vertex (a field): the seam is where it crosses zero, and `chosen` can limit it to one seam. `cut` splits the crossing triangles, links the new points into rings, and fills each ring once so both parts share exactly the same face. A plane gives a flat field; painted areas give a smoothed one (`seam_field`), whose face is lifted to follow the seam.
+
+Many models are dozens of closed shells pushed into each other. A flat cut at one spot takes every ring in that cross section (`rings_at`), and `Gather` then joins pieces that touch, firmest contact first, never across the cut. `Reach` says how shells the cut misses pick a side. Never hand them out by distance alone: that once gave a hand the robot's legs.
+
+`joints::place` finds the roomiest spots on each face, `check_all` measures the wall around each key, and `build` carves the keys with exact booleans. It also returns a `Seam` per face; parts carry these so `solid::rejoin` can close the cut. It fills key gaps before the parts meet, because booleans on two faces that agree only up to rounding go wrong.
 
 ## Interface
 
