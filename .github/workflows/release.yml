@@ -97,7 +97,7 @@ jobs:
 
       - name: Run the signed app
         run: |
-          cargo run --release --locked -p keymaster-core --example sample -- dist/dragon.stl 150 100
+          cargo run --release --locked -p keymaster-core --example sample -- dist/dragon.stl 150 160
           if ($LASTEXITCODE) { exit 1 }
           scripts/ci/smoke.ps1
 

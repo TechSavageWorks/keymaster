@@ -19,7 +19,7 @@ Read [DEVELOPMENT_HANDOFF.md](DEVELOPMENT_HANDOFF.md) next, then [docs/REPOSITOR
 cargo test -p keymaster-core
 cargo test -p keymaster
 cargo build --release -p keymaster
-cargo run --release -p keymaster-core --example sample -- dragon.stl 150 120
+cargo run --release -p keymaster-core --example sample -- dragon.stl 150 260
 cargo run --release -p keymaster-core --example speed
 target/release/Keymaster dragon.stl --script steps.txt   # steps and screenshots, see script.rs
 scripts/check-root.sh
