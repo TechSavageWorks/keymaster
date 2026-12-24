@@ -6,6 +6,11 @@ inside 1
 section x
 shot dist/inside.png
 cut
+select 0
+also 1
+combine
+list
+undo
 undo
 inside 0
 section -

@@ -38,6 +38,9 @@ impl App {
         if hit(Modifiers::COMMAND, Key::S) || hit(Modifiers::COMMAND, Key::E) {
             self.export(self.parts.clone());
         }
+        if hit(Modifiers::COMMAND, Key::J) {
+            self.combine();
+        }
         if hit(Modifiers::NONE, Key::F1) {
             self.dialog = Dialog::Help;
         }
@@ -68,8 +71,9 @@ impl App {
             self.outline_back();
         }
         if hit(Modifiers::NONE, Key::Delete) && self.busy.is_none() {
-            if let Some(id) = self.selected {
-                self.remove(id);
+            let ids: Vec<u64> = self.parts.iter().map(|p| p.id).filter(|id| self.is_chosen(*id)).collect();
+            if !ids.is_empty() {
+                self.remove(&ids);
             }
         }
         for (k, t) in [(Key::Num1, Tool::Limb), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer)] {
@@ -168,18 +172,21 @@ impl App {
                 }
             });
         });
-        let below = if self.current().is_some() { 268.0 } else { 0.0 };
+        let several = self.parts.iter().filter(|p| !p.pin).count() > 1;
+        let below = if self.current().is_some() { 268.0 + if several { 24.0 } else { 0.0 } } else { 0.0 };
         let mut choose = None;
         let mut delete = None;
         let mut only = None;
         let mut rename = None;
+        let mut combine = false;
+        let mods = ui.input(|i| i.modifiers);
         ScrollArea::vertical().id_salt("list").max_height((ui.available_height() - below).max(80.0)).auto_shrink([false, false]).show(ui, |ui| {
             if self.parts.is_empty() {
                 hint(ui, "Open a model to begin. Its parts are listed here.");
             }
             for i in 0..self.parts.len() {
                 let p = &self.parts[i];
-                let (id, on) = (p.id, self.selected == Some(p.id));
+                let (id, on) = (p.id, self.is_chosen(p.id));
                 let fits = self.fits_bed(&p.bounds);
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
                 resp.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, on, &p.name));
@@ -225,6 +232,16 @@ impl App {
                         self.renaming = Some((id, self.parts[i].name.clone()));
                         ui.close();
                     }
+                    // What a right-click on this part would combine: the chosen ones and this one.
+                    let mut n = self.to_combine().len();
+                    n += (!self.is_chosen(id) && !self.parts[i].pin) as usize;
+                    if n > 1 && ui.button(if self.also.is_empty() { "Combine with the selected part".to_string() } else { format!("Combine {n} parts") }).clicked() {
+                        if !self.is_chosen(id) {
+                            self.also.push(id);
+                        }
+                        combine = true;
+                        ui.close();
+                    }
                     if ui.button("Show only this part").clicked() {
                         only = Some(id);
                         ui.close();
@@ -258,18 +275,50 @@ impl App {
         if let Some(id) = only {
             self.parts.iter_mut().for_each(|p| p.visible = id == 0 || p.id == id);
         }
-        if let Some(id) = choose.filter(|id| self.selected != Some(*id) && self.busy.is_none()) {
-            self.select(Some(id));
+        if combine {
+            self.combine();
+        } else if let Some(id) = choose.filter(|_| self.busy.is_none()) {
+            let place = |x: Option<u64>| self.parts.iter().position(|p| Some(p.id) == x);
+            if mods.command {
+                self.choose_also(id);
+            } else if let (true, Some(a), Some(b)) = (mods.shift, place(self.selected), place(Some(id))) {
+                self.also = self.parts[a.min(b)..=a.max(b)].iter().map(|p| p.id).filter(|p| Some(*p) != self.selected).collect();
+                self.preview();
+            } else if self.selected != Some(id) || !self.also.is_empty() {
+                self.select(Some(id));
+            }
         }
         if let Some(id) = delete.filter(|_| self.busy.is_none()) {
-            self.remove(id);
+            self.remove(&[id]);
         }
         if self.current().is_some() {
             self.part_card(ui);
         }
     }
 
+    /// Shown in place of the part card while several parts are chosen.
+    fn combine_card(&mut self, ui: &mut Ui) {
+        let (n, able) = (self.also.len() + 1, self.to_combine().len());
+        let idle = self.busy.is_none();
+        ui.separator();
+        ui.label(bold(format!("{n} parts chosen")).size(14.0));
+        if able < n {
+            hint(ui, "Loose dowels stay as they are.");
+        }
+        hint(ui, "Combining makes them one solid part. Cuts between them close again, with their keys.");
+        if primary(ui, icon::UNITE, "Combine into one", idle && able > 1).on_hover_text("Ctrl+J").clicked() {
+            self.combine();
+        }
+        if ui.add_sized(vec2(ui.available_width(), 28.0), Button::new("Choose just one")).clicked() {
+            self.select(self.selected);
+        }
+    }
+
     fn part_card(&mut self, ui: &mut Ui) {
+        if !self.also.is_empty() {
+            return self.combine_card(ui);
+        }
+        let several = self.parts.iter().filter(|p| !p.pin).count() > 1;
         let Some(p) = self.current() else { return };
         let (size, tris) = (p.bounds.size(), p.mesh().t.len());
         let idle = self.busy.is_none();
@@ -303,13 +352,16 @@ impl App {
                     self.unite();
                 }
             });
+            if several {
+                hint(ui, "Ctrl+click more parts to combine them.");
+            }
         });
     }
 
     // ---- Tools
 
     fn tool_panel(&mut self, ui: &mut Ui) {
-        let active = !self.parts.is_empty() && self.busy.is_none();
+        let active = !self.parts.is_empty() && self.busy.is_none() && self.also.is_empty();
         Panel::bottom("go").resizable(false).show_separator_line(false).frame(Frame::new().inner_margin(Margin { top: 10, ..Margin::ZERO })).show(ui, |ui| self.go(ui));
         ScrollArea::vertical().id_salt("tool").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_enabled_ui(active, |ui| {
@@ -599,6 +651,8 @@ impl App {
             (format!("{b}…"), pal.muted)
         } else if self.parts.is_empty() {
             ("Open a model to begin.".into(), pal.muted)
+        } else if !self.also.is_empty() {
+            ("Several parts are chosen. Combine them on the left, or click one to cut it.".into(), pal.muted)
         } else if self.tool == Tool::Printer {
             let n: usize = self.grid.iter().map(|g| g + 1).product();
             if n == 1 { ("It already fits. No cuts needed.".into(), pal.good) } else { (format!("Up to {n} blocks."), pal.muted) }
@@ -616,6 +670,8 @@ impl App {
                     let n = p.pieces.parts.len();
                     if let Some(w) = p.joints.iter().find_map(|j| j.problem) {
                         (format!("{bad} {} won't be made: {}.", if bad == 1 { "key" } else { "keys" }, w.to_lowercase()), pal.bad)
+                    } else if faces == 0 {
+                        (format!("{n} parts. They come apart between their own pieces, so there is no cut face for keys."), pal.muted)
                     } else if p.settings.kind == Kind::None {
                         (format!("{n} parts, no keys."), pal.muted)
                     } else if bare == faces {
@@ -784,6 +840,7 @@ impl App {
                         ("2", "Choose how to cut. Limb is the quickest: click a wrist, neck or ankle."),
                         ("3", "Look at the keys. They are sized to fit, and red ones won't be made."),
                         ("4", "Press Cut, repeat for other parts, then Export parts."),
+                        ("5", "Cut too much? Ctrl+click the parts that belong together, then Combine into one."),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(bold(n).color(theme::of(ui).accent));
@@ -802,11 +859,12 @@ impl App {
                             ("C", "Show a cross section"),
                             ("1 to 6", "Choose a cutting tool"),
                             ("Enter", "Cut"),
+                            ("Ctrl+click, Ctrl+J", "Choose more parts, combine them"),
                             ("[ and ]", "Smaller or larger brush"),
                             ("Shift while painting", "Erase"),
                             ("Ctrl+Z, Ctrl+Y", "Undo, redo"),
                             ("Ctrl+O, Ctrl+S", "Open, export"),
-                            ("Delete", "Remove the selected part"),
+                            ("Delete", "Remove the chosen parts"),
                         ] {
                             ui.label(bold(k).size(13.0));
                             ui.label(t);

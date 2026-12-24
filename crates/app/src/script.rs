@@ -156,6 +156,12 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         "help" => a.dialog = Dialog::Help,
         "about" => a.dialog = Dialog::About,
         "done" => a.dialog = Dialog::None,
+        "also" => {
+            if let Some(id) = a.parts.get(n(1) as usize).map(|p| p.id) {
+                a.choose_also(id);
+            }
+        }
+        "combine" => a.combine(),
         "unite" => a.unite(),
         "separate" => a.separate(),
         "save" => {

@@ -1,10 +1,14 @@
 //! Choosing part of a surface: brush, crease fill, drawn outlines and rings round a limb.
 
 use crate::bvh::{closest_on_tri, Bvh, Hit};
+use crate::cap::{self, Frame};
+use crate::cut::{nearest_ring, plane_rings, section, Ring};
 use crate::mesh::{TriMesh, NONE};
-use glam::DVec3;
+use crate::shells::{tolerance, Shells};
+use glam::{DVec2, DVec3};
 use rayon::prelude::*;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// A mesh with everything needed to work on its surface.
 pub struct Surface {
@@ -14,6 +18,7 @@ pub struct Surface {
     /// Triangles round each vertex, packed.
     at: Vec<u32>,
     round: Vec<u32>,
+    shells: OnceLock<Shells>,
 }
 
 impl Surface {
@@ -34,7 +39,12 @@ impl Surface {
                 next[k as usize] += 1;
             }
         }
-        Surface { m, nb, tree, at, round }
+        Surface { m, nb, tree, at, round, shells: OnceLock::new() }
+    }
+
+    /// The closed shells the model is made of. Worked out once, when first needed.
+    pub fn shells(&self) -> &Shells {
+        self.shells.get_or_init(|| Shells::new(&self.m, &self.nb))
     }
 
     pub fn around(&self, v: u32) -> &[u32] {
@@ -247,11 +257,19 @@ impl Surface {
     }
 
     /// Shortest ring round the limb under a clicked point: where a cut looks natural.
-    /// Returns a point on the plane and its normal.
+    /// Returns a point on the plane and its normal. Where the limb is made of several shells,
+    /// the ring goes round all of them.
     pub fn limb(&self, hit: &Hit) -> Option<(DVec3, DVec3)> {
         let inward = -self.m.normal(hit.tri);
-        let far = self.tree.ray(&self.m, hit.p, inward, 1e-6, f64::INFINITY)?;
-        let c = hit.p + inward * (far.t * 0.5);
+        let one = self.shells().count < 2;
+        let tol = tolerance(&self.m.bounds());
+        let deep = if one {
+            self.tree.ray(&self.m, hit.p, inward, 1e-6, f64::INFINITY)?.t
+        } else {
+            self.tree.way_out(&self.m, hit.p + inward * tol, inward, tol)? + tol
+        };
+        let c = hit.p + inward * (deep * 0.5);
+        let round = |tri: usize, p: DVec3, n: DVec3| if one { self.ring_at(tri, p, n).map(|r| r.0) } else { self.girth(p, n) };
         let axis = inward;
         let u = axis.any_orthonormal_vector();
         let w = axis.cross(u);
@@ -260,7 +278,7 @@ impl Surface {
             .filter_map(|i| {
                 let a = std::f64::consts::PI * i as f64 / 36.0;
                 let n = u * a.cos() + w * a.sin();
-                Some((self.ring_at(hit.tri, hit.p, n)?.0, n))
+                Some((round(hit.tri, hit.p, n)?, n))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))?;
         // Then let the plane tip freely round the middle of the limb.
@@ -274,8 +292,11 @@ impl Surface {
                     let a = std::f64::consts::TAU * i as f64 / 8.0;
                     let n = (best.1 + (u * a.cos() + w * a.sin()) * step).normalize();
                     let out = (hit.p - c) - n * (hit.p - c).dot(n);
+                    if !one {
+                        return Some((self.girth(c + out, n)?, n));
+                    }
                     let h = self.tree.ray(&self.m, c, out, 1e-9, f64::INFINITY)?;
-                    Some((self.ring_at(h.tri, h.p, n)?.0, n))
+                    Some((round(h.tri, h.p, n)?, n))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             match better {
@@ -284,6 +305,37 @@ impl Surface {
             }
         }
         Some((c, best.1))
+    }
+
+    /// Length round the outside of everything a plane crosses at `p`.
+    fn girth(&self, p: DVec3, n: DVec3) -> Option<f64> {
+        let rings = plane_rings(self, p, n);
+        let f = Frame::new(p, n);
+        let on: Vec<&Ring> = section(&rings, &f, nearest_ring(&rings, p)?, tolerance(&self.m.bounds()))
+            .into_iter()
+            .map(|i| &rings[i])
+            .collect();
+        if let [r] = on[..] {
+            return Some(r.length);
+        }
+        let flat: Vec<Vec<DVec2>> = on.iter().map(|r| r.p.iter().map(|q| f.to_2d(*q)).collect()).collect();
+        // Stretches of one ring that run inside another don't show from outside.
+        let mut sum = 0.0;
+        for (i, l) in flat.iter().enumerate() {
+            let piece = on[i].length / 160.0;
+            for k in 0..l.len() {
+                let (a, b) = (l[k], l[(k + 1) % l.len()]);
+                let len = a.distance(b);
+                let parts = (len / piece).ceil().clamp(1.0, 160.0);
+                for j in 0..parts as usize {
+                    let q = a.lerp(b, (j as f64 + 0.5) / parts);
+                    if !flat.iter().enumerate().any(|(o, l)| o != i && cap::inside(q, l)) {
+                        sum += len / parts;
+                    }
+                }
+            }
+        }
+        Some(sum)
     }
 
     /// Turns a painted area into a value per vertex whose zero line is the seam.

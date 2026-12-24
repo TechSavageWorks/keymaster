@@ -45,6 +45,8 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Paint:** brush the area to cut off, on the surface, right through the model, or filled up to the nearest creases.
 - **Outline:** click points around an area. The line can follow creases and folds.
 - **Printer:** pick your printer or type its size, and get the fewest cuts that fit. Tiny tips stay on their neighbor where there is room.
+- **Made of many blocks? No problem:** a cut goes through every overlapping piece at that spot, and the rest stays with what it is attached to.
+- **Put parts back together:** choose the parts that belong together and press **Combine into one**. The cut and its keys close again.
 - **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves the parts away from each other.
 - **See through:** turns the parts to glass so the keys inside them show, before and after the cut.
 - **Section:** opens the model along X, Y or Z to look at a cross section. It starts at a key, and a slider moves it. Only the view changes, never the model.
@@ -99,6 +101,13 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 </details>
 
 <details>
+<summary>Combining parts again</summary>
+
+<img src="docs/images/combine.png" alt="Two parts of the sample dragon chosen and highlighted, with the Combine into one button">
+
+</details>
+
+<details>
 <summary>Help and shortcuts</summary>
 
 <img src="docs/images/help-light.png" alt="The help window with four steps and a list of mouse and keyboard controls">
@@ -133,7 +142,9 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Cut a part again:** click it, or pick it in the **Parts** list, and cut as before.
 - **Make parts easier to push together:** raise **Gap**. The default is 0.15 mm on each side; resin printers can go lower.
 - **Resize or turn a part:** use **Scale** and **Turn 90°** under **Selected part**.
-- **Cut a model made of many overlapping pieces:** press **Merge shells** first if you want one clean solid.
+- **Combine parts:** hold Ctrl and click the parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
+- **Take off a whole block of a model:** choose **Paint**, then **Fill** or the brush, and cover the block completely. It comes off in one piece, without a cut face or keys.
+- **Cut a model made of many overlapping pieces:** cut it as it is, or press **Merge shells** first if you want one clean solid.
 - **Rename, hide or export one part:** double-click its name to rename it, or right-click it for the rest.
 
 | Keys | What they do |
@@ -144,6 +155,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 | F | Show everything |
 | 1 to 6 | Choose a cutting tool |
 | Enter | Cut |
+| Ctrl+click, Ctrl+J | Choose more parts, combine them |
 | [ and ] | Smaller or larger brush |
 | Shift while painting | Erase |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
@@ -164,6 +176,7 @@ Keymaster looks for a new release on GitHub when it starts and while it is open.
 
 - **"No key fits here":** the cut face is small. Lower **Largest**, lower **Thinnest wall** under **More key settings**, or move the cut.
 - **A cut goes through more than you wanted:** choose **One spot only**.
+- **A cut made too many parts:** Ctrl+click the ones that belong together and press **Combine into one**.
 - **"Keymaster could not start":** update your graphics driver.
 - **A model opens tiny or huge:** STL and OBJ files don't say their unit, so they are read as millimeters. Use **Scale**; 2540% turns inches into millimeters.
 
