@@ -1,9 +1,0 @@
-# A made object's strips by their border; joints messages that count (1.85)
-
-Moved word for word from `AGENTS.md` on 2026-12-15 so `AGENTS.md` stays short enough for every agent to load whole. These rules still apply. The short working rules are in [`AGENTS.md`](../../AGENTS.md); every moved section is listed in [the index](README.md).
-
-## A made object's strips by their border; joints messages that count (1.85)
-
-- **`ownObjectPieces` gives a made strip to the object it borders** (the owner's painted arm, cut off with its hand on the book: the hand's section held the wall of the groove between the book's cover panels, a strip of long thin CAD triangles running across the book, so the cut ran out along it to the book's edge and back and capped a thin sheet across the cover: the 19 mm knife edge). After the outline tests, every connected run of made triangles in a sculpted region that passes none of them is measured by its border: length to each object's region against length to sculpted surface (made neighbours in other regions count for neither). When an object's region has at least 1.5× the sculpted border, the run moves to it. Rhinehardt's `check182.js` numbers and every other figure's counts are unchanged.
-- **The joints message counts the lines** (`noKeysText(nk, many, perLoop)`): "any of its 3 lines" when none has a joint, "2 of its 3 lines", "one of its lines"; when none has one on a part under 80 mm it says the part is only N mm across and to scale it up, pick resin or smaller keys. The owner's Rhinehardt at 100% (35 mm) had read "one of its lines" with no joint on any.
-- Known: a hand fused into a CAD book's cover and grooves still comes off with a block of the groove's fill under the palm when the pick is sliced; tried and dropped: holding every made vertex the pick left out fixed through the slice's smoothing (no change), pinning by `seg.hard` for painted picks (no change).

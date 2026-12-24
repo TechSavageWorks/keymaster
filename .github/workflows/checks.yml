@@ -1,0 +1,63 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: scripts/check-root.sh --self-test && scripts/check-root.sh
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Geometry tests
+        run: cargo test --locked -p keymaster-core
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('Cargo.lock') }}
+      - name: Build
+        run: cargo build --release --locked -p keymaster
+      - name: App tests and a sample model
+        run: |
+          cargo test --release --locked -p keymaster
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          cargo run --release --locked -p keymaster-core --example sample -- dist/dragon.stl 150 100
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item target/release/Keymaster.exe dist/
+      - name: Run it
+        run: scripts/ci/smoke.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Keymaster-unsigned
+          path: dist/

@@ -1,0 +1,1004 @@
+//! Top bar, parts list, tool settings, messages and dialogs.
+
+use crate::app::{App, BrushKind, Dialog, Tool, KINDS, SHAPES};
+use crate::model::{bounds, Format};
+use crate::theme::{self, bold, heading, hint, icon_button, number, primary, row, segmented, slider, PARTS};
+use crate::update;
+use eframe::egui::*;
+use egui_phosphor::regular as icon;
+use keymaster_core::fit::PRINTERS;
+use keymaster_core::glam::{DMat3, DVec3};
+use keymaster_core::joints::Kind;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// How far showing a value with one decimal can move it.
+const ROUNDING: f64 = 0.0501;
+pub const SITE: &str = "https://github.com/TechSavageWorks/keymaster";
+
+impl App {
+    pub fn keys_and_drops(&mut self) {
+        let ctx = self.ctx.clone();
+        let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| Some(f.path().to_path_buf()).filter(|p| p.is_absolute())).collect());
+        if !dropped.is_empty() {
+            self.open(dropped);
+        }
+        if self.dialog != Dialog::None {
+            return;
+        }
+        let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || hit(Modifiers::COMMAND, Key::Y) {
+            self.redo();
+        }
+        if hit(Modifiers::COMMAND, Key::Z) {
+            self.undo();
+        }
+        if hit(Modifiers::COMMAND, Key::O) {
+            self.open_dialog();
+        }
+        if hit(Modifiers::COMMAND, Key::S) || hit(Modifiers::COMMAND, Key::E) {
+            self.export(self.parts.clone());
+        }
+        if hit(Modifiers::NONE, Key::F1) {
+            self.dialog = Dialog::Help;
+        }
+        // Plain letters only work while nothing is being typed.
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if hit(Modifiers::NONE, Key::Enter) {
+            self.cut();
+        }
+        if hit(Modifiers::NONE, Key::F) {
+            self.cam.frame(self.scene_box(), false);
+        }
+        if hit(Modifiers::NONE, Key::Escape) {
+            self.placing_key = false;
+            if let Some(p) = &mut self.paint {
+                p.stops.clear();
+                p.line.clear();
+            }
+        }
+        if hit(Modifiers::NONE, Key::Backspace) && self.tool == Tool::Outline {
+            self.outline_back();
+        }
+        if hit(Modifiers::NONE, Key::Delete) && self.busy.is_none() {
+            if let Some(id) = self.selected {
+                self.remove(id);
+            }
+        }
+        for (k, t) in [(Key::Num1, Tool::Limb), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer)] {
+            if hit(Modifiers::NONE, k) {
+                self.use_tool(t);
+            }
+        }
+        for (k, by) in [(Key::OpenBracket, 1.0 / 1.15), (Key::CloseBracket, 1.15)] {
+            if hit(Modifiers::NONE, k) {
+                self.prefs.brush_size = (self.prefs.brush_size * by).clamp(0.2, 60.0);
+            }
+        }
+    }
+
+    fn scene_box(&self) -> keymaster_core::mesh::Aabb {
+        bounds(self.parts.iter().filter(|p| p.visible))
+    }
+
+    pub fn panels(&mut self, ui: &mut Ui) {
+        let pal = theme::of(ui);
+        Panel::top("top").exact_size(52.0).resizable(false).frame(Frame::new().fill(pal.panel).inner_margin(Margin::symmetric(12, 0))).show(ui, |ui| self.top_bar(ui));
+        Panel::left("parts").default_size(236.0).size_range(200.0..=360.0).frame(Frame::new().fill(pal.panel).inner_margin(12)).show(ui, |ui| self.parts_panel(ui));
+        Panel::right("tools").exact_size(316.0).resizable(false).frame(Frame::new().fill(pal.panel).inner_margin(12)).show(ui, |ui| self.tool_panel(ui));
+        CentralPanel::default().frame(Frame::new().fill(pal.bg)).show(ui, |ui| {
+            let rect = ui.max_rect();
+            self.viewport(ui);
+            if self.parts.is_empty() {
+                self.welcome(ui, rect);
+            } else {
+                self.view_bar(ui, rect);
+            }
+            self.messages(ui, rect);
+        });
+        self.dialogs();
+        self.update_notice();
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let pal = theme::of(ui);
+        ui.horizontal_centered(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+            logo(ui.painter(), r);
+            ui.label(bold("Keymaster").size(17.0));
+            ui.add_space(8.0);
+            let idle = self.busy.is_none();
+            ui.add_enabled_ui(idle, |ui| {
+                if ui.button(format!("{}  Open model", icon::FOLDER_OPEN)).on_hover_text("STL, OBJ or 3MF  (Ctrl+O)").clicked() {
+                    self.open_dialog();
+                }
+            });
+            ui.add_enabled_ui(idle && self.can_undo(), |ui| {
+                if icon_button(ui, icon::ARROW_U_UP_LEFT, "Undo  (Ctrl+Z)").clicked() {
+                    self.undo();
+                }
+            });
+            ui.add_enabled_ui(idle && self.can_redo(), |ui| {
+                if icon_button(ui, icon::ARROW_U_UP_RIGHT, "Redo  (Ctrl+Y)").clicked() {
+                    self.redo();
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(idle && !self.parts.is_empty(), |ui| {
+                    let b = Button::new(bold(format!("{}  Export parts", icon::EXPORT)).color(pal.on_accent)).fill(pal.accent);
+                    if ui.add(b).on_hover_text("Save every part  (Ctrl+S)").clicked() {
+                        self.export(self.parts.clone());
+                    }
+                    ComboBox::from_id_salt("format")
+                        .width(132.0)
+                        .selected_text(format_name(self.prefs.format))
+                        .show_ui(ui, |ui| {
+                            for f in [Format::ThreeMf, Format::Stl, Format::Zip] {
+                                ui.selectable_value(&mut self.prefs.format, f, format_name(f));
+                            }
+                        });
+                });
+                ui.add_space(6.0);
+                if icon_button(ui, icon::QUESTION, "Help and shortcuts  (F1)").clicked() {
+                    self.dialog = Dialog::Help;
+                }
+                let (i, tip) = if self.dark { (icon::SUN, "Light theme") } else { (icon::MOON, "Dark theme") };
+                if icon_button(ui, i, tip).clicked() {
+                    self.prefs.theme = if self.dark { 1 } else { 2 };
+                    self.apply_theme();
+                }
+                if icon_button(ui, icon::GEAR, "Updates and about").clicked() {
+                    self.dialog = Dialog::About;
+                }
+            });
+        });
+    }
+
+    fn parts_panel(&mut self, ui: &mut Ui) {
+        let pal = theme::of(ui);
+        ui.horizontal(|ui| {
+            ui.label(bold("Parts").size(15.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let n = self.parts.len();
+                if n > 0 {
+                    ui.label(RichText::new(format!("{n}")).color(pal.muted));
+                }
+            });
+        });
+        let below = if self.current().is_some() { 268.0 } else { 0.0 };
+        let mut choose = None;
+        let mut delete = None;
+        let mut only = None;
+        let mut rename = None;
+        ScrollArea::vertical().id_salt("list").max_height((ui.available_height() - below).max(80.0)).auto_shrink([false, false]).show(ui, |ui| {
+            if self.parts.is_empty() {
+                hint(ui, "Open a model to begin. Its parts are listed here.");
+            }
+            for i in 0..self.parts.len() {
+                let p = &self.parts[i];
+                let (id, on) = (p.id, self.selected == Some(p.id));
+                let fits = self.fits_bed(&p.bounds);
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+                resp.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, on, &p.name));
+                if on || resp.hovered() {
+                    ui.painter().rect_filled(r, 8.0, if on { pal.soft } else { pal.hover });
+                }
+                if on {
+                    ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(0.0, 8.0), vec2(3.0, r.height() - 16.0)), 2.0, pal.accent);
+                }
+                ui.painter().rect_filled(Rect::from_center_size(r.left_center() + vec2(18.0, 0.0), vec2(12.0, 12.0)), 3.0, PARTS[p.color % PARTS.len()]);
+                let text = Rect::from_min_max(r.min + vec2(32.0, 5.0), r.max - vec2(34.0, 4.0));
+                let s = p.bounds.size();
+                if let Some((rid, name)) = self.renaming.as_mut().filter(|x| x.0 == id) {
+                    let e = ui.put(text.shrink2(vec2(0.0, 5.0)), TextEdit::singleline(name));
+                    if e.lost_focus() {
+                        rename = Some((*rid, name.clone()));
+                    } else {
+                        e.request_focus();
+                    }
+                } else {
+                    let clip = ui.painter().with_clip_rect(text);
+                    clip.text(text.left_top(), Align2::LEFT_TOP, &p.name, FontId::new(13.5, FontFamily::Name("bold".into())), if p.visible { pal.text } else { pal.muted });
+                    let size = format!("{:.1} × {:.1} × {:.1} mm", s.x, s.y, s.z);
+                    clip.text(text.left_bottom(), Align2::LEFT_BOTTOM, size, FontId::proportional(11.5), if fits { pal.muted } else { pal.bad });
+                }
+                let eye = ui.put(
+                    Rect::from_center_size(r.right_center() - vec2(18.0, 0.0), vec2(28.0, 28.0)),
+                    Button::new(RichText::new(if p.visible { icon::EYE } else { icon::EYE_SLASH }).size(16.0)).frame(false),
+                );
+                let eye = eye.on_hover_text(if p.visible { "Hide" } else { "Show" });
+                if eye.clicked() {
+                    self.parts[i].visible ^= true;
+                }
+                if resp.clicked() {
+                    choose = Some(id);
+                }
+                if resp.double_clicked() {
+                    self.renaming = Some((id, self.parts[i].name.clone()));
+                }
+                let resp = if fits { resp } else { resp.on_hover_text("Larger than the printer chosen under Printer") };
+                resp.context_menu(|ui| {
+                    if ui.button("Rename").clicked() {
+                        self.renaming = Some((id, self.parts[i].name.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Show only this part").clicked() {
+                        only = Some(id);
+                        ui.close();
+                    }
+                    if ui.button("Show all parts").clicked() {
+                        only = Some(0);
+                        ui.close();
+                    }
+                    if ui.button("Export this part").clicked() {
+                        choose = Some(id);
+                        let one = self.parts[i].clone();
+                        self.export(vec![one]);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Remove").clicked() {
+                        delete = Some(id);
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some((id, n)) = rename {
+            self.renaming = None;
+            let n = n.trim().to_string();
+            if !n.is_empty() && self.parts.iter().any(|p| p.id == id && p.name != n) {
+                self.remember();
+                self.parts.iter_mut().filter(|p| p.id == id).for_each(|p| p.name = n.clone());
+            }
+        }
+        if let Some(id) = only {
+            self.parts.iter_mut().for_each(|p| p.visible = id == 0 || p.id == id);
+        }
+        if let Some(id) = choose.filter(|id| self.selected != Some(*id) && self.busy.is_none()) {
+            self.select(Some(id));
+        }
+        if let Some(id) = delete.filter(|_| self.busy.is_none()) {
+            self.remove(id);
+        }
+        if self.current().is_some() {
+            self.part_card(ui);
+        }
+    }
+
+    fn part_card(&mut self, ui: &mut Ui) {
+        let Some(p) = self.current() else { return };
+        let (size, tris) = (p.bounds.size(), p.mesh().t.len());
+        let idle = self.busy.is_none();
+        ui.separator();
+        ui.add_enabled_ui(idle, |ui| {
+            ui.label(bold("Selected part").size(14.0));
+            hint(ui, &format!("{} triangles", thousands(tris)));
+            row(ui, "Scale", "Resize the part", |ui| {
+                let go = ui.button("Apply").clicked();
+                ui.add_sized(vec2(76.0, 28.0), DragValue::new(&mut self.scale).range(0.1..=100_000.0).speed(1.0).max_decimals(2).suffix(" %"));
+                if go && (self.scale - 100.0).abs() > 1e-9 {
+                    let s = self.scale / 100.0;
+                    self.turn(DMat3::from_diagonal(DVec3::splat(s)));
+                }
+            });
+            hint(ui, &format!("Longest side after scaling: {:.1} mm", size.max_element() * self.scale / 100.0));
+            row(ui, "Turn 90°", "Turn the part and stand it on the floor", |ui| {
+                let q = std::f64::consts::FRAC_PI_2;
+                for (l, m) in [("Z", DMat3::from_rotation_z(q)), ("Y", DMat3::from_rotation_y(q)), ("X", DMat3::from_rotation_x(q))] {
+                    if ui.add_sized(vec2(34.0, 28.0), Button::new(l)).clicked() {
+                        self.turn(m);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 8.0) / 2.0;
+                if ui.add_sized(vec2(w, 28.0), Button::new("Split loose")).on_hover_text("Make every loose piece its own part").clicked() {
+                    self.separate();
+                }
+                if ui.add_sized(vec2(w, 28.0), Button::new("Merge shells")).on_hover_text("Join overlapping shells into one solid. Slow on very detailed models.").clicked() {
+                    self.unite();
+                }
+            });
+        });
+    }
+
+    // ---- Tools
+
+    fn tool_panel(&mut self, ui: &mut Ui) {
+        let active = !self.parts.is_empty() && self.busy.is_none();
+        Panel::bottom("go").resizable(false).show_separator_line(false).frame(Frame::new().inner_margin(Margin { top: 10, ..Margin::ZERO })).show(ui, |ui| self.go(ui));
+        ScrollArea::vertical().id_salt("tool").auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_enabled_ui(active, |ui| {
+                ui.label(bold("Choose how to cut").size(15.0));
+                let w = (ui.available_width() - 16.0) / 3.0;
+                let rows = [
+                    [(Tool::Limb, icon::HAND_POINTING, "Limb", "Click an arm, neck or leg to cut straight across it  (1)"), (Tool::Plane, icon::SQUARE_SPLIT_VERTICAL, "Plane", "Place a flat cut with handles  (2)"), (Tool::Slice, icon::KNIFE, "Slice", "Draw a line across the view  (3)")],
+                    [(Tool::Paint, icon::PAINT_BRUSH, "Paint", "Paint the area to cut off  (4)"), (Tool::Outline, icon::POLYGON, "Outline", "Click points around the area to cut off  (5)"), (Tool::Printer, icon::CUBE_FOCUS, "Printer", "Cut a big model to fit your printer  (6)")],
+                ];
+                for r in rows {
+                    ui.horizontal(|ui| {
+                        for (t, i, l, tip) in r {
+                            if theme::tool(ui, i, l, self.tool == t, w).on_hover_text(tip).clicked() {
+                                self.use_tool(t);
+                            }
+                        }
+                    });
+                }
+                ui.add_space(2.0);
+                match self.tool {
+                    Tool::Limb => {
+                        hint(ui, "Click a narrow spot such as a wrist, neck or ankle. Keymaster finds the straightest way across, and you can fine-tune it with the handles.");
+                        self.plane_settings(ui);
+                    }
+                    Tool::Plane => {
+                        hint(ui, "Drag the arrow to slide the cut and the rings to tilt it. Double-click the model to bring the cut there.");
+                        self.plane_settings(ui);
+                    }
+                    Tool::Slice => {
+                        hint(ui, "Drag a line across the model, like a knife seen edge on. Hold the right mouse button to turn the view.");
+                        self.plane_settings(ui);
+                    }
+                    Tool::Paint => self.paint_settings(ui),
+                    Tool::Outline => {
+                        hint(ui, "Click points around the area to cut off, turning the view as you go. Click the first point again to close the outline. Right-click takes back a point.");
+                        if ui.checkbox(&mut self.prefs.snap, "Follow creases and folds").changed() {
+                            self.refresh_line();
+                        }
+                        self.seam_settings(ui);
+                    }
+                    Tool::Printer => self.printer_settings(ui),
+                }
+                ui.separator();
+                self.key_settings(ui);
+                ui.add_space(8.0);
+            });
+        });
+    }
+
+    fn plane_settings(&mut self, ui: &mut Ui) {
+        let Some((o, n)) = self.plane else { return };
+        let Some(b) = self.current().map(|p| p.bounds) else { return };
+        let mut next = None;
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 32.0) / 5.0;
+            for (l, d, tip) in [("X", DVec3::X, "Cut across the width"), ("Y", DVec3::Y, "Cut across the depth"), ("Z", DVec3::Z, "Cut level"), ("View", self.cam.back(), "Face the way you are looking"), ("Flip", -n, "Swap the two sides")] {
+                if ui.add_sized(vec2(w, 28.0), Button::new(l)).on_hover_text(tip).clicked() {
+                    next = Some((o, d));
+                }
+            }
+        });
+        // Position along the normal, measured from where the part begins.
+        let ends = (0..8).map(|i| {
+            let p = DVec3::new(if i & 1 == 0 { b.min.x } else { b.max.x }, if i & 2 == 0 { b.min.y } else { b.max.y }, if i & 4 == 0 { b.min.z } else { b.max.z });
+            p.dot(n)
+        });
+        let (lo, hi) = ends.fold((f64::INFINITY, f64::NEG_INFINITY), |a, x| (a.0.min(x), a.1.max(x)));
+        let mut at = o.dot(n) - lo;
+        ui.horizontal(|ui| {
+            ui.label("Position");
+            // Showing a value rounds it, which isn't a change of the cut.
+            let was = at;
+            slider(ui, &mut at, 0.0..=(hi - lo), " mm");
+            if (at - was).abs() > ROUNDING {
+                next = Some((o + n * (at - (o.dot(n) - lo)), n));
+            }
+        });
+        let mut tilt = n.z.clamp(-1.0, 1.0).acos().to_degrees();
+        let mut turn = if n.x.hypot(n.y) > 1e-6 { n.y.atan2(n.x).to_degrees() } else { 0.0 };
+        ui.horizontal(|ui| {
+            let was = (tilt, turn);
+            ui.label("Tilt").on_hover_text("0° is a level cut, 90° an upright one");
+            ui.add_sized(vec2(72.0, 28.0), DragValue::new(&mut tilt).range(0.0..=180.0).speed(0.5).max_decimals(1).suffix("°"));
+            ui.add_space(8.0);
+            ui.label("Turn").on_hover_text("Which way a tilted cut faces");
+            ui.add_sized(vec2(72.0, 28.0), DragValue::new(&mut turn).range(-180.0..=180.0).speed(0.5).max_decimals(1).suffix("°"));
+            if (tilt - was.0).abs().max((turn - was.1).abs()) > ROUNDING {
+                let (a, t) = (tilt.max(0.01).to_radians(), turn.to_radians());
+                next = Some((o, DVec3::new(a.sin() * t.cos(), a.sin() * t.sin(), a.cos())));
+            }
+        });
+        if let Some((o2, n2)) = next {
+            if let Some(a) = &mut self.only {
+                *a += o2 - o;
+            }
+            self.plane = Some((o2, n2));
+            self.preview();
+        }
+        let mut one = self.only.is_some();
+        if segmented(ui, "rings", &mut one, &[(false, "Everything it crosses"), (true, "One spot only")]) {
+            self.only = if one {
+                // The ring nearest the plane's own center.
+                match &self.ready {
+                    Some(Ok(r)) => r.plan.rings.iter().filter_map(|r| r.first().copied()).min_by(|a, b| a.distance(o).total_cmp(&b.distance(o))),
+                    _ => Some(o),
+                }
+            } else {
+                None
+            };
+            self.preview();
+        }
+    }
+
+    fn paint_settings(&mut self, ui: &mut Ui) {
+        hint(ui, "Paint the whole area to cut off, back and front. Hold Shift to erase and the right mouse button to turn the view.");
+        segmented(ui, "brush", &mut self.prefs.brush, &[(BrushKind::Surface, "Surface"), (BrushKind::Ball, "Through"), (BrushKind::Fill, "Fill")]);
+        match self.prefs.brush {
+            BrushKind::Fill => {
+                hint(ui, "One click paints up to the nearest creases.");
+                ui.horizontal(|ui| {
+                    ui.label("Stop at folds over");
+                    slider(ui, &mut self.prefs.crease, 5.0..=90.0, "°");
+                });
+            }
+            k => {
+                hint(ui, if k == BrushKind::Ball { "Paints everything inside the brush, also layers behind." } else { "Paints only the surface under the pointer." });
+                ui.horizontal(|ui| {
+                    ui.label("Brush");
+                    slider(ui, &mut self.prefs.brush_size, 0.2..=60.0, " mm");
+                });
+            }
+        }
+        self.seam_settings(ui);
+    }
+
+    fn seam_settings(&mut self, ui: &mut Ui) {
+        let painted = self.paint.as_ref().is_some_and(|p| p.any());
+        ui.add_enabled_ui(painted, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Clear").clicked() {
+                    self.change_mask(|_| false);
+                }
+                if ui.button("Swap sides").on_hover_text("Paint what isn't painted, and the other way round").clicked() {
+                    self.change_mask(|m| !m);
+                }
+            });
+        });
+        heading(ui, "Cut face");
+        let mut again = segmented(ui, "face", &mut self.prefs.flat, &[(false, "Follow the seam"), (true, "Flat")]);
+        if !self.prefs.flat {
+            ui.horizontal(|ui| {
+                ui.label("Smooth");
+                let r = slider(ui, &mut self.prefs.smooth, 1.0..=60.0, "");
+                again |= r.drag_stopped() || (r.changed() && !r.dragged());
+            });
+        }
+        if again && painted {
+            self.preview();
+        }
+    }
+
+    fn refresh_line(&mut self) {
+        // The line is worked out again from the next click on.
+        if let Some(p) = &mut self.paint {
+            if p.stops.len() < 2 {
+                p.line.clear();
+            }
+        }
+    }
+
+    fn printer_settings(&mut self, ui: &mut Ui) {
+        hint(ui, "Cuts a large model into blocks that fit your printer, with keys on every face.");
+        let custom = self.prefs.printer >= PRINTERS.len();
+        let name = PRINTERS.get(self.prefs.printer).map_or("Other printer", |p| p.name);
+        let mut changed = false;
+        ComboBox::from_id_salt("printer").width(ui.available_width() - 8.0).selected_text(name).show_ui(ui, |ui| {
+            for (i, p) in PRINTERS.iter().enumerate() {
+                if ui.selectable_value(&mut self.prefs.printer, i, p.name).clicked() {
+                    self.prefs.bed = p.bed;
+                    self.prefs.gap = if p.resin { 0.1 } else { 0.15 };
+                    changed = true;
+                }
+            }
+            changed |= ui.selectable_value(&mut self.prefs.printer, usize::MAX, "Other printer").clicked();
+        });
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 16.0) / 3.0;
+            for (k, l) in ["W ", "D ", "H "].into_iter().enumerate() {
+                let r = ui.add_enabled(custom, DragValue::new(&mut self.prefs.bed[k]).range(20.0..=2000.0).max_decimals(1).prefix(l).min_size(vec2(w, 28.0)));
+                changed |= r.changed();
+            }
+        });
+        changed |= row(ui, "Edge margin", "Kept clear around each piece", |ui| number(ui, &mut self.prefs.margin, 0.0..=50.0, 0.5, "mm").changed());
+        if changed {
+            self.count_grid();
+        }
+        heading(ui, "Cuts");
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 16.0) / 3.0;
+            for (k, l) in ["X ", "Y ", "Z "].into_iter().enumerate() {
+                ui.add(DragValue::new(&mut self.grid[k]).range(0..=12).speed(0.05).prefix(l).min_size(vec2(w, 28.0)));
+            }
+        });
+        if ui.button("Fewest cuts that fit").clicked() {
+            self.count_grid();
+        }
+    }
+
+    fn key_settings(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(bold("Keys").size(15.0));
+            ui.label(RichText::new("hold the parts in line").small().color(theme::of(ui).muted));
+        });
+        let names: Vec<(u8, &str)> = KINDS.iter().enumerate().map(|(i, k)| (i as u8, k.1)).collect();
+        let mut c = segmented(ui, "kind", &mut self.prefs.kind, &names);
+        let kind = KINDS[self.prefs.kind as usize % KINDS.len()].0;
+        match kind {
+            Kind::None => {
+                hint(ui, "The parts meet in a plain face with nothing to line them up.");
+                if c {
+                    self.refresh_keys();
+                }
+                return;
+            }
+            Kind::Dowel => hint(ui, "A hole in both parts, plus loose dowels to print."),
+            Kind::Magnet => hint(ui, "A round pocket in both parts for a magnet."),
+            Kind::Peg => {}
+        }
+        let two = |ui: &mut Ui, v: &mut f64, r, s, u: &str| number(ui, v, r, s, u).changed();
+        if kind == Kind::Magnet {
+            c |= row(ui, "Width", "Diameter of the magnet", |ui| two(ui, &mut self.prefs.magnet_width, 1.0..=40.0, 0.1, "mm"));
+            c |= row(ui, "Thickness", "", |ui| two(ui, &mut self.prefs.magnet_height, 0.5..=20.0, 0.1, "mm"));
+        } else {
+            c |= row(ui, "Shape", "Every shape but Round also stops parts turning", |ui| {
+                let mut ch = false;
+                ComboBox::from_id_salt("shape").width(118.0).selected_text(SHAPES[self.prefs.shape as usize % SHAPES.len()].1).show_ui(ui, |ui| {
+                    for (i, s) in SHAPES.iter().enumerate() {
+                        ch |= ui.selectable_value(&mut self.prefs.shape, i as u8, s.1).changed();
+                    }
+                });
+                ch
+            });
+            c |= segmented(ui, "sizing", &mut self.prefs.auto_size, &[(true, "Size to fit"), (false, "One size")]);
+            c |= if self.prefs.auto_size {
+                row(ui, "Largest", "Keys shrink from this until they fit", |ui| two(ui, &mut self.prefs.largest, 1.0..=40.0, 0.1, "mm"))
+            } else {
+                row(ui, "Width", "", |ui| two(ui, &mut self.prefs.size, 1.0..=40.0, 0.1, "mm"))
+            };
+        }
+        c |= row(ui, "Gap", "Space on every side. More if parts are tight, less if they wobble.", |ui| two(ui, &mut self.prefs.gap, 0.0..=2.0, 0.01, "mm"));
+        c |= row(ui, "How many", "Per cut face", |ui| {
+            let mut ch = false;
+            ComboBox::from_id_salt("count").width(86.0).selected_text(if self.prefs.count == 0 { "Auto".into() } else { self.prefs.count.to_string() }).show_ui(ui, |ui| {
+                for n in 0..=6usize {
+                    ch |= ui.selectable_value(&mut self.prefs.count, n, if n == 0 { "Auto".into() } else { n.to_string() }).changed();
+                }
+            });
+            ch
+        });
+        CollapsingHeader::new("More key settings").id_salt("more").show(ui, |ui| {
+            if kind != Kind::Magnet {
+                c |= row(ui, "Length", "Times the width", |ui| two(ui, &mut self.prefs.length, 0.3..=5.0, 0.05, "×"));
+            }
+            if kind == Kind::Peg {
+                c |= row(ui, "Taper", "How much narrower the tip is", |ui| two(ui, &mut self.prefs.taper, 0.0..=80.0, 1.0, "%"));
+                c |= ui.checkbox(&mut self.swap, "Put pegs on the other part").changed();
+            }
+            c |= row(ui, "Thinnest wall", "Left around every hole", |ui| two(ui, &mut self.prefs.wall, 0.4..=10.0, 0.05, "mm"));
+        });
+        if c {
+            self.refresh_keys();
+        }
+        if matches!(self.ready, Some(Ok(_))) && self.tool != Tool::Printer {
+            let l = if self.placing_key { "Click the cut face…" } else { "Add a key by hand" };
+            if ui.add_sized(vec2(ui.available_width(), 30.0), Button::new(format!("{}  {l}", icon::PLUS)).selected(self.placing_key)).on_hover_text("Drag a key's dot to move it. Right-click the dot to remove it.").clicked() {
+                self.placing_key ^= true;
+                if self.placing_key {
+                    self.spread = self.spread.max(0.45);
+                }
+            }
+        }
+    }
+
+    fn go(&mut self, ui: &mut Ui) {
+        let pal = theme::of(ui);
+        let (text, col) = if let Some(b) = self.busy {
+            (format!("{b}…"), pal.muted)
+        } else if self.parts.is_empty() {
+            ("Open a model to begin.".into(), pal.muted)
+        } else if self.tool == Tool::Printer {
+            let n: usize = self.grid.iter().map(|g| g + 1).product();
+            if n == 1 { ("It already fits. No cuts needed.".into(), pal.good) } else { (format!("Up to {n} blocks."), pal.muted) }
+        } else if self.checking() {
+            ("Checking the cut…".into(), pal.muted)
+        } else {
+            match &self.ready {
+                Some(Err(e)) => (e.clone(), pal.bad),
+                Some(Ok(r)) => {
+                    let p = &r.plan;
+                    let bad = p.joints.iter().filter(|j| j.problem.is_some()).count();
+                    let good = p.joints.len() - bad;
+                    let faces = p.pieces.faces.len();
+                    let bare = (0..faces).filter(|&f| !p.joints.iter().any(|j| j.face == f && j.problem.is_none())).count();
+                    let n = p.pieces.parts.len();
+                    if let Some(w) = p.joints.iter().find_map(|j| j.problem) {
+                        (format!("{bad} {} won't be made: {}.", if bad == 1 { "key" } else { "keys" }, w.to_lowercase()), pal.bad)
+                    } else if p.settings.kind == Kind::None {
+                        (format!("{n} parts, no keys."), pal.muted)
+                    } else if bare == faces {
+                        ("No key fits here. Try a smaller Largest size or a thinner wall, or cut without keys.".into(), pal.bad)
+                    } else if bare > 0 {
+                        (format!("{n} parts, {good} {}. {bare} of {faces} cut faces are too small for one.", if good == 1 { "key" } else { "keys" }), pal.muted)
+                    } else {
+                        (format!("{n} parts, {good} {}. Ready to cut.", if good == 1 { "key" } else { "keys" }), pal.good)
+                    }
+                }
+                None => (
+                    match self.tool {
+                        Tool::Limb => "Click a limb to place the cut.",
+                        Tool::Paint => "Paint the area to cut off.",
+                        Tool::Outline => "Click around the area to cut off.",
+                        Tool::Slice => "Draw a line across the model.",
+                        _ => "Choose a part to cut.",
+                    }
+                    .into(),
+                    pal.muted,
+                ),
+            }
+        };
+        // Always room for two lines, so the button stays put while the text changes.
+        let two = vec2(ui.available_width(), 36.0);
+        ui.allocate_ui_with_layout(two, Layout::bottom_up(Align::LEFT), |ui| {
+            ui.set_min_size(two);
+            ui.add(Label::new(RichText::new(text).color(col).size(13.0)).wrap());
+        });
+        if primary(ui, icon::SCISSORS, "Cut", self.can_cut()).on_hover_text("Enter").clicked() {
+            self.cut();
+        }
+    }
+
+    // ---- Over the 3D view
+
+    fn view_bar(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::of(ui);
+        let size = vec2(380.0f32.min(rect.width() - 20.0), 44.0);
+        let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 34.0), size);
+        ui.painter().rect(r, 10.0, pal.panel.gamma_multiply(0.94), Stroke::new(1.0, pal.line), StrokeKind::Inside);
+        ui.scope_builder(UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.label("Together");
+            ui.spacing_mut().slider_width = (ui.available_width() - 166.0).max(50.0);
+            let s = ui.add(Slider::new(&mut self.spread, 0.0..=1.0).show_value(false));
+            s.on_hover_text("Moves the pieces apart to look inside. The parts themselves don't change.");
+            ui.label("Apart");
+            ui.separator();
+            if icon_button(ui, icon::CORNERS_OUT, "Show everything  (F)").clicked() {
+                self.cam.frame(self.scene_box(), false);
+            }
+            let r = icon_button(ui, icon::CUBE, "Show the printer's build volume");
+            if self.prefs.show_bed {
+                ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+            }
+            if r.clicked() {
+                self.prefs.show_bed ^= true;
+            }
+        });
+    }
+
+    fn welcome(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::of(ui);
+        let hovering = self.ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let r = Rect::from_center_size(rect.center(), vec2(400.0, 250.0));
+        ui.painter().rect(r, 16.0, pal.panel, Stroke::new(if hovering { 2.5 } else { 1.0 }, if hovering { pal.accent } else { pal.line }), StrokeKind::Inside);
+        ui.scope_builder(UiBuilder::new().max_rect(r.shrink(28.0)).layout(Layout::top_down(Align::Center)), |ui| {
+            let (l, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+            logo(ui.painter(), l);
+            ui.add_space(6.0);
+            ui.label(bold(if hovering { "Drop it here" } else { "Cut a model into parts that fit together" }).size(17.0));
+            ui.label(RichText::new("Drop an STL, OBJ or 3MF file here, or open one.").color(pal.muted));
+            ui.add_space(8.0);
+            ui.scope(|ui| {
+                ui.set_max_width(200.0);
+                if primary(ui, icon::FOLDER_OPEN, "Open model", self.busy.is_none()).clicked() {
+                    self.open_dialog();
+                }
+            });
+        });
+    }
+
+    fn messages(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::of(ui);
+        let mut y = rect.top() + 14.0;
+        let mut gone = None;
+        let mut card = |ui: &mut Ui, text: &str, edge: Color32, spin: bool| {
+            let font = FontId::proportional(13.0);
+            let w = (rect.width() - 220.0).clamp(180.0, 460.0);
+            let g = ui.painter().layout(text.into(), font, pal.text, w - 44.0);
+            let size = vec2(g.size().x + 44.0, g.size().y + 18.0);
+            let r = Rect::from_min_size(pos2(rect.left() + 14.0, y), size);
+            ui.painter().rect(r, 9.0, pal.panel, Stroke::new(1.0, pal.line), StrokeKind::Inside);
+            if spin {
+                ui.put(Rect::from_center_size(r.left_center() + vec2(18.0, 0.0), vec2(16.0, 16.0)), Spinner::new().size(16.0).color(edge));
+            } else {
+                ui.painter().circle_filled(r.left_center() + vec2(18.0, 0.0), 4.0, edge);
+            }
+            ui.painter().galley(r.min + vec2(34.0, 9.0), g, pal.text);
+            y = r.bottom() + 8.0;
+            r
+        };
+        if let Some(b) = self.busy {
+            card(ui, &format!("{b}…"), pal.accent, true);
+        }
+        for (i, n) in self.notes.iter().enumerate() {
+            let r = card(ui, &n.text, if n.bad { pal.bad } else { pal.good }, false);
+            let resp = ui.interact(r, ui.scope_id().with(("note", &n.text)), Sense::click());
+            if resp.on_hover_text("Click to dismiss").clicked() {
+                gone = Some(i);
+            }
+        }
+        if let Some(i) = gone {
+            self.notes.remove(i);
+        }
+    }
+
+    // ---- Dialogs
+
+    fn dialogs(&mut self) {
+        let ctx = self.ctx.clone();
+        let mut close = false;
+        let frame = |ctx: &Context| Frame::window(&ctx.global_style()).inner_margin(22);
+        match self.dialog {
+            Dialog::None => return,
+            Dialog::Help => {
+                let r = Modal::new(Id::unique("help")).frame(frame(&ctx)).show(&ctx, |ui| {
+                    ui.set_width(560.0);
+                    ui.label(bold("How it works").size(18.0));
+                    for (n, t) in [
+                        ("1", "Open a model. Holes and inside-out surfaces are repaired for you."),
+                        ("2", "Choose how to cut. Limb is the quickest: click a wrist, neck or ankle."),
+                        ("3", "Look at the keys. They are sized to fit, and red ones won't be made."),
+                        ("4", "Press Cut, repeat for other parts, then Export parts."),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(bold(n).color(theme::of(ui).accent));
+                            ui.label(t);
+                        });
+                    }
+                    ui.add_space(6.0);
+                    ui.label(bold("Mouse and keyboard").size(15.0));
+                    Grid::new("keys").num_columns(2).spacing(vec2(24.0, 5.0)).show(ui, |ui| {
+                        for (k, t) in [
+                            ("Drag, or right-drag", "Turn the view"),
+                            ("Middle-drag, or Shift + right-drag", "Move the view"),
+                            ("Wheel", "Zoom to the pointer"),
+                            ("F", "Show everything"),
+                            ("1 to 6", "Choose a cutting tool"),
+                            ("Enter", "Cut"),
+                            ("[ and ]", "Smaller or larger brush"),
+                            ("Shift while painting", "Erase"),
+                            ("Ctrl+Z, Ctrl+Y", "Undo, redo"),
+                            ("Ctrl+O, Ctrl+S", "Open, export"),
+                            ("Delete", "Remove the selected part"),
+                        ] {
+                            ui.label(bold(k).size(13.0));
+                            ui.label(t);
+                            ui.end_row();
+                        }
+                    });
+                    ui.add_space(8.0);
+                    close = ui.with_layout(Layout::right_to_left(Align::Center), |ui| main_button(ui, "Got it")).inner;
+                });
+                close |= r.should_close();
+            }
+            Dialog::About => {
+                let r = Modal::new(Id::unique("about")).frame(frame(&ctx)).show(&ctx, |ui| {
+                    ui.set_width(430.0);
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+                        logo(ui.painter(), r);
+                        ui.vertical(|ui| {
+                            ui.label(bold("Keymaster").size(18.0));
+                            hint(ui, &format!("Version {VERSION}. Your models never leave this computer."));
+                        });
+                    });
+                    ui.separator();
+                    ui.label(bold("App updates").size(15.0));
+                    self.update_card(ui, true);
+                    ui.checkbox(&mut self.prefs.check_updates, "Look for updates while Keymaster is open");
+                    hint(ui, "Nothing is downloaded or installed until you say so.");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.hyperlink_to("Release history", format!("{SITE}/releases"));
+                        ui.hyperlink_to("Licenses of included software", format!("{SITE}/blob/main/docs/THIRD_PARTY.md"));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| close |= main_button(ui, "Close"));
+                    });
+                });
+                close |= r.should_close();
+            }
+            Dialog::Install => {
+                let update::State::Ready(u, _) = self.update.clone() else {
+                    self.dialog = Dialog::None;
+                    return;
+                };
+                let r = Modal::new(Id::unique("install")).frame(frame(&ctx)).show(&ctx, |ui| {
+                    let pal = theme::of(ui);
+                    ui.set_width(460.0);
+                    ui.label(bold(format!("Install Keymaster {}?", u.version)).size(18.0));
+                    hint(ui, "Review the update before restarting.");
+                    ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        Frame::new().fill(pal.card).corner_radius(8).inner_margin(12).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(bold("What's new"));
+                            ui.label(&u.notes);
+                        });
+                    });
+                    for t in ["Keymaster closes, installs the checked update and opens again.", "Your settings are kept.", "The previous version is kept until the new one has started."] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon::CHECK).color(pal.good));
+                            ui.label(t);
+                        });
+                    }
+                    if !self.saved {
+                        ui.label(RichText::new("You have parts that aren't exported. Export them first, or they will be lost.").color(pal.bad));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if main_button(ui, "Install and restart") {
+                            match update::install(&self.update) {
+                                Ok(()) => {
+                                    self.leaving = true;
+                                    self.ctx.send_viewport_cmd(ViewportCommand::Close);
+                                }
+                                Err(e) => self.say(e, true),
+                            }
+                            close = true;
+                        }
+                        close |= ui.button("Cancel").clicked();
+                    });
+                });
+                close |= r.should_close();
+            }
+            Dialog::Quit => {
+                let r = Modal::new(Id::unique("quit")).frame(frame(&ctx)).show(&ctx, |ui| {
+                    ui.set_width(400.0);
+                    ui.label(bold("Export your parts first?").size(18.0));
+                    ui.label("The cut parts aren't saved to a file yet. Closing now loses them.");
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if main_button(ui, "Export parts") {
+                            self.leaving = true;
+                            close = true;
+                            self.export(self.parts.clone());
+                        }
+                        if ui.button("Close without exporting").clicked() {
+                            self.leaving = true;
+                            self.ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                        close |= ui.button("Cancel").clicked();
+                    });
+                });
+                close |= r.should_close();
+            }
+        }
+        if close {
+            self.dialog = Dialog::None;
+        }
+    }
+
+    fn update_notice(&mut self) {
+        let show = match &self.update {
+            update::State::Available(u) => u.version != self.prefs.skip_version,
+            update::State::Downloading(..) | update::State::Ready(..) => true,
+            _ => false,
+        };
+        if !show || self.dialog != Dialog::None || self.busy.is_some() {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let pal = theme::palette(self.dark);
+        Area::new(Id::unique("update")).anchor(Align2::RIGHT_BOTTOM, vec2(-332.0, -72.0)).show(&ctx, |ui| {
+            Frame::window(&ctx.global_style()).inner_margin(16).show(ui, |ui| {
+                ui.set_width(340.0);
+                let top = ui.max_rect().left_top() - vec2(4.0, 10.0);
+                ui.painter().rect_filled(Rect::from_min_size(top, vec2(348.0, 3.0)), 2.0, pal.accent);
+                self.update_card(ui, false);
+            });
+        });
+    }
+
+    fn update_card(&mut self, ui: &mut Ui, settings: bool) {
+        use update::State::*;
+        let pal = theme::of(ui);
+        let (title, col) = match &self.update {
+            Idle => ("Not checked yet", pal.muted),
+            Checking => ("Checking for updates", pal.muted),
+            Current => ("You are up to date", pal.good),
+            Available(_) => ("Update available", pal.accent),
+            Downloading(..) => ("Downloading update", pal.accent),
+            Ready(..) => ("Ready to install", pal.good),
+            Failed(_) => ("Update needs attention", pal.bad),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon::ARROW_CIRCLE_UP).size(24.0).color(col));
+            ui.label(bold(title).size(15.0));
+        });
+        let tag = |ui: &mut Ui, t: &str, new: bool| {
+            Frame::new().stroke(Stroke::new(1.0, pal.line)).fill(if new { pal.soft } else { pal.card }).corner_radius(5).inner_margin(Margin::symmetric(7, 2)).show(ui, |ui| ui.label(RichText::new(t).small()));
+        };
+        match self.update.clone() {
+            Available(u) => {
+                ui.horizontal(|ui| {
+                    tag(ui, VERSION, false);
+                    ui.label(icon::ARROW_RIGHT);
+                    tag(ui, &u.version, true);
+                    ui.label(RichText::new(format!("{:.1} MB", u.size as f64 / 1e6)).small().color(pal.muted));
+                });
+                if settings {
+                    ScrollArea::vertical().max_height(140.0).show(ui, |ui| ui.label(&u.notes));
+                }
+                ui.horizontal(|ui| {
+                    if main_button(ui, "Download update") {
+                        let (tx, ctx) = self.sender();
+                        self.update = Downloading(u.clone(), 0);
+                        update::download(u.clone(), tx, ctx);
+                    }
+                    if !settings && ui.button("Later").clicked() {
+                        self.prefs.skip_version = u.version.clone();
+                    }
+                });
+            }
+            Downloading(u, n) => {
+                let f = n as f32 / u.size.max(1) as f32;
+                ui.label(format!("{:.1} MB of {:.1} MB", n as f64 / 1e6, u.size as f64 / 1e6));
+                ui.add(ProgressBar::new(f).show_percentage().fill(pal.accent));
+            }
+            Ready(..) => {
+                hint(ui, "Checked against the release's SHA-256 digest and signature.");
+                if main_button(ui, "Review and restart") {
+                    self.dialog = Dialog::Install;
+                }
+            }
+            Failed(e) => {
+                ui.label(e);
+                if ui.button("Try again").clicked() {
+                    self.update = Idle;
+                    self.check_updates();
+                }
+            }
+            s => {
+                hint(ui, &format!("Installed: {VERSION}"));
+                if !matches!(s, Checking) && ui.button("Check for updates").clicked() {
+                    self.check_updates();
+                }
+            }
+        }
+    }
+}
+
+fn main_button(ui: &mut Ui, t: &str) -> bool {
+    let p = theme::of(ui);
+    ui.add(Button::new(bold(t).color(p.on_accent)).fill(p.accent)).clicked()
+}
+
+fn format_name(f: Format) -> &'static str {
+    match f {
+        Format::ThreeMf => "One 3MF file",
+        Format::Stl => "STL files",
+        Format::Zip => "STLs in a ZIP",
+    }
+}
+
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut o = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            o.push(',');
+        }
+        o.push(c);
+    }
+    o
+}
+
+/// The app's mark: a block lifted off the one its peg fits into.
+pub fn logo(p: &Painter, r: Rect) {
+    let u = r.width() / 32.0;
+    let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(r.min + vec2(x, y) * u, vec2(w, h) * u);
+    p.rect_filled(r, 7.0 * u, Color32::from_rgb(20, 24, 33));
+    let amber = Color32::from_rgb(245, 183, 40);
+    let pale = Color32::from_rgb(230, 235, 245);
+    p.rect_filled(at(7.0, 6.0, 18.0, 7.0), 1.6 * u, amber);
+    p.rect_filled(at(13.0, 11.5, 6.0, 6.0), 1.0 * u, amber);
+    p.rect_filled(at(7.0, 16.0, 4.6, 10.0), 1.4 * u, pale);
+    p.rect_filled(at(20.4, 16.0, 4.6, 10.0), 1.4 * u, pale);
+    p.rect_filled(at(7.0, 20.0, 18.0, 6.0), 1.6 * u, pale);
+}

@@ -1,0 +1,15 @@
+//! Keymaster's geometry engine: no interface code, no graphics.
+
+pub mod bvh;
+pub mod cap;
+pub mod cut;
+pub mod fit;
+pub mod io;
+pub mod joints;
+pub mod mesh;
+pub mod repair;
+pub mod select;
+pub mod solid;
+
+pub use glam;
+pub use mesh::TriMesh;

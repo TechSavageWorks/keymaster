@@ -1,9 +1,10 @@
-tests/test.html
-tests/output/
-__pycache__/
-node_modules/
+/target/
+/dist/
 .DS_Store
-# model files are usually someone else's work: test with them locally, never commit them
+Thumbs.db
+*.log
+__pycache__/
+# Model files are usually someone else's work: test with them locally, never commit them.
 *.stl
 *.STL
 *.obj

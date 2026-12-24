@@ -1,0 +1,356 @@
+mod common;
+use common::*;
+use keymaster_core::bvh::Bvh;
+use keymaster_core::cut::*;
+use keymaster_core::glam::{DVec2, DVec3};
+use keymaster_core::joints::{self, Kind, Settings, Shape};
+use keymaster_core::mesh::TriMesh;
+use keymaster_core::repair::{repair, separate};
+use keymaster_core::select::Surface;
+use keymaster_core::solid;
+
+fn slice(m: &TriMesh, o: DVec3, n: DVec3) -> Pieces {
+    let p = cut(m, &m.neighbors(), &plane_field(m, o, n), None, true).unwrap();
+    for (i, x) in p.parts.iter().enumerate() {
+        assert_solid(x, &format!("piece {i}"));
+    }
+    near(p.parts.iter().map(|x| x.volume()).sum(), m.volume(), m.volume() * 1e-9, "volume kept");
+    p
+}
+
+#[test]
+fn cube_in_half() {
+    let m = cube(20.0);
+    let p = slice(&m, DVec3::new(0., 0., 3.), DVec3::Z);
+    assert_eq!(p.parts.len(), 2);
+    assert!(p.positive[0] && !p.positive[1]);
+    near(p.parts[0].volume(), 20. * 20. * 7., 1e-6, "top");
+    let f = &p.faces[0];
+    assert_eq!((f.a, f.b), (0, 1));
+    assert!(f.frame.n.z < -0.99, "the face points out of the positive piece");
+}
+
+#[test]
+fn plane_exactly_through_vertices_and_faces() {
+    let m = cube(20.0);
+    slice(&m, DVec3::ZERO, DVec3::new(1., 1., 0.).normalize());
+    slice(&m, DVec3::ZERO, DVec3::new(1., 1., 1.).normalize());
+    // Along a face: either misses or leaves sound pieces.
+    if let Ok(p) = cut(&m, &m.neighbors(), &plane_field(&m, DVec3::Z * 10.0, DVec3::Z), None, true) {
+        p.parts.iter().for_each(|x| assert!(x.health().closed()));
+    }
+}
+
+#[test]
+fn hollow_ball_gets_a_ring_face() {
+    let mut inner = ball(DVec3::ZERO, 8.0, 24);
+    inner.flip();
+    let m = joined(&[ball(DVec3::ZERO, 12.0, 24), inner]);
+    let p = slice(&m, DVec3::Z * 0.37, DVec3::Z);
+    assert_eq!(p.parts.len(), 2);
+    assert_eq!(p.faces.len(), 1);
+    assert_eq!(p.faces[0].outline.len(), 2, "outline and hole");
+    // Below the hollow, the hollow stays with the big piece.
+    let p = slice(&m, DVec3::Z * 10.0, DVec3::Z);
+    assert_eq!(p.parts.len(), 2);
+    assert!(p.parts[1].volume() > p.parts[0].volume());
+}
+
+#[test]
+fn many_random_cuts_through_a_figure_stay_sealed() {
+    let m = figure();
+    for i in 0..60 {
+        let a = i as f64 * 2.399963;
+        let z = 1.0 - 2.0 * (i as f64 + 0.5) / 60.0;
+        let r = (1.0 - z * z).sqrt();
+        slice(&m, DVec3::new(0., 0., 60. + (i % 7) as f64 * 5. - 15.), DVec3::new(r * a.cos(), r * a.sin(), z));
+    }
+}
+
+#[test]
+fn overlapping_shells_stay_one_part_and_legs_come_apart() {
+    let p = slice(&figure(), DVec3::Z * 60.0, DVec3::Z);
+    // Arms reach 56 mm, so their hands drop off below the cut too.
+    assert_eq!(p.positive.iter().filter(|p| **p).count(), 1);
+    let p = slice(&figure(), DVec3::Z * 20.0, DVec3::Z);
+    assert_eq!(p.parts.len(), 3, "two legs and the rest");
+}
+
+#[test]
+fn one_ring_of_several() {
+    let m = figure();
+    let nb = m.neighbors();
+    let f = plane_field(&m, DVec3::Z * 20.0, DVec3::Z);
+    let r = rings(&m, &nb, &f);
+    assert_eq!(r.len(), 2);
+    let p = cut(&m, &nb, &f, Some(&[0]), true).unwrap();
+    assert_eq!(p.parts.len(), 2);
+    p.parts.iter().for_each(|x| assert_solid(x, "one leg"));
+    near(p.parts.iter().map(|x| x.volume()).sum(), m.volume(), 1e-6, "volume");
+}
+
+#[test]
+fn says_so_when_a_cut_cannot_separate() {
+    let ringed: Vec<_> = (0..=40)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / 40.0;
+            (DVec3::new(a.cos(), a.sin(), 0.0) * 20.0, 4.0)
+        })
+        .collect();
+    // A torus from a tube whose ends are welded together.
+    let n = 24u32;
+    let mut m = TriMesh::default();
+    for (i, (c, r)) in ringed[..40].iter().enumerate() {
+        let _ = i;
+        let out = c.normalize();
+        for k in 0..n {
+            let a = std::f64::consts::TAU * k as f64 / n as f64;
+            m.v.push(*c + (out * a.cos() + DVec3::Z * a.sin()) * *r);
+        }
+    }
+    for i in 0..40u32 {
+        for k in 0..n {
+            let (a, b) = (i * n, (i + 1) % 40 * n);
+            let j = (k + 1) % n;
+            m.t.push([a + k, b + k, b + j]);
+            m.t.push([a + k, b + j, a + j]);
+        }
+    }
+    assert_solid(&m, "torus");
+    let f = plane_field(&m, DVec3::ZERO, DVec3::new(0.02, 1.0, 0.0).normalize());
+    let nb = m.neighbors();
+    assert_eq!(cut(&m, &nb, &f, Some(&[0]), true).unwrap_err(), CutError::StillJoined);
+    assert_eq!(cut(&m, &nb, &f, None, true).unwrap().parts.len(), 2);
+    assert_eq!(cut(&m, &nb, &plane_field(&m, DVec3::Z * 50., DVec3::Z), None, true).unwrap_err(), CutError::Misses);
+}
+
+#[test]
+fn repair_mends_holes_flips_and_repeats() {
+    let mut m = ball(DVec3::ZERO, 10.0, 20);
+    let whole = m.volume();
+    m.t.drain(200..230);
+    m.t[5].swap(0, 1);
+    m.t[77].swap(0, 1);
+    let dup = m.t[300];
+    m.t.push(dup);
+    let (r, rep) = repair(m);
+    assert_solid(&r, "repaired");
+    near(r.volume(), whole, whole * 0.02, "volume");
+    assert!(rep.holes_filled >= 1 && rep.flipped == 2 && rep.duplicates == 1, "{rep:?}");
+
+    let mut inside_out = cube(10.0);
+    inside_out.flip();
+    assert_solid(&repair(inside_out).0, "turned right side out");
+
+    // Two cubes sharing one edge: four triangles on it.
+    let mut m = joined(&[cube(10.0), cube(10.0).transformed(&keymaster_core::glam::DAffine3::from_translation(DVec3::new(10., 10., 0.)))]);
+    m.weld();
+    assert!(!m.neighbors().iter().any(|n| n.contains(&u32::MAX)));
+    separate(&mut m);
+    assert_solid(&m, "touching cubes");
+    near(slice(&m, DVec3::Z, DVec3::Z).parts.iter().map(|p| p.volume()).sum(), 2000.0, 1e-6, "both cubes");
+}
+
+fn keyed(m: &TriMesh, o: DVec3, n: DVec3, s: &Settings) -> (Pieces, Vec<joints::Joint>, joints::Built) {
+    let p = slice(m, o, n);
+    let tree = Bvh::new(m);
+    let j = joints::place(m, &tree, &p.faces, s);
+    let b = joints::build(&p, &j, s);
+    assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+    b.parts.iter().chain(&b.pins).for_each(|x| assert_solid(x, "keyed part"));
+    (p, j, b)
+}
+
+#[test]
+fn every_shape_and_kind_seals_and_fits() {
+    let m = cube(40.0);
+    for shape in [Shape::Square, Shape::Round, Shape::Hex, Shape::DShape, Shape::Slot, Shape::Cross] {
+        for kind in [Kind::Peg, Kind::Dowel, Kind::Magnet] {
+            for swap in [false, true] {
+                let s = Settings { shape, kind, swap, ..Default::default() };
+                let (p, j, b) = keyed(&m, DVec3::Z * 2.0, DVec3::Z, &s);
+                assert!(!j.is_empty(), "{shape:?} {kind:?} found no place");
+                assert!(j.iter().all(|j| j.problem.is_none()));
+                let (up, down) = (b.parts[0].volume() - p.parts[0].volume(), b.parts[1].volume() - p.parts[1].volume());
+                match (kind, swap) {
+                    (Kind::Peg, false) => assert!(up > 1.0 && down < -up, "{shape:?}: peg {up}, socket {down}"),
+                    (Kind::Peg, true) => assert!(down > 1.0 && up < -down, "{shape:?}: peg {down}, socket {up}"),
+                    _ => assert!(up < -1.0 && down < -1.0, "{shape:?} {kind:?}: {up} {down}"),
+                }
+                assert_eq!(b.pins.len(), if kind == Kind::Dowel { j.len() } else { 0 });
+                // Assembled, the parts never overlap.
+                let both = solid::combine(&b.parts[0], &[], &[b.parts[1].clone()]).unwrap();
+                near(both.volume(), b.parts[0].volume(), 0.02, "no overlap");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_gap_is_kept_all_round() {
+    for shape in [Shape::Square, Shape::Round, Shape::Hex, Shape::DShape, Shape::Slot, Shape::Cross] {
+        let a = joints::outline(shape, 5.0, 0.0);
+        let b = joints::outline(shape, 5.0, 0.3);
+        assert_eq!(a.len(), b.len());
+        for p in &a {
+            let d = keymaster_core::cap::clearance(*p, &[b.clone()]);
+            assert!(d > 0.28, "{shape:?} gap {d}");
+        }
+        for i in 0..b.len() {
+            assert!(b[i].perp_dot(b[(i + 1) % b.len()]) > 0.0, "{shape:?} must be star shaped");
+        }
+    }
+}
+
+#[test]
+fn keys_on_a_thin_wrist_shrink_and_never_break_out() {
+    let m = figure();
+    let nb = m.neighbors();
+    let tree = Bvh::new(&m);
+    let n = DVec3::new(31., 4., -18.).normalize();
+    let f = plane_field(&m, DVec3::new(30., 2.5, 63.), n);
+    let r = rings(&m, &nb, &f);
+    let wrist = r.iter().position(|r| r.p[0].distance(DVec3::new(30., 2.5, 63.)) < 8.0).unwrap();
+    let p = cut(&m, &nb, &f, Some(&[wrist]), true).unwrap();
+    let s = Settings { size: None, largest: 12.0, ..Default::default() };
+    let j = joints::place(&m, &tree, &p.faces, &s);
+    assert_eq!(j.len(), 1);
+    assert!(j[0].width < 6.0, "{}", j[0].width);
+    let b = joints::build(&p, &j, &s);
+    assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+    b.parts.iter().for_each(|x| assert_solid(x, "wrist"));
+    // A spot by the rim is refused with a reason.
+    let mut bad = j.clone();
+    bad[0].at = p.faces[0].outline[0][0] * 0.95;
+    joints::check_all(&m, &tree, &p.faces, &mut bad, &s);
+    assert!(bad[0].problem.is_some());
+}
+
+#[test]
+fn painted_seam_is_smooth_and_curved_cut_seals() {
+    let s = Surface::new(ball(DVec3::ZERO, 20.0, 60));
+    // A wavy painted edge round the ball.
+    let paint: Vec<bool> = (0..s.m.t.len())
+        .map(|i| {
+            let c = s.m.centroid(i);
+            c.z > 4.0 * (c.y.atan2(c.x) * 3.0).sin()
+        })
+        .collect();
+    let f = s.seam_field(&paint, 12);
+    let p = cut(&s.m, &s.nb, &f, None, false).unwrap();
+    assert_eq!(p.parts.len(), 2);
+    p.parts.iter().for_each(|x| assert_solid(x, "curved piece"));
+    near(p.parts.iter().map(|x| x.volume()).sum(), s.m.volume(), 1e-6, "volume");
+    let k = Settings::default();
+    let j = joints::place(&s.m, &s.tree, &p.faces, &k);
+    assert!(!j.is_empty());
+    let b = joints::build(&p, &j, &k);
+    assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+    b.parts.iter().for_each(|x| assert_solid(x, "curved keyed"));
+    let overlap = solid::combine(&b.parts[0], &[], &[b.parts[1].clone()]).unwrap();
+    near(overlap.volume(), b.parts[0].volume(), 0.05, "no overlap");
+}
+
+#[test]
+fn brush_refines_coarse_models_and_cuts() {
+    let mut s = Surface::new(cube(30.0));
+    let mut paint = vec![false; s.m.t.len()];
+    let hit = s.pick(DVec3::new(0., 0., 100.), -DVec3::Z).unwrap();
+    let near_brush = |m: &TriMesh, i: usize| {
+        keymaster_core::bvh::closest_on_tri(hit.p, m.tri(i)).distance(hit.p) < 9.0
+    };
+    let m = s.refine(near_brush, 1.0, &mut paint).unwrap();
+    assert_solid(&m, "refined");
+    near(m.volume(), 27000.0, 1e-6, "same shape");
+    assert_eq!(paint.len(), m.t.len());
+    s = Surface::new(m);
+    let hit = s.pick(DVec3::new(0., 0., 100.), -DVec3::Z).unwrap();
+    for t in s.brush(&hit, 8.0, true) {
+        paint[t] = true;
+    }
+    let p = cut(&s.m, &s.nb, &s.seam_field(&paint, 6), None, false);
+    // Painted on a flat face, the piece has no thickness, but nothing may break.
+    p.unwrap().parts.iter().for_each(|x| assert!(x.health().closed()));
+}
+
+#[test]
+fn a_drawn_outline_encloses_an_area() {
+    let s = Surface::new(ball(DVec3::ZERO, 20.0, 40));
+    let corner = |a: f64| {
+        let d = DVec3::new(a.cos() * 0.8, a.sin() * 0.8, 0.6).normalize();
+        s.nearest_corner(&s.pick(d * 100.0, -d).unwrap())
+    };
+    let stops: Vec<u32> = (0..7).map(|i| corner(i as f64 * 0.8976)).collect();
+    let mut line = Vec::new();
+    for i in 0..7 {
+        let p = s.path(stops[i], stops[(i + 1) % 7], false).unwrap();
+        line.extend(&p[..p.len() - 1]);
+    }
+    let area = s.area(&s.enclosed(&line).unwrap());
+    // Cap of a sphere above z = 12.
+    near(area, std::f64::consts::TAU * 20.0 * 8.0, 160.0, "enclosed area");
+    assert!(s.enclosed(&line[..5]).is_none(), "an open line encloses nothing");
+}
+
+#[test]
+fn click_a_limb_finds_a_square_cut() {
+    let axis = DVec3::new(1.0, 0.3, 0.5).normalize();
+    let path: Vec<_> = (0..=60).map(|i| (axis * (i as f64 - 30.0), 6.0)).collect();
+    let s = Surface::new(tube(&path, 48));
+    let side = axis.any_orthonormal_vector();
+    let hit = s.pick(side * 50.0 + axis * 3.3, -side).unwrap();
+    let (_, n) = s.limb(&hit).unwrap();
+    assert!(n.dot(axis).abs() > 0.995, "{}", n.dot(axis));
+}
+
+#[test]
+fn joints_can_be_put_by_hand() {
+    let m = cube(40.0);
+    let p = slice(&m, DVec3::ZERO, DVec3::Z);
+    let tree = Bvh::new(&m);
+    let s = Settings::default();
+    let a = joints::at_spot(&m, &tree, &p.faces, 0, DVec2::new(8., 8.), &[], &s);
+    assert_eq!(a.problem, None);
+    let b = joints::at_spot(&m, &tree, &p.faces, 0, DVec2::new(8.5, 8.), &[a], &s);
+    assert_eq!(b.problem, Some("Overlaps another key"));
+}
+
+#[test]
+fn a_socket_is_carved_where_shells_overlap() {
+    use keymaster_core::mesh::box_mesh;
+    let m = joined(&[
+        box_mesh(DVec3::new(-15., -15., -20.), DVec3::new(15., 15., 20.)),
+        box_mesh(DVec3::new(-10., -10., -18.), DVec3::new(10., 10., 25.)),
+    ]);
+    let s = Settings::default();
+    let (p, j, b) = keyed(&m, DVec3::ZERO, DVec3::Z, &s);
+    // Two overlapping outlines: keys sit on one of them or both, and each socket is empty.
+    for j in &j {
+        let f = &p.faces[j.face];
+        let inside = f.frame.at(j.at, j.length * 0.5);
+        let w = Bvh::new(&b.parts[f.b]).winding(&b.parts[f.b], inside);
+        assert_eq!(w, 0, "material left in the socket");
+    }
+}
+
+#[test]
+fn tiny_tips_stay_on_their_neighbor() {
+    // A hook whose short end pokes 2 mm through the plane and whose long end goes far past it.
+    let v = DVec3::new;
+    let m = tube(&[(v(-20., 0., 40.), 4.), (v(-20., 0., 0.), 4.), (v(20., 0., 0.), 4.), (v(20., 0., 12.), 3.)], 24);
+    let nb = m.neighbors();
+    let (o, n) = (v(0., 0., 10.), DVec3::Z);
+    let count = |volume: f64, reach: f64| {
+        let p = cut_but_tips(&m, &nb, o, n, volume, reach).unwrap().unwrap();
+        assert!(p.parts.iter().all(|p| p.health().closed() && p.volume() > 0.0));
+        let sum: f64 = p.parts.iter().map(|p| p.volume()).sum();
+        assert!((sum - m.volume()).abs() < m.volume() * 1e-6);
+        p.parts.len()
+    };
+    assert_eq!(count(200.0, 5.0), 2, "the tip stays");
+    assert_eq!(count(200.0, 1.0), 3, "no room for it");
+    assert_eq!(count(10.0, 5.0), 3, "too big to be a tip");
+    // Only a tip above the plane: nothing worth cutting.
+    let o = v(0., 0., 39.);
+    assert!(cut_but_tips(&m, &nb, o, n, 200.0, 5.0).unwrap().is_none());
+}
