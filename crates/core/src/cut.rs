@@ -101,6 +101,40 @@ fn settle(f: &[f64], scale: f64) -> Vec<f64> {
     f.iter().map(|&x| if x.abs() < e { if x < 0.0 { -e } else { e } } else { x }).collect()
 }
 
+/// A flat cut that leaves tiny tips on their neighbor instead of making parts of them.
+/// A tip is a piece joined at one plain face, smaller than `volume`, that reaches no
+/// further than `reach` past the plane. `None` when nothing but tips would come off.
+pub fn cut_but_tips(
+    m: &TriMesh, nb: &[[u32; 3]], o: DVec3, n: DVec3, volume: f64, reach: f64,
+) -> Result<Option<Pieces>, CutError> {
+    let field = plane_field(m, o, n);
+    let whole = cut(m, nb, &field, None, true)?;
+    let all = rings(m, nb, &field);
+    let mut keep: Vec<bool> = vec![true; all.len()];
+    for (i, p) in whole.parts.iter().enumerate() {
+        let far = p.v.iter().map(|v| (*v - o).dot(n).abs()).fold(0.0, f64::max);
+        let mut on = whole.faces.iter().filter(|f| f.a == i || f.b == i);
+        let (Some(f), None) = (on.next(), on.next()) else { continue };
+        if p.volume() >= volume || far > reach || f.outline.len() != 1 {
+            continue;
+        }
+        let at = f.frame.at(f.outline[0][0], 0.0);
+        let near = |r: &Ring| r.p.iter().map(|q| q.distance_squared(at)).fold(f64::INFINITY, f64::min);
+        if let Some(r) = (0..all.len()).min_by(|&a, &b| near(&all[a]).total_cmp(&near(&all[b]))) {
+            keep[r] = false;
+        }
+    }
+    if keep.iter().all(|k| *k) {
+        return Ok(Some(whole));
+    }
+    let chosen: Vec<usize> = (0..all.len()).filter(|&i| keep[i]).collect();
+    if chosen.is_empty() {
+        return Ok(None);
+    }
+    // Where what is left doesn't separate anything, the plain cut stands.
+    Ok(Some(cut(m, nb, &field, Some(&chosen), true).unwrap_or(whole)))
+}
+
 /// Every closed line where the field changes sign, longest first.
 pub fn rings(m: &TriMesh, nb: &[[u32; 3]], field: &[f64]) -> Vec<Ring> {
     let scale = m.bounds().size().max_element();

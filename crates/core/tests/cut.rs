@@ -332,3 +332,25 @@ fn a_socket_is_carved_where_shells_overlap() {
         assert_eq!(w, 0, "material left in the socket");
     }
 }
+
+#[test]
+fn tiny_tips_stay_on_their_neighbor() {
+    // A hook whose short end pokes 2 mm through the plane and whose long end goes far past it.
+    let v = DVec3::new;
+    let m = tube(&[(v(-20., 0., 40.), 4.), (v(-20., 0., 0.), 4.), (v(20., 0., 0.), 4.), (v(20., 0., 12.), 3.)], 24);
+    let nb = m.neighbors();
+    let (o, n) = (v(0., 0., 10.), DVec3::Z);
+    let count = |volume: f64, reach: f64| {
+        let p = cut_but_tips(&m, &nb, o, n, volume, reach).unwrap().unwrap();
+        assert!(p.parts.iter().all(|p| p.health().closed() && p.volume() > 0.0));
+        let sum: f64 = p.parts.iter().map(|p| p.volume()).sum();
+        assert!((sum - m.volume()).abs() < m.volume() * 1e-6);
+        p.parts.len()
+    };
+    assert_eq!(count(200.0, 5.0), 2, "the tip stays");
+    assert_eq!(count(200.0, 1.0), 3, "no room for it");
+    assert_eq!(count(10.0, 5.0), 3, "too big to be a tip");
+    // Only a tip above the plane: nothing worth cutting.
+    let o = v(0., 0., 39.);
+    assert!(cut_but_tips(&m, &nb, o, n, 200.0, 5.0).unwrap().is_none());
+}

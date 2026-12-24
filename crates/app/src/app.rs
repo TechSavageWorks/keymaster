@@ -656,8 +656,12 @@ impl App {
         if self.tool == Tool::Printer {
             let planes = self.grid_planes();
             let k = self.prefs.settings(false);
+            // Pieces are evenly long, so whatever the bed has beyond that is spare on both sides.
+            let bed = DVec3::from(self.prefs.bed) - DVec3::new(2.0, 2.0, 1.0) * self.prefs.margin;
+            let long = part.bounds.size() / DVec3::from(self.grid.map(|g| (g + 1) as f64));
+            let spare = ((bed - long) / 2.0).max(DVec3::ZERO);
             self.work("Cutting to fit the printer", move || {
-                let (parts, warnings) = model::many(&part, &planes, &k);
+                let (parts, warnings) = model::many(&part, &planes, spare, &k);
                 Done::Replaced { id, parts, warnings, what: "", was_cut: true }
             });
             return;

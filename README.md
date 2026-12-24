@@ -44,7 +44,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Slice:** draw a line across the view, like a knife seen edge on.
 - **Paint:** brush the area to cut off, on the surface, right through the model, or filled up to the nearest creases.
 - **Outline:** click points around an area. The line can follow creases and folds.
-- **Printer:** pick your printer or type its size, and get the fewest cuts that fit.
+- **Printer:** pick your printer or type its size, and get the fewest cuts that fit. Tiny tips stay on their neighbor where there is room.
 - **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves them apart to look inside.
 
 ### Keys
@@ -78,7 +78,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 <details>
 <summary>Cut to fit a small printer</summary>
 
-<img src="docs/images/printer-light.png" alt="The sample dragon cut into 18 keyed parts that fit a 100 mm printer">
+<img src="docs/images/printer-light.png" alt="The sample dragon cut into 14 keyed parts that fit a 100 mm printer">
 
 </details>
 

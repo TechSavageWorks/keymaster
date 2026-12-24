@@ -165,10 +165,12 @@ pub fn plan_spread(p: &Pieces, i: usize) -> DVec3 {
         .clamp_length_max(1.0)
 }
 
-/// Cuts along several planes in turn, with keys on every face.
-pub fn many(from: &Part, planes: &[(DVec3, DVec3)], k: &Settings) -> (Vec<Part>, Vec<String>) {
+/// Cuts along several planes in turn, with keys on every face. Tiny tips stay on their
+/// neighbor where they reach no further than `spare`, the room left on each axis.
+pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings) -> (Vec<Part>, Vec<String>) {
     let mut parts = vec![from.clone()];
     let mut warnings = Vec::new();
+    let tiny = from.mesh().volume() * 0.005;
     for &(o, n) in planes {
         let mut next = Vec::new();
         for p in parts {
@@ -176,13 +178,20 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], k: &Settings) -> (Vec<Part>,
                 next.push(p);
                 continue;
             }
-            match plan(&p.surf, &Spec::Plane { o, n, only: None }, k) {
-                Ok(pl) => {
+            let s = &p.surf;
+            match cut::cut_but_tips(&s.m, &s.nb, o, n, tiny, spare.dot(n.abs())) {
+                Ok(Some(pieces)) => {
+                    let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![] };
                     let (got, w) = finish(&p, &pl);
                     warnings.extend(w);
                     next.extend(got);
                 }
-                Err(_) => next.push(p),
+                Ok(None) | Err(cut::CutError::Misses) => next.push(p),
+                Err(e) => {
+                    warnings.push(e.to_string());
+                    next.push(p);
+                }
             }
         }
         parts = next;
