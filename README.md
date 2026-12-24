@@ -71,14 +71,14 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 <details>
 <summary>Painting an area to cut off</summary>
 
-<img src="docs/images/paint.png" alt="The sample dragon's face painted amber with the round brush">
+<img src="docs/images/paint.png" alt="The sample dragon's head painted amber with the round brush">
 
 </details>
 
 <details>
 <summary>Cut to fit a small printer</summary>
 
-<img src="docs/images/printer-light.png" alt="The sample dragon cut into 14 keyed parts that fit a 100 mm printer">
+<img src="docs/images/printer-light.png" alt="The sample dragon cut into 9 keyed parts that fit a 100 mm printer">
 
 </details>
 
