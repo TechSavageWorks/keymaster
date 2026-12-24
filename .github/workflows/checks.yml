@@ -51,7 +51,7 @@ jobs:
           cargo test --release --locked -p keymaster
           if ($LASTEXITCODE) { exit 1 }
           New-Item -ItemType Directory -Force dist | Out-Null
-          cargo run --release --locked -p keymaster-core --example sample -- dist/dragon.stl 150 100
+          cargo run --release --locked -p keymaster-core --example sample -- dist/dragon.stl 150 160
           if ($LASTEXITCODE) { exit 1 }
           Copy-Item target/release/Keymaster.exe dist/
       - name: Run it
