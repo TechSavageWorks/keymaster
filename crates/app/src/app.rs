@@ -197,6 +197,8 @@ pub struct App {
     undo: Vec<Vec<Part>>,
     redo: Vec<Vec<Part>>,
     pub selected: Option<u64>,
+    /// More parts chosen along with the selected one, to combine or remove together.
+    pub also: Vec<u64>,
     pub renaming: Option<(u64, String)>,
     pub saved: bool,
 
@@ -249,6 +251,7 @@ impl App {
             undo: vec![],
             redo: vec![],
             selected: None,
+            also: vec![],
             renaming: None,
             saved: true,
             tool: Tool::Plane,
@@ -370,6 +373,19 @@ impl App {
                     }
                     self.select(biggest);
                     warnings.into_iter().for_each(|w| self.say(w, true));
+                    self.saved = false;
+                }
+                Done::Combined { ids, mut part, note } => {
+                    self.remember();
+                    let id = part.id;
+                    let at = self.parts.iter().position(|p| ids.contains(&p.id)).unwrap_or(0);
+                    self.parts.retain(|p| !ids.contains(&p.id));
+                    if self.parts.iter().all(|p| p.pin) {
+                        part.spread = DVec3::ZERO;
+                    }
+                    self.parts.insert(at.min(self.parts.len()), *part);
+                    self.say(note, false);
+                    self.select(Some(id));
                     self.saved = false;
                 }
                 Done::Saved(Ok(p)) => {
@@ -523,6 +539,7 @@ impl App {
     /// Chooses the part tools work on and clears what was being set up.
     pub fn select(&mut self, id: Option<u64>) {
         self.selected = id;
+        self.also.clear();
         self.paint = None;
         self.only = None;
         self.ready = None;
@@ -535,6 +552,43 @@ impl App {
         }
         self.count_grid();
         self.preview();
+    }
+
+    /// Adds a part to the chosen ones, or takes it out again.
+    pub fn choose_also(&mut self, id: u64) {
+        if self.selected.is_none() {
+            return self.select(Some(id));
+        }
+        if self.selected == Some(id) {
+            // The next one takes over as the part tools work on.
+            if !self.also.is_empty() {
+                let next = self.also.remove(0);
+                let rest = std::mem::take(&mut self.also);
+                self.select(Some(next));
+                self.also = rest;
+            }
+        } else if let Some(i) = self.also.iter().position(|a| *a == id) {
+            self.also.remove(i);
+        } else {
+            self.also.push(id);
+        }
+        self.preview();
+    }
+
+    pub fn is_chosen(&self, id: u64) -> bool {
+        self.selected == Some(id) || self.also.contains(&id)
+    }
+
+    /// Chosen parts that can become one. Loose dowels can't.
+    pub fn to_combine(&self) -> Vec<&Part> {
+        self.parts.iter().filter(|p| !p.pin && self.is_chosen(p.id)).collect()
+    }
+
+    pub fn combine(&mut self) {
+        let list: Vec<Part> = self.to_combine().into_iter().cloned().collect();
+        if list.len() > 1 && self.busy.is_none() {
+            self.work("Combining parts", move || model::combine(list));
+        }
     }
 
     fn trim_gpu(&mut self) {
@@ -582,7 +636,8 @@ impl App {
             }),
             _ => None,
         };
-        let pinned = self.current().is_none_or(|p| p.pin);
+        // With several parts chosen there is nothing to cut until one is picked.
+        let pinned = self.current().is_none_or(|p| p.pin) || !self.also.is_empty();
         match (self.current(), spec) {
             (Some(p), Some(spec)) if !pinned => {
                 self.previewer.ask(Request { ticket: self.ticket, surf: p.surf.clone(), spec, settings });
@@ -641,6 +696,7 @@ impl App {
 
     pub fn can_cut(&self) -> bool {
         self.busy.is_none()
+            && self.also.is_empty()
             && match self.tool {
                 Tool::Printer => self.current().is_some_and(|p| !p.pin) && self.grid.iter().sum::<usize>() > 0,
                 _ => !self.checking() && matches!(self.ready, Some(Ok(_))),
@@ -772,9 +828,9 @@ impl App {
         }
     }
 
-    pub fn remove(&mut self, id: u64) {
+    pub fn remove(&mut self, ids: &[u64]) {
         self.remember();
-        self.parts.retain(|p| p.id != id);
+        self.parts.retain(|p| !ids.contains(&p.id));
         self.saved = false;
         self.after_history();
         self.saved = self.parts.is_empty();

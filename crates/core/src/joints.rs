@@ -4,6 +4,7 @@ use crate::bvh::Bvh;
 use crate::cap::{self, Frame};
 use crate::cut::{CutFace, Pieces};
 use crate::mesh::TriMesh;
+use crate::shells::tolerance;
 use crate::solid::{self, Seam};
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
@@ -169,6 +170,7 @@ struct Room<'a> {
     skin: &'a TriMesh,
     tree: &'a Bvh,
     face: &'a CutFace,
+    tol: f64,
 }
 
 impl Room<'_> {
@@ -180,8 +182,10 @@ impl Room<'_> {
             for i in 0..n {
                 let p = at + DVec2::from_angle(TAU * i as f64 / n as f64) * (r * ring);
                 let o = f.at(p, self.face.height(p));
-                let t = self.tree.ray(self.skin, o, f.n * dir, 1e-6, best).map_or(best, |h| h.t);
-                best = best.min(t);
+                if self.tree.ray(self.skin, o, f.n * dir, 1e-6, best).is_some() {
+                    // Something is in the way, but maybe only a shell sunk into this one.
+                    best = best.min(self.tree.way_out(self.skin, o, f.n * dir, self.tol).unwrap_or(0.0));
+                }
             }
         }
         best
@@ -218,11 +222,25 @@ pub fn place(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], s: &Settings) -> Vec
     if s.kind == Kind::None {
         return Vec::new();
     }
-    faces
+    let tol = tolerance(&skin.bounds());
+    let mut all: Vec<Joint> = faces
         .par_iter()
         .enumerate()
-        .flat_map_iter(|(i, f)| place_on(&Room { skin, tree, face: f }, i, s))
-        .collect()
+        .flat_map_iter(|(i, f)| place_on(&Room { skin, tree, face: f, tol }, i, s))
+        .collect();
+    // Where overlapping shells are cut at one spot, their faces lie over each other. One key
+    // there is enough; the largest stays.
+    all.sort_by(|a, b| b.width.total_cmp(&a.width).then(a.face.cmp(&b.face)));
+    let spot = |j: &Joint| faces[j.face].frame.at(j.at, faces[j.face].height(j.at));
+    let mut kept: Vec<Joint> = Vec::new();
+    for j in all {
+        let r = |j: &Joint| reach(shape_of(s), j.width) + s.gap;
+        if !kept.iter().any(|k| k.face != j.face && spot(k).distance(spot(&j)) < r(k) + r(&j) + s.wall) {
+            kept.push(j);
+        }
+    }
+    kept.sort_by_key(|j| j.face);
+    kept
 }
 
 fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
@@ -344,6 +362,7 @@ fn thin(l: &[DVec2], step: f64) -> Vec<DVec2> {
 pub fn check_all(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint], s: &Settings) {
     let spots: Vec<(usize, DVec2, f64)> =
         joints.iter().map(|j| (j.face, j.at, reach(shape_of(s), j.width))).collect();
+    let tol = tolerance(&skin.bounds());
     for (i, j) in joints.iter_mut().enumerate() {
         let others: Vec<_> = spots
             .iter()
@@ -351,14 +370,14 @@ pub fn check_all(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Jo
             .filter(|(k, o)| *k != i && o.0 == j.face)
             .map(|(_, o)| (o.1, o.2))
             .collect();
-        let room = Room { skin, tree, face: &faces[j.face] };
+        let room = Room { skin, tree, face: &faces[j.face], tol };
         j.problem = room.check(s, j.at, j.width, j.length, &others);
     }
 }
 
 /// A key at a hand-picked spot, as large as fits there.
 pub fn at_spot(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], face: usize, at: DVec2, others: &[Joint], s: &Settings) -> Joint {
-    let room = Room { skin, tree, face: &faces[face] };
+    let room = Room { skin, tree, face: &faces[face], tol: tolerance(&skin.bounds()) };
     let near: Vec<_> = others
         .iter()
         .filter(|o| o.face == face)

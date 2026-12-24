@@ -156,6 +156,21 @@ impl Bvh {
         out
     }
 
+    /// How far a ray that starts inside goes until it is out in the open. Surfaces of shells
+    /// that overlap, or rest against each other within `tol`, are no way out.
+    pub fn way_out(&self, m: &TriMesh, o: DVec3, d: DVec3, tol: f64) -> Option<f64> {
+        let hits = self.hits(m, o, d);
+        // Everything it leaves and never entered is what it starts in.
+        let mut inside: i32 = hits.iter().map(|h| if h.1 { -1 } else { 1 }).sum();
+        for (i, &(t, enters)) in hits.iter().enumerate() {
+            inside += if enters { 1 } else { -1 };
+            if inside <= 0 && hits.get(i + 1).is_none_or(|h| h.0 - t > tol) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
     /// Triangles a plane may cross: a few too many, never too few.
     pub fn near_plane(&self, o: DVec3, n: DVec3) -> Vec<u32> {
         let mut out = Vec::new();

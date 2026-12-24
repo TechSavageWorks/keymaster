@@ -262,10 +262,11 @@ impl Surface {
     pub fn limb(&self, hit: &Hit) -> Option<(DVec3, DVec3)> {
         let inward = -self.m.normal(hit.tri);
         let one = self.shells().count < 2;
+        let tol = tolerance(&self.m.bounds());
         let deep = if one {
             self.tree.ray(&self.m, hit.p, inward, 1e-6, f64::INFINITY)?.t
         } else {
-            self.depth(hit.p, inward)?
+            self.tree.way_out(&self.m, hit.p + inward * tol, inward, tol)? + tol
         };
         let c = hit.p + inward * (deep * 0.5);
         let round = |tri: usize, p: DVec3, n: DVec3| if one { self.ring_at(tri, p, n).map(|r| r.0) } else { self.girth(p, n) };
@@ -304,21 +305,6 @@ impl Surface {
             }
         }
         Some((c, best.1))
-    }
-
-    /// How far it is from a point on the outside through to the other side, over all shells.
-    fn depth(&self, p: DVec3, inward: DVec3) -> Option<f64> {
-        let tol = tolerance(&self.m.bounds());
-        let hits = self.tree.hits(&self.m, p - inward * tol, inward);
-        let mut inside = 0;
-        for (i, &(t, enters)) in hits.iter().enumerate() {
-            inside += if enters { 1 } else { -1 };
-            // Shells resting against each other are no way out.
-            if inside <= 0 && t > 2.0 * tol && hits.get(i + 1).is_none_or(|h| h.0 - t > tol) {
-                return Some(t - tol);
-            }
-        }
-        None
     }
 
     /// Length round the outside of everything a plane crosses at `p`.

@@ -52,6 +52,25 @@ fn a_click_on_a_blocky_wrist_takes_the_hand_and_nothing_else() {
 }
 
 #[test]
+fn keys_go_through_blocks_sunk_into_each_other() {
+    let s = Surface::new(robot());
+    let k = Settings { largest: 5.0, ..Default::default() };
+    for z in [45.2, 46.5] {
+        let p = click(&s, DVec3::new(31., -50., z), DVec3::Y);
+        let j = joints::place(&s.m, &s.tree, &p.faces, &k);
+        assert_eq!(j.len(), 1, "one key at {z}, however many blocks are cut");
+        let b = joints::build(&p, &j, &k);
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+        b.parts.iter().for_each(|x| assert_solid(x, "keyed"));
+        // Combined again, it is the robot with its blocks melted together.
+        let parts: Vec<&TriMesh> = b.parts.iter().collect();
+        let m = solid::rejoin(&parts, &b.seams.iter().collect::<Vec<_>>()).unwrap();
+        assert_solid(&m, "robot again");
+        near(m.volume(), solid::unite(&s.m).unwrap().volume(), 0.01, "robot again");
+    }
+}
+
+#[test]
 fn clicks_all_over_a_blocky_figure_never_scatter_it() {
     let s = Surface::new(robot());
     let v = DVec3::new;
