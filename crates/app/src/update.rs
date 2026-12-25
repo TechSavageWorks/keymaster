@@ -190,6 +190,22 @@ fn olds(exe: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     std::iter::once(exe.with_extension("old")).chain((2..10).map(|i| exe.with_extension(format!("old{i}"))))
 }
 
+/// Renames a file, waiting up to two seconds while another program holds it. Virus scanners
+/// open a program right after it is written.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 20;
+    loop {
+        match std::fs::rename(from, to) {
+            // Windows: sharing and lock violations.
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) && tries > 0 => {
+                tries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Puts `data` in place of `exe` and returns where the old version went.
 fn swap(exe: &Path, data: &[u8]) -> Result<PathBuf, String> {
     let no = |e: std::io::Error| format!("The program file could not be replaced: {e}. Is its folder read-only?");
@@ -203,7 +219,7 @@ fn swap(exe: &Path, data: &[u8]) -> Result<PathBuf, String> {
     let mut moved = Err(std::io::ErrorKind::NotFound.into());
     for old in olds(exe) {
         let _ = std::fs::remove_file(&old);
-        moved = std::fs::rename(exe, &old).map(|_| old);
+        moved = rename(exe, &old).map(|_| old);
         if moved.is_ok() {
             break;
         }
@@ -212,8 +228,8 @@ fn swap(exe: &Path, data: &[u8]) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&staged);
         no(e)
     })?;
-    if let Err(e) = std::fs::rename(&staged, exe) {
-        let _ = std::fs::rename(&old, exe);
+    if let Err(e) = rename(&staged, exe) {
+        let _ = rename(&old, exe);
         let _ = std::fs::remove_file(&staged);
         return Err(no(e));
     }
@@ -344,6 +360,26 @@ mod tests {
         assert!(running && one.is_ok() && two.is_ok(), "{running} {one:?} {two:?}");
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "third");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Another program holds the new file for a moment, as a virus scanner does.
+    #[test]
+    #[cfg(windows)]
+    fn swap_waits_for_a_scanner() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = temp("scanner");
+        let exe = d.join("Keymaster.exe");
+        std::fs::write(&exe, "old").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&exe).unwrap();
+        assert_eq!(std::fs::rename(&exe, d.join("x")).unwrap_err().raw_os_error(), Some(32));
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(held);
+        });
+        swap(&exe, b"new").unwrap();
+        let_go.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
