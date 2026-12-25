@@ -1,6 +1,6 @@
 # Development handoff
 
-- **Version:** 2.2.2: a waiting update can no longer be lost. 2.2.1 filled sealed hollows and cut in better places; 2.2.0 brought the Part tool.
+- **Version:** 2.2.3: a clicked part stays in place until it is cut (`App::peek`), and keys are checked by their own outline, so slots fit narrow cuts. 2.2.2 keeps a waiting update from being deleted.
 - **Approved by the owner:** publishing each version once its checks pass, and using the web address as a download page.
 - **Settings:** `%APPDATA%\Keymaster` (eframe's storage). Updates: `%LOCALAPPDATA%\Keymaster\updates`.
 
@@ -9,6 +9,7 @@
 - `tests/shells.rs`: a toy robot of 16 blocks, clicked all over, painted and combined again.
 - `parts` and `apart` on 19 shapes (public scans and sculpts, the dragon, two robots) and on five of the owner's models: every piece closed. PrusaSlicer 2.7 sliced 259 of 263 pieces for resin and 261 of 265 for filament; the rest were two crumbs, since fixed, two very large busts that ran out of memory, and two pieces about 1 mm wide.
 - Nothing has been test printed yet. The resin and filament numbers in `joints.rs` come from printer makers' guides and our own judgment.
+- On the owner's robot model the wrists (4.5 and 5.2 mm wide) get a key in resin. In filament they stay bare, since the smallest peg there needs more wall than they have.
 - Geometry tests: planes, limbs, curved seams, every key kind and shape, repair, file formats, damaged files, 60 random cuts.
 - By script and mouse: all six tools on the sample dragon; plane cuts on the Stanford dragon (871,306 triangles), Stanford bunny and Utah teapot. Every part came out closed.
 - `checks.yml` runs the real `Keymaster.exe` through `scripts/ci/smoke.txt` on Windows for every pull request.
