@@ -190,12 +190,12 @@ struct Room<'a> {
 
 impl Room<'_> {
     /// Shortest distance to the model's surface straight out of the cut face, over a footprint.
-    fn depth(&self, at: DVec2, r: f64, dir: f64) -> f64 {
+    fn depth(&self, at: DVec2, around: &[DVec2], dir: f64) -> f64 {
         let f = &self.face.frame;
         let mut best = f64::INFINITY;
-        for (ring, n) in [(0.0, 1), (0.55, 6), (1.0, 12)] {
-            for i in 0..n {
-                let p = at + DVec2::from_angle(TAU * i as f64 / n as f64) * (r * ring);
+        for ring in [0.0, 0.55, 1.0] {
+            for q in around.iter().take(if ring == 0.0 { 1 } else { usize::MAX }) {
+                let p = at + *q * ring;
                 let o = f.at(p, self.face.height(p));
                 if self.tree.ray(self.skin, o, f.n * dir, 1e-6, best).is_some() {
                     // Something is in the way, but maybe only a shell sunk into this one.
@@ -206,26 +206,43 @@ impl Room<'_> {
         best
     }
 
-    fn check(&self, s: &Settings, at: DVec2, width: f64, length: f64, others: &[(DVec2, f64)]) -> Option<&'static str> {
-        let r = reach(shape_of(s), width);
-        if cap::clearance(at, &self.face.outline) < r + s.gap + s.wall {
+    fn check(&self, s: &Settings, at: DVec2, angle: f64, width: f64, length: f64, others: &[(DVec2, f64)]) -> Option<&'static str> {
+        // The key's own outline counts, not a circle round it: a slot fits a narrow face lengthwise.
+        let turn = DVec2::from_angle(angle);
+        let hole: Vec<DVec2> = dense(&outline(shape_of(s), width, s.gap), s.wall * 0.5).into_iter().map(|p| turn.rotate(p)).collect();
+        let near = |p: DVec2| cap::clearance(at + p, &self.face.outline) < s.wall;
+        if cap::clearance(at, &self.face.outline) < width / 2.0 + s.gap + s.wall || hole.iter().any(|p| near(*p)) {
             return Some("Too close to the edge");
         }
+        let r = reach(shape_of(s), width);
         if others.iter().any(|(p, o)| p.distance(at) < r + o + 2.0 * s.gap + s.wall) {
             return Some("Overlaps another key");
         }
         let need = length + s.gap + s.wall;
-        let around = r + s.gap + s.wall;
+        let every = (hole.len() / 16).max(1);
+        let around: Vec<DVec2> = hole.iter().step_by(every).map(|p| *p + p.normalize_or_zero() * s.wall).collect();
         let into = if s.swap { -1.0 } else { 1.0 };
         let both = s.kind != Kind::Peg;
-        if self.depth(at, around, into) < need || (both && self.depth(at, around, -into) < need) {
+        if self.depth(at, &around, into) < need || (both && self.depth(at, &around, -into) < need) {
             return Some("Breaks through the surface");
         }
-        if !both && self.depth(at, around, -into) < ROOT {
+        if !both && self.depth(at, &around, -into) < ROOT {
             return Some("Too thin to hold a peg");
         }
         None
     }
+}
+
+/// The same outline with points no further apart than `step`.
+fn dense(l: &[DVec2], step: f64) -> Vec<DVec2> {
+    let step = step.max(0.05);
+    (0..l.len())
+        .flat_map(|i| {
+            let (a, b) = (l[i], l[(i + 1) % l.len()]);
+            let n = (a.distance(b) / step).ceil().max(1.0) as usize;
+            (0..n).map(move |k| a.lerp(b, k as f64 / n as f64))
+        })
+        .collect()
 }
 
 fn length_for(s: &Settings, width: f64) -> f64 {
@@ -288,6 +305,7 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
     let extent = (hi - lo).length();
     let want = s.count.unwrap_or(if extent > 5.5 * widest || widest > 22.0 { 2 } else { 1 });
     let long = principal(&loops[0]);
+    let angle = long.y.atan2(long.x);
 
     let ladder: Vec<f64> = match (s.kind, s.size) {
         (Kind::Magnet, _) => vec![s.magnet_width],
@@ -310,7 +328,7 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
         let mut got: Vec<(DVec2, f64)> = Vec::new();
         let r = reach(shape, width);
         let mut pool = spots.clone();
-        pool.truncate(spots.partition_point(|p| p.0 >= r + s.gap + s.wall));
+        pool.truncate(spots.partition_point(|p| p.0 >= width / 2.0 + s.gap + s.wall));
         while got.len() < want && !pool.is_empty() {
             // Roomy spots first, then as far from the other keys as possible.
             let best = (0..pool.len())
@@ -331,7 +349,7 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
                 })
                 .unwrap();
             let (_, p) = pool.swap_remove(best);
-            if room.check(s, p, width, length, &got).is_none() {
+            if room.check(s, p, angle, width, length, &got).is_none() {
                 got.push((p, r));
             } else {
                 // Skip the neighborhood of a failed spot; the grid is dense.
@@ -339,7 +357,6 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
             }
         }
         if got.len() == want || (!got.is_empty() && (last || li >= 3)) {
-            let angle = long.y.atan2(long.x);
             return got
                 .into_iter()
                 .map(|(at, _)| Joint { face, at, angle, width, length, problem: None })
@@ -386,7 +403,7 @@ pub fn check_all(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Jo
             .map(|(_, o)| (o.1, o.2))
             .collect();
         let room = Room { skin, tree, face: &faces[j.face], tol };
-        j.problem = room.check(s, j.at, j.width, j.length, &others);
+        j.problem = room.check(s, j.at, j.angle, j.width, j.length, &others);
     }
 }
 
@@ -404,7 +421,7 @@ pub fn at_spot(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], face: usize, at: D
     let mut w = first;
     loop {
         let length = length_for(s, w);
-        let problem = room.check(s, at, w, length, &near);
+        let problem = room.check(s, at, angle, w, length, &near);
         let fixed = s.kind == Kind::Magnet || s.size.is_some();
         if problem.is_none() || fixed || w * 0.85 < s.smallest {
             return Joint { face, at, angle, width: w, length, problem };

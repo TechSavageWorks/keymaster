@@ -1,9 +1,10 @@
 //! Takes models apart at every natural part, keys included, and checks that each piece can be
-//! printed. Writes the pieces to the folder named by OUT. MATERIAL=filament for filament keys.
+//! printed. Writes the pieces to the folder named by OUT. MATERIAL=filament for filament keys,
+//! SHAPE=slot for slots, WHY=1 to say why a cut got no key.
 #[path = "../tests/common/mod.rs"]
 mod common;
 use keymaster_core::glam::{DAffine3, DVec3};
-use keymaster_core::{cut::*, io, joints::*, parts::Natural, repair::repair, select::Surface, TriMesh};
+use keymaster_core::{cap::clearance, cut::*, io, joints::*, parts::Natural, repair::repair, select::Surface, TriMesh};
 
 fn main() {
     let files: Vec<String> = std::env::args().skip(1).collect();
@@ -17,8 +18,9 @@ fn main() {
         models.extend(io::load(f.as_ref()).unwrap().into_iter().map(|l| (l.name, l.mesh)));
     }
     let resin = std::env::var("MATERIAL").as_deref() != Ok("filament");
+    let slot = std::env::var("SHAPE").as_deref() == Ok("slot");
     let kind = if resin { RESIN } else { FILAMENT };
-    let k = Settings { gap: kind.gap, wall: kind.wall, smallest: kind.smallest, largest: 7.0, ..Settings::default() };
+    let k = Settings { gap: kind.gap, wall: kind.wall, smallest: kind.smallest, largest: 7.0, shape: if slot { Shape::Slot } else { Shape::Square }, ..Settings::default() };
     let mut bad = 0;
     for (name, m) in models {
         let (mut m, _) = repair(m);
@@ -57,7 +59,21 @@ fn main() {
             }
             let j = place(&s.m, &s.tree, &p.faces, &k);
             keys += j.iter().filter(|j| j.problem.is_none()).count();
-            bare += j.iter().all(|j| j.problem.is_some()) as usize;
+            let none = j.iter().all(|j| j.problem.is_some());
+            bare += none as usize;
+            if none && std::env::var("WHY").is_ok() {
+                for (fi, f) in p.faces.iter().enumerate() {
+                    let l = &f.outline[0];
+                    let (lo, hi) = l.iter().fold((l[0], l[0]), |a, p| (a.0.min(*p), a.1.max(*p)));
+                    let spot = (0..2500)
+                        .map(|i| lo + (hi - lo) * keymaster_core::glam::DVec2::new((i % 50) as f64 + 0.5, (i / 50) as f64 + 0.5) / 50.0)
+                        .max_by(|a, b| clearance(*a, &f.outline).total_cmp(&clearance(*b, &f.outline)))
+                        .unwrap();
+                    let small = Settings { largest: k.smallest, ..k.clone() };
+                    let try_at = at_spot(&s.m, &s.tree, &p.faces, fi, spot, &[], &small);
+                    println!("  no key at {:.1}: face {fi} is {:.2} by {:.2}, {:.2} at its widest spot, {:?}", c.at(), hi.x - lo.x, hi.y - lo.y, clearance(spot, &f.outline) * 2.0, try_at.problem);
+                }
+            }
             let b = build(&p, &j, &k);
             problems.extend(b.warnings.iter().map(|w| format!("cut {i}: {w}")));
             for m in &b.parts {

@@ -198,13 +198,15 @@ impl App {
     pub fn split_ray(&self, rect: Rect, p: Pos2) -> Option<(DVec3, DVec3)> {
         let Some(Ok(r)) = &self.ready else { return None };
         let part = self.current()?;
-        if r.pieces.is_empty() || self.spread < 0.02 {
+        if r.pieces.is_empty() || !self.pulled() {
             return None;
         }
         let (o, d) = self.cam.ray(rect, p);
         let o = self.into_view(o, d)?;
         let (at, n) = self.plane?;
         let neck = self.natural.choice.as_ref().zip(self.found()).map(|((l, i), f)| (f, &f.parts.all()[l[*i]]));
+        // Once the cut was moved by hand, the part it came from no longer says what is where.
+        let neck = neck.filter(|(_, k)| k.at() == at && k.n == n);
         (0..r.pieces.len())
             .filter_map(|i| {
                 let by = self.piece_offset(r, i);

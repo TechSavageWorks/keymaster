@@ -7,7 +7,14 @@ smaller
 inside 1
 section x
 shot dist/inside.png
+still-whole
 cut
+part -55 -200 110 0 1 0
+still-whole
+undo
+part 0 -200 118 0 1 0
+still-whole
+redo
 select 0
 also 1
 combine
