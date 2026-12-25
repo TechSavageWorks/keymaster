@@ -31,7 +31,7 @@ fn main() {
         let n = Natural::new(&s);
         println!("  worked out in {} ms", t.elapsed().as_millis());
         for k in n.all() {
-            println!("  at {:.1}, facing {:.2}: takes {:.1}%, {:.1}x larger past it, {} rings", k.at, k.n, k.share * 100.0, k.clear, k.rings.len());
+            println!("  at {:.1}, facing {:.2}: takes {:.1}%, {:.1}x larger past it, {} rings", k.at(), k.n, k.share * 100.0, k.clear, k.rings.len());
         }
         if let Ok(to) = std::env::var("PICTURES") {
             draw(&s, &n, &format!("{to}/{name}.ppm"));
