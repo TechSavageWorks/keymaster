@@ -177,7 +177,7 @@ Keymaster looks for a new release on GitHub when it starts and while it is open.
 | What | Where |
 | --- | --- |
 | Settings | `%APPDATA%\Keymaster` |
-| Update being downloaded | `%LOCALAPPDATA%\Keymaster\updates` |
+| Update while its signature is checked | `%LOCALAPPDATA%\Keymaster\updates` |
 | Previous version, until the new one starts | `Keymaster.old` beside `Keymaster.exe` |
 | Exported parts | Where you choose |
 
@@ -187,6 +187,7 @@ Keymaster looks for a new release on GitHub when it starts and while it is open.
 - **Pointing at a part colors nothing:** Keymaster is still finding the parts, or the spot belongs to the body. A model of a million triangles can take half a minute on a slow computer. Choose **Right where I click**, or place a **Plane** cut.
 - **A cut goes through more than you wanted:** choose **One spot only**.
 - **A cut made too many parts:** Ctrl+click the ones that belong together and press **Combine into one**.
+- **"The update could not be read" (2.2.1 and older):** close every Keymaster window, open one, wait ten seconds, then press **Download update** again.
 - **"Keymaster could not start":** update your graphics driver.
 - **A model opens tiny or huge:** STL and OBJ files don't say their unit, so they are read as millimeters. Use **Scale**; 2540% turns inches into millimeters.
 
