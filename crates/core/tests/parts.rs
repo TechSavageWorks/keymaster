@@ -112,3 +112,22 @@ fn files_for_the_slicer_have_the_parts_side_by_side() {
         }
     }
 }
+
+/// A short thigh gets thinner all the way to the knee, where the shin starts thicker again. The cut
+/// belongs at the knee, not halfway down the thigh.
+#[test]
+fn a_leg_comes_off_at_the_knee() {
+    let v = DVec3::new;
+    let mut m = keymaster_core::mesh::box_mesh(v(-25., -12., 68.), v(25., 12., 120.));
+    for x in [-14.0, 14.0] {
+        let at = |z: f64, r: f64| (v(x, 0.4, z), r);
+        m.append(&tube(&[at(6., 8.4), at(42., 8.4), at(48., 7.2), at(50., 6.1), at(59., 6.9), at(68., 7.4), at(80., 7.4)], 40));
+    }
+    let (s, n) = natural(m);
+    for x in [-14.0, 14.0] {
+        let on = click(&s, &n, x, 25.0);
+        assert!(!on.is_empty(), "the shin is found");
+        let k = &n.all()[on[0]];
+        assert!((47.0..54.0).contains(&k.at().z) && k.n.z < -0.97, "{} {}", k.at(), k.n);
+    }
+}
