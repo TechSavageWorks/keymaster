@@ -404,7 +404,7 @@ impl Natural {
             }
             let share = count as f64 / total;
             // Wings and sheets get narrower in many places that aren't joints.
-            if long > 2.2 && g.clear < 2.0 {
+            if long > 2.2 && g.clear < 4.0 {
                 return None;
             }
             // Taking the body itself apart needs a better reason.
@@ -421,6 +421,14 @@ impl Natural {
                 (0..p.len()).map(|i| p[i].perp_dot(p[(i + 1) % p.len()])).sum::<f64>().abs() / 2.0
             };
             if rings.iter().map(round).sum::<f64>() < g.area * cells.h * cells.h * 0.25 {
+                return None;
+            }
+            // Skin too thin for the cells still shows in the outline, as on a wing.
+            let across = |r: &Vec<DVec3>| {
+                let p = |k: usize| r.iter().map(move |q| f.to_2d(*q).dot(DVec2::from_angle(std::f64::consts::PI * k as f64 / 12.0)));
+                (0..12).map(|k| p(k).fold(f64::MIN, f64::max) - p(k).fold(f64::MAX, f64::min)).fold(0.0, f64::max)
+            };
+            if g.clear < 4.0 && rings.iter().any(|r| round(r) > g.area * cells.h * cells.h * 0.25 && across(r) > round(r).sqrt() * 3.0) {
                 return None;
             }
             if through_another(s, &rings_near(&s.m, &all, at, n, &[at]).into_iter().map(|i| &all[i]).collect::<Vec<_>>(), &f) {

@@ -98,7 +98,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 <details>
 <summary>Painting an area to cut off</summary>
 
-<img src="docs/images/paint.png" alt="The sample dragon's head painted amber with the round brush">
+<img src="docs/images/paint.png" alt="The sample dragon's face painted with the round brush, with a warning that this only peels off a thin skin and a button to take the whole part instead">
 
 </details>
 

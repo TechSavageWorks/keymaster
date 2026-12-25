@@ -8,7 +8,7 @@
 
 - `tests/shells.rs`: a toy robot of 16 blocks, clicked all over, painted and combined again.
 - `parts` and `apart` on 19 shapes (public scans and sculpts, the dragon, two robots) and on five of the owner's models: every piece closed. PrusaSlicer 2.7 sliced 259 of 263 pieces for resin and 261 of 265 for filament; the rest were two crumbs, since fixed, two very large busts that ran out of memory, and two pieces about 1 mm wide.
-- Nothing has been test printed yet. The resin and filament numbers in `joints.rs` come from printer makers' guides.
+- Nothing has been test printed yet. The resin and filament numbers in `joints.rs` come from printer makers' guides and our own judgment.
 - Geometry tests: planes, limbs, curved seams, every key kind and shape, repair, file formats, damaged files, 60 random cuts.
 - By script and mouse: all six tools on the sample dragon; plane cuts on the Stanford dragon (871,306 triangles), Stanford bunny and Utah teapot. Every part came out closed.
 - `checks.yml` runs the real `Keymaster.exe` through `scripts/ci/smoke.txt` on Windows for every pull request.
@@ -20,6 +20,7 @@ Speed on 4 cores with a million-triangle ball: repair 2.6 s, cut 0.3 s, keys 4.6
 ## Known limits
 
 - The Part tool can miss joints without a narrow spot, such as thick hips and knees, and can offer a cut a person wouldn't, such as across a snout. The preview shows it first; **Right where I click** and **Plane** cover the rest.
+- Pieces cut from models made of overlapping shells can keep small sealed hollows (up to 42 mm³ seen, in four pieces of one model) that could trap resin. The cause is not proven; look here first in the next update.
 - Finding the parts takes 0.5 to 5 s for most models on 4 cores, and about 30 s for 1.4 million triangles. It runs in the background.
 - **Merge shells** is slow on very detailed models. So are keys and **Combine into one** on dense models made of many overlapping shells: about 15 s for a million triangles in 40 shells.
 - Combining a model made of many shells melts them into one solid, so **Split loose** no longer finds them.
