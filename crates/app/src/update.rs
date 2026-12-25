@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 const FEED: &str = "https://api.github.com/repos/TechSavageWorks/keymaster/releases/latest";
 const ASSET: &str = "Keymaster.exe";
@@ -29,7 +30,8 @@ pub enum State {
     Current,
     Available(Release),
     Downloading(Release, u64),
-    Ready(Release, PathBuf),
+    /// The checked program itself. It stays in memory, so nothing on disk can lose or change it.
+    Ready(Release, Arc<Vec<u8>>),
     Failed(String),
 }
 
@@ -127,15 +129,16 @@ fn folder() -> Option<PathBuf> {
 pub fn download(r: Release, tx: Sender<Done>, ctx: Context) {
     std::thread::spawn(move || {
         let s = match fetch(&r, |n| send(&tx, &ctx, State::Downloading(r.clone(), n))) {
-            Ok(p) => State::Ready(r.clone(), p),
+            Ok(data) => State::Ready(r.clone(), Arc::new(data)),
             Err(e) => State::Failed(e),
         };
         send(&tx, &ctx, s);
     });
 }
 
-fn fetch(r: &Release, progress: impl Fn(u64)) -> Result<PathBuf, String> {
-    let to = folder().ok_or("No folder for the download could be made.")?.join("Keymaster-new.exe");
+fn fetch(r: &Release, progress: impl Fn(u64)) -> Result<Vec<u8>, String> {
+    // Windows checks signatures on files. Each window uses its own, so two can't disturb each other.
+    let to = folder().ok_or("No folder for the download could be made.")?.join(format!("Keymaster-{}.exe", std::process::id()));
     let broken = |_| "The download was interrupted. Try again.".to_string();
     let mut body = agent().get(&r.url).call().map_err(|_| "The update could not be downloaded. Try again.".to_string())?;
     let mut from = body.body_mut().as_reader();
@@ -160,64 +163,85 @@ fn fetch(r: &Release, progress: impl Fn(u64)) -> Result<PathBuf, String> {
         return Err("The download isn't a Windows program, so it was thrown away.".into());
     }
     std::fs::write(&to, &data).map_err(|e| format!("The update could not be saved: {e}"))?;
-    if !signed(&to) {
-        let _ = std::fs::remove_file(&to);
+    let trusted = signed(&to);
+    let _ = std::fs::remove_file(&to);
+    if !trusted {
         return Err("The update isn't signed by its publisher, so it was thrown away.".into());
     }
-    Ok(to)
+    Ok(data)
 }
 
 /// Swaps the running program for the new one and starts it. Windows allows a running
 /// program to be renamed, so the old one stays beside it until the new one is up.
 pub fn install(s: &State) -> Result<(), String> {
-    let State::Ready(r, new) = s else { return Err("There is no update to install.".into()) };
-    let data = std::fs::read(new).map_err(|e| format!("The update could not be read: {e}"))?;
-    let sum: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
-    if sum != r.sha256 {
-        return Err("The update changed on disk, so it wasn't installed.".into());
-    }
+    let State::Ready(_, data) = s else { return Err("There is no update to install.".into()) };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    swap(&exe, new)?;
+    let kept = swap(&exe, data)?;
     if let Err(e) = std::process::Command::new(&exe).spawn() {
         let _ = std::fs::remove_file(&exe);
-        let _ = std::fs::rename(old(&exe), &exe);
+        let _ = std::fs::rename(kept, &exe);
         return Err(format!("The new version did not start, so the old one was put back: {e}"));
     }
     Ok(())
 }
 
-fn old(exe: &Path) -> PathBuf {
-    exe.with_extension("old")
+/// Names for the version being replaced. Another window may still be running from the first ones.
+fn olds(exe: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    std::iter::once(exe.with_extension("old")).chain((2..10).map(|i| exe.with_extension(format!("old{i}"))))
 }
 
-fn swap(exe: &Path, new: &Path) -> Result<(), String> {
+/// Puts `data` in place of `exe` and returns where the old version went.
+fn swap(exe: &Path, data: &[u8]) -> Result<PathBuf, String> {
     let no = |e: std::io::Error| format!("The program file could not be replaced: {e}. Is its folder read-only?");
-    // Copy first, so the swap itself is two renames in one folder.
+    // Write first, so the swap itself is two renames in one folder.
     let staged = exe.with_extension("new");
-    std::fs::copy(new, &staged).map_err(no)?;
-    let _ = std::fs::remove_file(old(exe));
-    if let Err(e) = std::fs::rename(exe, old(exe)) {
+    let written = std::fs::write(&staged, data).and_then(|_| std::fs::read(&staged));
+    if !matches!(&written, Ok(w) if w == data) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(written.map_or_else(no, |_| "The update changed on disk, so it wasn't installed.".into()));
+    }
+    let mut moved = Err(std::io::ErrorKind::NotFound.into());
+    for old in olds(exe) {
+        let _ = std::fs::remove_file(&old);
+        moved = std::fs::rename(exe, &old).map(|_| old);
+        if moved.is_ok() {
+            break;
+        }
+    }
+    let old = moved.map_err(|e| {
+        let _ = std::fs::remove_file(&staged);
+        no(e)
+    })?;
+    if let Err(e) = std::fs::rename(&staged, exe) {
+        let _ = std::fs::rename(&old, exe);
         let _ = std::fs::remove_file(&staged);
         return Err(no(e));
     }
-    if let Err(e) = std::fs::rename(&staged, exe) {
-        let _ = std::fs::rename(old(exe), exe);
-        return Err(no(e));
-    }
-    Ok(())
+    Ok(old)
 }
 
-/// Removes the previous version once this one is running.
+/// Removes the previous version once this one is running, and forgotten downloads.
 pub fn clean_up() {
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(5));
         if let Ok(e) = std::env::current_exe() {
-            let _ = std::fs::remove_file(old(&e));
+            olds(&e).for_each(|p| drop(std::fs::remove_file(p)));
         }
         if let Some(d) = folder() {
-            let _ = std::fs::remove_file(d.join("Keymaster-new.exe"));
+            forget(&d, std::time::Duration::from_secs(24 * 3600));
         }
     });
+}
+
+/// Removes downloads older than `age`. Newer ones may belong to another window: deleting
+/// those is what made 2.2.1 and earlier lose an update that was ready to install.
+fn forget(folder: &Path, age: std::time::Duration) {
+    for f in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let aged = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t >= age);
+        if aged {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
 }
 
 /// Whether Windows trusts the file's signature.
@@ -276,18 +300,61 @@ mod tests {
         assert!(matches!(read(&feed("v2.1.0", &good, ""), "2.0.0"), State::Failed(_)));
     }
 
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("keymaster-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
     fn swap_keeps_the_old_version_and_survives_failure() {
-        let d = std::env::temp_dir().join(format!("keymaster-swap-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let (exe, new) = (d.join("Keymaster.exe"), d.join("n.exe"));
+        let d = temp("swap");
+        let exe = d.join("Keymaster.exe");
+        assert!(swap(&exe, b"new").is_err());
+        assert!(!exe.with_extension("new").exists());
         std::fs::write(&exe, "old").unwrap();
-        assert!(swap(&exe, &new).is_err());
-        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
-        std::fs::write(&new, "new").unwrap();
-        swap(&exe, &new).unwrap();
+        let kept = swap(&exe, b"new").unwrap();
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
-        assert_eq!(std::fs::read_to_string(old(&exe)).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "old");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Not a test: the program the next test runs while replacing it.
+    #[test]
+    #[ignore]
+    fn stay_running() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn swap_works_while_windows_of_both_versions_are_open() {
+        let d = temp("running");
+        let exe = d.join("Keymaster.exe");
+        let program = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        std::fs::write(&exe, &program).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&exe, std::fs::metadata(std::env::current_exe().unwrap()).unwrap().permissions()).unwrap();
+        let mut first = std::process::Command::new(&exe).args(["--ignored", "--exact", "update::tests::stay_running"]).spawn().unwrap();
+        // The first window's program is moved aside twice over, as when two windows both update.
+        let one = swap(&exe, b"second");
+        let two = swap(&exe, b"third");
+        let running = first.try_wait().unwrap().is_none();
+        first.kill().unwrap();
+        first.wait().unwrap();
+        assert!(running && one.is_ok() && two.is_ok(), "{running} {one:?} {two:?}");
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "third");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cleaning_up_leaves_a_fresh_download_alone() {
+        let d = temp("forget");
+        let f = d.join("Keymaster-new.exe");
+        std::fs::write(&f, "MZ").unwrap();
+        forget(&d, std::time::Duration::from_secs(3600));
+        assert!(f.exists());
+        forget(&d, std::time::Duration::ZERO);
+        assert!(!f.exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
