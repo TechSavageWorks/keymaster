@@ -245,7 +245,11 @@ pub struct App {
     pub paint: Option<Paint>,
     /// Cuts for the printer tool, along each axis.
     pub grid: [usize; 3],
+    /// How far cut parts stand from each other, 0 to 1.
     pub spread: f64,
+    /// The planned cut is shown pulled apart too. Only the slider or placing a key does that, so
+    /// a part that was just clicked never looks cut already.
+    pub peek: bool,
     pub see_through: bool,
     pub section: Option<Section>,
 
@@ -269,6 +273,7 @@ pub struct App {
     pub scale: f64,
     /// Stands in for the mouse in scripts.
     pub pointer: Option<Pos2>,
+    pub press: bool,
     /// Automated screenshots: steps from the command line.
     pub script: Option<crate::script::Script>,
 }
@@ -301,6 +306,7 @@ impl App {
             paint: None,
             grid: [0; 3],
             spread: 0.0,
+            peek: false,
             see_through: false,
             section: None,
             previewer: Previewer::new(move || wake.request_repaint()),
@@ -320,6 +326,7 @@ impl App {
             hover: None,
             scale: 100.0,
             pointer: None,
+            press: false,
             script: None,
             ctx,
         };
@@ -580,6 +587,13 @@ impl App {
 
     fn after_history(&mut self) {
         self.saved = self.parts.is_empty();
+        // The slider follows what is left to move apart.
+        let apart = self.parts.iter().any(|p| p.spread != DVec3::ZERO);
+        self.spread = match apart {
+            true if self.spread == 0.0 => 0.35,
+            true => self.spread,
+            false => 0.0,
+        };
         let keep = self.selected.filter(|id| self.parts.iter().any(|p| p.id == *id));
         self.select(keep.or(self.parts.first().map(|p| p.id)));
     }
@@ -680,6 +694,7 @@ impl App {
     /// Asks for a fresh preview of whatever is set up.
     pub fn preview(&mut self) {
         self.ticket += 1;
+        self.peek = false;
         let settings = self.prefs.settings(self.swap);
         let spec = match self.tool {
             t if t.planar() => self.plane.map(|(o, n)| Spec::Plane { o, n, only: self.only.clone() }),

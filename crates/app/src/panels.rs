@@ -669,6 +669,7 @@ impl App {
             let l = if self.placing_key { "Click the cut face…" } else { "Add a key by hand" };
             if ui.add_sized(vec2(ui.available_width(), 30.0), Button::new(format!("{}  {l}", icon::PLUS)).selected(self.placing_key)).on_hover_text("Drag a key's dot to move it. Right-click the dot to remove it.").clicked() {
                 self.placing_key ^= true;
+                self.peek = self.placing_key;
                 if self.placing_key {
                     self.spread = self.spread.max(0.45);
                 }
@@ -706,13 +707,13 @@ impl App {
                     } else if faces == 0 {
                         (format!("{n} parts. They come apart between their own pieces, so there is no cut face for keys."), pal.muted)
                     } else if p.settings.kind == Kind::None {
-                        (format!("{n} parts, no keys."), pal.muted)
+                        (format!("Not cut yet. Press Cut to make {n} parts, without keys."), pal.muted)
                     } else if bare == faces {
-                        ("No key fits here. Try a smaller Largest size or a thinner wall, or cut without keys.".into(), pal.bad)
+                        ("No key fits here. Try another shape or a thinner wall, or cut it and glue it flat.".into(), pal.bad)
                     } else if bare > 0 {
                         (format!("{n} parts, {good} {}. {bare} of {faces} cut faces are too small for one.", if good == 1 { "key" } else { "keys" }), pal.muted)
                     } else {
-                        (format!("{n} parts, {good} {}. Ready to cut.", if good == 1 { "key" } else { "keys" }), pal.good)
+                        (format!("Not cut yet. Press Cut to make {n} parts, held in line by {good} {}.", if good == 1 { "key" } else { "keys" }), pal.good)
                     }
                 }
                 None => (
@@ -768,6 +769,7 @@ impl App {
             ui.label("Together");
             ui.spacing_mut().slider_width = (ui.available_width() - if wide { 372.0 } else { 236.0 }).max(40.0);
             let s = ui.add(Slider::new(&mut self.spread, 0.0..=1.0).show_value(false));
+            self.peek |= s.changed();
             s.on_hover_text("Moves the pieces apart. The parts themselves don't change.");
             ui.label("Apart");
             ui.separator();

@@ -144,7 +144,20 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             let i = a.parts.iter().position(|p| Some(p.id) == a.selected);
             i.into_iter().for_each(|i| a.parts[i].name = rest.clone());
         }
-        "spread" => a.spread = n(1),
+        "spread" => {
+            a.spread = n(1);
+            a.peek = true;
+        }
+        // A planned cut must not look made yet.
+        "still-whole" => {
+            let whole = matches!(a.ready, Some(Ok(_))) && !a.pulled();
+            s.note(if whole { "  still whole" } else { "  Err(no planned cut, or shown apart)" });
+        }
+        // Like pressing the mouse there, in points.
+        "click" => {
+            a.pointer = Some(eframe::egui::pos2(n(1) as f32, n(2) as f32));
+            a.press = true;
+        }
         "inside" => a.see_through = n(1) > 0.0,
         // Axis, then where along it (left out: through a key), then 1 to hide the lower side.
         "section" => {

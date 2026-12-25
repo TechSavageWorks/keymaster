@@ -35,7 +35,12 @@ impl App {
     }
 
     pub fn piece_offset(&self, r: &Ready, i: usize) -> DVec3 {
-        plan_spread(&r.plan.pieces, i) * self.spread_mm()
+        if self.pulled() { plan_spread(&r.plan.pieces, i) * self.spread_mm() } else { DVec3::ZERO }
+    }
+
+    /// True while the planned cut is shown pulled apart.
+    pub fn pulled(&self) -> bool {
+        self.peek && self.spread >= 0.02 && matches!(&self.ready, Some(Ok(r)) if !r.pieces.is_empty())
     }
 
     /// Everything in view, with the parts where the spread puts them.
@@ -103,7 +108,8 @@ impl App {
         let o = self.into_view(o, d)?;
         self.parts
             .iter()
-            .filter(|p| p.visible)
+            // The one pulled apart isn't where its surface says. See `split_ray`.
+            .filter(|p| p.visible && !(self.pulled() && self.selected == Some(p.id)))
             .filter_map(|p| {
                 let off = self.part_offset(p);
                 p.surf.pick(o - off, d).filter(|h| self.in_view(h.p + off)).map(|h| (h.t, p.id, o - off))
@@ -231,7 +237,7 @@ impl App {
                     until: None,
                 });
             }
-            if self.spread < 0.02 || !split {
+            if !split || !self.pulled() {
                 for ring in &r.plan.rings {
                     for i in 0..ring.len() {
                         seams.push(Line::new(home + ring[i], home + ring[(i + 1) % ring.len()], pal.accent, 2.6));
@@ -244,7 +250,7 @@ impl App {
         if let (Some(p), Some((o, n))) = (self.current(), self.pointed_rings().first().and_then(|_| self.plane.or(Some((DVec3::ZERO, DVec3::Z))))) {
             for ring in self.pointed_rings() {
                 let mid = ring.iter().sum::<DVec3>() / ring.len() as f64;
-                let by = match ready.filter(|r| split && self.spread >= 0.02 && !r.pieces.is_empty()) {
+                let by = match ready.filter(|_| split && self.pulled()) {
                     Some(r) => (0..r.pieces.len()).map(|i| self.piece_offset(r, i)).find(|b| (b.dot(n) > 0.0) == ((mid - o).dot(n) > 0.0)).unwrap_or_default(),
                     None => DVec3::ZERO,
                 };
@@ -322,7 +328,7 @@ impl App {
     // ---- Overlay
 
     fn center(&self) -> Option<(DVec3, DVec3)> {
-        let (o, n) = self.plane.filter(|_| self.tool.planar() && self.also.is_empty())?;
+        let (o, n) = self.plane.filter(|_| self.tool.planar() && self.also.is_empty() && !self.pulled())?;
         let p = self.current()?;
         // Handles sit where the plane meets the middle of what is cut.
         let mid = match (&self.ready, self.only.first()) {
@@ -561,7 +567,7 @@ impl App {
                 _ => {}
             }
         }
-        if resp.clicked() && self.busy.is_none() {
+        if (std::mem::take(&mut self.press) || resp.clicked()) && self.busy.is_none() {
             self.click(rect, pos, mods.command);
         }
         if resp.double_clicked() && self.tool == Tool::Plane && self.busy.is_none() {
@@ -637,6 +643,11 @@ impl App {
                 self.placing_key = false;
                 self.add_key(face, at);
             }
+            return;
+        }
+        if self.pulled() && self.tool.painting() {
+            // Back together first: there is nothing to draw on while it is apart.
+            self.peek = false;
             return;
         }
         if self.tool == Tool::Outline {
