@@ -419,7 +419,9 @@ impl Natural {
             let slab = Slab::new(&cells, at, n);
             let long = slab.long() / g.area.sqrt();
             // An ear or a horn may be short where it stands out at once.
-            let stub = if g.clear >= 4.0 && (count as f64) < total * 0.01 { EAR * (long / 1.6).max(1.0) } else { STUB * (long / 1.3).max(1.0) };
+            let width = g.area.sqrt() * cells.h;
+            let [inner, outer] = [-0.25, 0.5].map(|by| Slab::size(&cells, at + n * (width * by), n, cells.depth_at(at)) / g.area);
+            let stub = if g.clear >= 4.0 && inner >= 1.8 && (count as f64) < total * 0.01 { EAR * (long / 1.6).max(1.0) } else { STUB * (long / 1.3).max(1.0) };
             if (count as f64) < g.area.powf(1.5) * stub || slab.double() {
                 return None;
             }
@@ -455,8 +457,6 @@ impl Natural {
             if through_another(s, &rings_near(&s.m, &all, at, n, &[at]).into_iter().map(|i| &all[i]).collect::<Vec<_>>(), &f) {
                 return None;
             }
-            let width = g.area.sqrt() * cells.h;
-            let [inner, outer] = [-0.25, 0.5].map(|by| Slab::size(&cells, at + n * (width * by), n, cells.depth_at(at)) / g.area);
             let tapers = outer < 0.36 || outer < 0.75 && inner < 2.8;
             Some(Neck { spots, n, rings, clear: g.clear, share, width, tapers, cells: part })
         };
@@ -507,12 +507,13 @@ impl Natural {
                 .into_par_iter()
                 .flat_map_iter(|(k, block)| {
                     let (at, n) = (k.at(), k.n);
-                    if (at - mid)[axis].abs() < k.width * 0.25 && n[axis].abs() < 0.3 {
+                    if (at - mid)[axis].abs() < k.width * 0.25 && n[axis].abs() < 0.6 {
+                        let level = n[axis].abs() < 0.3;
                         let (mut at, mut n) = (at, n);
                         // A hair off the middle, where many models have an edge.
                         at[axis] = mid[axis] + cells.h * 0.01;
                         n[axis] = 0.0;
-                        return [Some((exact(at, n.normalize()).unwrap_or(k), block)), None];
+                        return [exact(at, n.normalize()).or_else(|| (level || block).then_some(k)).map(|k| (k, block)), None];
                     }
                     let other = exact(turn(at - mid) + mid, turn(n));
                     // A weak place on one side only is a chance shape, not a joint.
@@ -561,9 +562,10 @@ impl Natural {
         // The match on the other side may have been dropped since.
         if let Some(axis) = mirror {
             let paired = |k: &Neck| {
-                let mut p = k.at();
+                let (mut p, mut n) = (k.at(), k.n);
                 p[axis] = 2.0 * mid[axis] - p[axis];
-                necks.iter().any(|f| f.at().distance(p) < k.width)
+                n[axis] = -n[axis];
+                necks.iter().any(|f| f.at().distance(p) < k.width * 0.5 && f.n.dot(n) > 0.9)
             };
             let middle = |k: &Neck| (k.at() - mid)[axis].abs() < k.width * 0.25;
             let keep: Vec<bool> =
