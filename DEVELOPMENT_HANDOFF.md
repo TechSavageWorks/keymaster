@@ -1,6 +1,6 @@
 # Development handoff
 
-- **Version:** 2.2.1: no sealed hollows that trap resin, and better places to cut. 2.2.0 was published 2026-12-25 with the Part tool.
+- **Version:** 2.2.2: a waiting update can no longer be lost. 2.2.1 filled sealed hollows and cut in better places; 2.2.0 brought the Part tool.
 - **Approved by the owner:** publishing each version once its checks pass, and using the web address as a download page.
 - **Settings:** `%APPDATA%\Keymaster` (eframe's storage). Updates: `%LOCALAPPDATA%\Keymaster\updates`.
 
@@ -28,6 +28,7 @@ Speed on 4 cores with a million-triangle ball: repair 2.6 s, cut 0.3 s, keys 4.6
 - A block taken off whole by painting it has no cut face, so it gets no key, and where it was sunk into its neighbor the two parts still overlap.
 - Painting a nearly flat patch gives a piece with no thickness; the app says so and refuses.
 - 3MF colors and materials are not kept.
+- Up to 2.2.1, every start of the app deleted `updates\Keymaster-new.exe` after five seconds, even while another window was waiting to install it, or when it had just been downloaded. Since 2.2.2 the checked update is kept in memory and installed from there. Those older copies can still update: open one window, wait ten seconds, then download.
 - The updater accepts any signature Windows trusts, together with GitHub's digest; it does not pin the signer.
 - egui 0.38 needs the icon font not to clash with Inter's own private glyphs, so those were removed from `crates/app/assets/fonts`.
 
