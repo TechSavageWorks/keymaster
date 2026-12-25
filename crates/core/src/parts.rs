@@ -28,6 +28,7 @@ const ONE_SIDED: f64 = 2.0;
 const BESIDE: f64 = 0.4;
 /// Least volume of a part, against a cube as wide as its joint.
 const STUB: f64 = 0.55;
+const EAR: f64 = 0.42;
 /// Least volume between two cuts, against a cube as wide as the smaller.
 const SLICE: f64 = 0.8;
 
@@ -223,6 +224,8 @@ pub struct Neck {
     pub share: f64,
     /// Side of a square as large as the cut, mm.
     pub width: f64,
+    /// The part only gets thinner from here on, with no clear step at the cut.
+    tapers: bool,
     cells: Bits,
 }
 
@@ -307,6 +310,18 @@ impl Slab {
             }
         }
         s
+    }
+    /// Middle of the cross section, for a slab made with `size`'s squares.
+    fn middle(&self, step: f64) -> DVec3 {
+        let mut sum = DVec2::ZERO;
+        for y in -self.half..=self.half {
+            for x in -self.half..=self.half {
+                if self.on[self.spot(x, y)] {
+                    sum += DVec2::new(x as f64, y as f64);
+                }
+            }
+        }
+        self.f.at(sum / self.count as f64 * step, 0.0)
     }
     /// Longest way across, in squares.
     fn long(&self) -> f64 {
@@ -403,7 +418,9 @@ impl Natural {
             // Nor is a slice along something thin one.
             let slab = Slab::new(&cells, at, n);
             let long = slab.long() / g.area.sqrt();
-            if (count as f64) < g.area.powf(1.5) * STUB * (long / 1.3).max(1.0) || slab.double() {
+            // An ear or a horn may be short where it stands out at once.
+            let stub = if g.clear >= 4.0 && (count as f64) < total * 0.01 { EAR * (long / 1.6).max(1.0) } else { STUB * (long / 1.3).max(1.0) };
+            if (count as f64) < g.area.powf(1.5) * stub || slab.double() {
                 return None;
             }
             let share = count as f64 / total;
@@ -438,7 +455,10 @@ impl Natural {
             if through_another(s, &rings_near(&s.m, &all, at, n, &[at]).into_iter().map(|i| &all[i]).collect::<Vec<_>>(), &f) {
                 return None;
             }
-            Some(Neck { spots, n, rings, clear: g.clear, share, width: g.area.sqrt() * cells.h, cells: part })
+            let width = g.area.sqrt() * cells.h;
+            let [inner, outer] = [-0.25, 0.5].map(|by| Slab::size(&cells, at + n * (width * by), n, cells.depth_at(at)) / g.area);
+            let tapers = outer < 0.36 || outer < 0.75 && inner < 2.8;
+            Some(Neck { spots, n, rings, clear: g.clear, share, width, tapers, cells: part })
         };
         let finish = |r: &Rough| -> Option<Neck> {
             let Rough { at, n, least, .. } = *r;
@@ -452,6 +472,8 @@ impl Natural {
                 let rough = n;
                 let (at, n) = if turn < 1.0 { square(s, at, n, turn, cells.h)? } else { (at, n) };
                 turned = n.dot(rough);
+                let moved = if turn < 1.0 { slide(&cells, at, n).and_then(|at| square(s, at, n, turn, cells.h)) } else { None };
+                let (at, n) = moved.filter(|m| m.1.dot(n) > 0.95).unwrap_or((at, n));
                 let g = growth(&cells, at, n);
                 if !fits(&g, least) {
                     return None;
@@ -470,7 +492,8 @@ impl Natural {
         // What is found on one side of a symmetric model is there on the other side too, and
         // what sits in the middle is cut straight.
         let mid = s.m.bounds().center();
-        if let Some(axis) = cells.mirror(mid) {
+        let mirror = cells.mirror(mid);
+        if let Some(axis) = mirror {
             let turn = |p: DVec3| p - DVec3::AXES[axis] * (2.0 * p[axis]);
             let exact = |at: DVec3, n: DVec3| {
                 // A hair to either side where it would run along a flat face.
@@ -503,21 +526,51 @@ impl Natural {
         // leave only a slice between the two, are dropped.
         let good = |k: &Neck| (k.clear.min(8.0) * cells.depth_at(k.at()) / k.width * 100.0).round();
         necks.sort_by(|a, b| good(&b.0).total_cmp(&good(&a.0)));
+        // Slicing through something that tapers is only worth it where nothing better is near.
+        let near = |f: &Neck, k: &Neck| {
+            let alike = f.share.max(k.share) < f.share.min(k.share) * 1.65;
+            alike && f.at().distance(k.at()) < k.width && f.cells.compare(&k.cells).0 > 0.0
+        };
+        let worse: Vec<bool> = necks
+            .par_iter()
+            .map(|(k, _)| k.tapers && necks.iter().any(|(f, _)| !f.tapers && f.clear.min(8.0) > k.clear.min(8.0) * 0.5 && near(f, k)))
+            .collect();
+        // They wait until last, in case what was better falls through.
+        let (last, first): (Vec<_>, Vec<_>) = necks.into_iter().zip(worse).partition(|k| k.1);
+        let necks = first.into_iter().chain(last).map(|k| k.0);
         let mut few: Vec<Neck> = Vec::new();
-        for (k, _) in necks {
+        // Cuts where blocks meet.
+        let mut blocks: Vec<bool> = Vec::new();
+        for (k, block) in necks {
             let clash = |f: &Neck| {
                 let (both, only, other) = f.cells.compare(&k.cells);
                 // The weaker they are, the further apart two have to be.
                 let slice = SLICE * (3.0 / f.clear.min(k.clear)).clamp(1.0, 1.4) * (f.width.min(k.width) / cells.h).powi(3);
                 // Two at one spot, facing different ways.
                 let spot = f.at().distance(k.at()) < f.width.min(k.width) * 1.2 && f.n.dot(k.n).abs() < 0.9;
-                if both == 0.0 { false } else if spot { true } else { only.min(other) > slice * 0.1 || only + other < slice }
+                if both == 0.0 { false } else if spot || k.tapers && near(f, &k) { true } else { only.min(other) > slice * 0.1 || only + other < slice }
             };
             if !few.iter().any(clash) {
-                few.extend(clean(s, k, cells.h));
+                if let Some(k) = clean(s, k, cells.h) {
+                    few.push(k);
+                    blocks.push(block);
+                }
             }
         }
         let mut necks = few;
+        // The match on the other side may have been dropped since.
+        if let Some(axis) = mirror {
+            let paired = |k: &Neck| {
+                let mut p = k.at();
+                p[axis] = 2.0 * mid[axis] - p[axis];
+                necks.iter().any(|f| f.at().distance(p) < k.width)
+            };
+            let middle = |k: &Neck| (k.at() - mid)[axis].abs() < k.width * 0.25;
+            let keep: Vec<bool> =
+                necks.iter().zip(&blocks).map(|(k, block)| k.clear >= ONE_SIDED || *block || middle(k) || paired(k)).collect();
+            let mut i = keep.iter();
+            necks.retain(|_| *i.next().unwrap());
+        }
         necks.sort_by(|a, b| a.share.total_cmp(&b.share));
         Natural { cells, necks }
     }
@@ -914,6 +967,43 @@ fn square(s: &Surface, c: DVec3, n: DVec3, turn: f64, h: f64) -> Option<(DVec3, 
         }
     }
     Some((best.2, best.1))
+}
+
+/// Moves a cut along the limb to the narrowest place close by, when the limb gets thicker
+/// again past it: from halfway down a thigh to the knee.
+fn slide(c: &Cells, at: DVec3, n: DVec3) -> Option<DVec3> {
+    let thick = c.depth_at(at);
+    let own = Slab::size(c, at, n, thick);
+    let step = own.sqrt() * c.h * 0.1;
+    [n, -n]
+        .into_iter()
+        .filter_map(|n| {
+            // Where the other side stands out at once, the cut is at an edge already.
+            if Slab::size(c, at - n * (step * 2.5), n, thick) > own * 1.3 {
+                return None;
+            }
+            let mut p = at;
+            let mut way: Vec<(f64, DVec3)> = Vec::new();
+            for _ in 0..14 {
+                let slab = Slab::every(c, p + n * step, n, (thick / c.h / 9.0).max(1.0));
+                if slab.count == 0 {
+                    break;
+                }
+                // Limbs lean, so keep to the middle.
+                let mid = slab.middle(c.h * (thick / c.h / 9.0).max(1.0));
+                p = if c.inside(mid) { mid } else { p + n * step };
+                way.push((Slab::size(c, p, n, thick) / own, p));
+            }
+            let i = (0..way.len().min(8)).min_by(|&a, &b| way[a].0.total_cmp(&way[b].0))?;
+            let (least, to) = way[i];
+            // A sudden drop is a finger or a fold, not the same limb.
+            let mut last = 1.0;
+            let even = way[..=i].iter().all(|w| std::mem::replace(&mut last, w.0) < w.0 * 1.25);
+            let again = way[i..].iter().take(6).any(|w| w.0 > least * 1.25);
+            ((0.7..0.93).contains(&least) && even && again).then_some((least, to))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|w| w.1)
 }
 
 /// Moves a cut onto a flat face of the model close by, such as the underside of a shoulder
