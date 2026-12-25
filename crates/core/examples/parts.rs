@@ -12,6 +12,7 @@ fn main() {
     let mut models: Vec<(String, TriMesh)> = Vec::new();
     if files.is_empty() {
         models.push(("robot".into(), common::robot()));
+        models.push(("trooper".into(), common::trooper()));
         models.push(("figure".into(), common::figure()));
     }
     for f in files {
