@@ -308,7 +308,7 @@ impl Surface {
     }
 
     /// Length round the outside of everything a plane crosses at `p`.
-    fn girth(&self, p: DVec3, n: DVec3) -> Option<f64> {
+    pub fn girth(&self, p: DVec3, n: DVec3) -> Option<f64> {
         let rings = plane_rings(self, p, n);
         let f = Frame::new(p, n);
         let on: Vec<&Ring> = section(&rings, &f, nearest_ring(&rings, p)?, tolerance(&self.m.bounds()))

@@ -7,6 +7,7 @@ pub mod fit;
 pub mod io;
 pub mod joints;
 pub mod mesh;
+pub mod parts;
 pub mod repair;
 pub mod select;
 pub mod shells;

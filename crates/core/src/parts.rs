@@ -1,0 +1,647 @@
+//! Finds the parts a person would name (a head, a forearm, a hand) and where they join.
+//!
+//! The whole solid is filled with small cells, however many shells it is made of, so smooth
+//! sculpts and models of loose blocks look the same from here on. Lines run through the
+//! middle from every tip to the body. Where the cross section along a line suddenly grows,
+//! there is a joint. Every joint knows the cells it takes off, so a click on a finger offers
+//! the finger, then the hand, then the whole arm.
+
+use crate::cap::Frame;
+use crate::cut::{plane_rings, rings_at};
+use crate::mesh::TriMesh;
+use crate::select::Surface;
+use glam::{DVec2, DVec3, UVec3};
+use rayon::prelude::*;
+use std::collections::BinaryHeap;
+
+const CELLS: f64 = 2.5e6;
+const NOTHING: u32 = u32::MAX;
+/// How many times larger the cross section must get past a joint, and how far off that may
+/// be, against the width of the joint.
+const CLEAR: f64 = 1.45;
+const REACH: f64 = 0.9;
+/// Least volume of a part, against a cube as wide as its joint.
+const STUB: f64 = 0.4;
+/// Share of their cells two parts have in common to count as one.
+const SAME: f64 = 0.75;
+
+/// The solid filled with cells.
+struct Cells {
+    o: DVec3,
+    h: f64,
+    n: UVec3,
+    /// Distance to the outside in cells, 0 outside.
+    deep: Vec<f32>,
+}
+
+impl Cells {
+    fn new(m: &TriMesh, count: f64) -> Cells {
+        let b = m.bounds();
+        let s = b.size().max(DVec3::splat(b.size().max_element() * 1e-3));
+        let h = (s.x * s.y * s.z / count).cbrt().max(s.max_element() / 500.0);
+        let n = (s / h).ceil().as_uvec3() + 3;
+        // Off any round number, so columns don't run along edges.
+        let o = b.min - DVec3::new(1.0 - 0.0137, 1.0 - 0.0219, 1.0 - 0.0171) * h;
+        let (nx, ny, nz) = (n.x as usize, n.y as usize, n.z as usize);
+        let mut rows: Vec<Vec<u32>> = vec![Vec::new(); ny];
+        for i in 0..m.t.len() {
+            let y = m.tri(i).map(|p| (p.y - o.y) / h);
+            let lo = y[0].min(y[1]).min(y[2]).ceil().max(0.0) as usize;
+            let hi = y[0].max(y[1]).max(y[2]).floor();
+            if hi >= 0.0 {
+                (lo..=(hi as usize).min(ny - 1)).for_each(|r| rows[r].push(i as u32));
+            }
+        }
+        let mut inside = vec![false; nx * ny * nz];
+        inside.par_chunks_mut(nx * nz).zip(&rows).enumerate().for_each(|(j, (out, tris))| {
+            let y = o.y + j as f64 * h;
+            let mut hits: Vec<Vec<(f64, i32)>> = vec![Vec::new(); nx];
+            for &t in tris {
+                let k = m.t[t as usize];
+                let p = m.tri(t as usize);
+                let lo = ((p[0].x.min(p[1].x).min(p[2].x) - o.x) / h).ceil().max(0.0) as usize;
+                let hi = ((p[0].x.max(p[1].x).max(p[2].x) - o.x) / h).floor().min(nx as f64 - 1.0);
+                for i in lo..(hi + 1.0).max(0.0) as usize {
+                    let x = o.x + i as f64 * h;
+                    // Both triangles of an edge work it out in the same order, so no column
+                    // slips through between them.
+                    let e = |a: usize, b: usize| {
+                        let (s, a, b) = if k[a] < k[b] { (1.0, p[a], p[b]) } else { (-1.0, p[b], p[a]) };
+                        s * ((b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x))
+                    };
+                    let w = [e(1, 2), e(2, 0), e(0, 1)];
+                    let up = w.iter().all(|w| *w > 0.0);
+                    if up || w.iter().all(|w| *w < 0.0) {
+                        let z = (w[0] * p[0].z + w[1] * p[1].z + w[2] * p[2].z) / (w[0] + w[1] + w[2]);
+                        hits[i].push(((z - o.z) / h, if up { -1 } else { 1 }));
+                    }
+                }
+            }
+            for (i, l) in hits.iter_mut().enumerate() {
+                l.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let (mut at, mut round) = (0, 0);
+                for k in 0..nz {
+                    while at < l.len() && l[at].0 <= k as f64 {
+                        round += l[at].1;
+                        at += 1;
+                    }
+                    out[i * nz + k] = round > 0;
+                }
+            }
+        });
+        Cells { o, h, n, deep: depth(&inside, n) }
+    }
+
+    fn at(&self, i: usize) -> DVec3 {
+        let (nx, nz) = (self.n.x as usize, self.n.z as usize);
+        self.o + DVec3::new((i / nz % nx) as f64, (i / nz / nx) as f64, (i % nz) as f64) * self.h
+    }
+
+    fn cell(&self, p: DVec3) -> usize {
+        let q = ((p - self.o) / self.h).round().clamp(DVec3::ZERO, (self.n - 1).as_dvec3()).as_uvec3();
+        ((q.y * self.n.x + q.x) * self.n.z + q.z) as usize
+    }
+
+    fn place(&self, i: usize) -> (i32, i32, i32) {
+        let (nx, nz) = (self.n.x as usize, self.n.z as usize);
+        ((i / nz % nx) as i32, (i / nz / nx) as i32, (i % nz) as i32)
+    }
+
+    fn mid(&self) -> usize {
+        self.cell(self.o + self.n.as_dvec3() * (self.h * 0.5))
+    }
+
+    fn inside(&self, p: DVec3) -> bool {
+        let q = (p - self.o) / self.h;
+        q.cmpgt(DVec3::ZERO).all() && q.cmplt((self.n - 1).as_dvec3()).all() && self.deep[self.cell(p)] > 0.0
+    }
+
+    /// How deep a point lies, mm.
+    fn depth_at(&self, p: DVec3) -> f64 {
+        self.deep[self.cell(p)] as f64 * self.h
+    }
+
+    /// Steps to the 26 cells round one. The outermost cells are always outside.
+    fn round(&self) -> Vec<isize> {
+        let (a, b) = (self.n.z as isize, (self.n.x * self.n.z) as isize);
+        let mut v: Vec<isize> =
+            (-1..=1).flat_map(|y| (-1..=1).flat_map(move |x| (-1..=1).map(move |z| y * b + x * a + z))).collect();
+        v.retain(|s| *s != 0);
+        v
+    }
+}
+
+/// Exact distance to the nearest outside cell, one axis after the other.
+fn depth(inside: &[bool], n: UVec3) -> Vec<f32> {
+    let (nx, ny, nz) = (n.x as usize, n.y as usize, n.z as usize);
+    const FAR: f32 = 1e12;
+    let mut d: Vec<f32> = inside.iter().map(|i| if *i { FAR } else { 0.0 }).collect();
+    d.par_chunks_mut(nz).for_each(line);
+    d.par_chunks_mut(nx * nz).for_each(|s| {
+        let mut l = vec![0.0; nx];
+        for k in 0..nz {
+            (0..nx).for_each(|i| l[i] = s[i * nz + k]);
+            line(&mut l);
+            (0..nx).for_each(|i| s[i * nz + k] = l[i]);
+        }
+    });
+    let across: Vec<Vec<f32>> = (0..nx * nz)
+        .into_par_iter()
+        .map(|c| {
+            let mut l: Vec<f32> = (0..ny).map(|j| d[j * nx * nz + c]).collect();
+            line(&mut l);
+            l
+        })
+        .collect();
+    d.par_chunks_mut(nx * nz).enumerate().for_each(|(j, s)| s.iter_mut().zip(&across).for_each(|(x, l)| *x = l[j].sqrt()));
+    d
+}
+
+/// Lower envelope of parabolas (Felzenszwalb and Huttenlocher).
+fn line(f: &mut [f32]) {
+    if f.iter().all(|x| *x == 0.0) {
+        return;
+    }
+    let mut low: Vec<(usize, f64)> = Vec::with_capacity(f.len());
+    let meet = |p: usize, q: usize| {
+        let (a, b) = (p as f64, q as f64);
+        ((f[q] as f64 + b * b) - (f[p] as f64 + a * a)) / (2.0 * (b - a))
+    };
+    for q in 0..f.len() {
+        let mut from = f64::NEG_INFINITY;
+        while let Some(&(p, s)) = low.last() {
+            from = meet(p, q);
+            if from > s {
+                break;
+            }
+            low.pop();
+            from = f64::NEG_INFINITY;
+        }
+        low.push((q, from));
+    }
+    let g = f.to_vec();
+    let mut k = 0;
+    for (q, x) in f.iter_mut().enumerate() {
+        while k + 1 < low.len() && low[k + 1].1 < q as f64 {
+            k += 1;
+        }
+        let p = low[k].0;
+        *x = (q as f32 - p as f32).powi(2) + g[p];
+    }
+}
+
+/// Where a part comes off.
+#[derive(Clone, Debug)]
+pub struct Neck {
+    /// Middle of the place.
+    pub at: DVec3,
+    /// Points from the body to the part.
+    pub n: DVec3,
+    /// Outline of the cut, for showing it.
+    pub rings: Vec<Vec<DVec3>>,
+    /// How many times larger the model is just past the place.
+    pub clear: f64,
+    /// Share of the whole that comes off.
+    pub share: f64,
+    cells: Bits,
+}
+
+#[derive(Clone, Debug)]
+struct Bits(Vec<u64>);
+
+impl Bits {
+    fn new(n: usize) -> Bits {
+        Bits(vec![0; n.div_ceil(64)])
+    }
+    fn has(&self, i: usize) -> bool {
+        self.0[i / 64] >> (i % 64) & 1 == 1
+    }
+    fn add(&mut self, i: usize) {
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+    /// Shared cells against all cells of both.
+    fn alike(&self, o: &Bits) -> f64 {
+        let (mut both, mut any) = (0u32, 0u32);
+        for (a, b) in self.0.iter().zip(&o.0) {
+            both += (a & b).count_ones();
+            any += (a | b).count_ones();
+        }
+        both as f64 / any.max(1) as f64
+    }
+}
+
+/// The natural parts of a model.
+pub struct Natural {
+    cells: Cells,
+    necks: Vec<Neck>,
+}
+
+/// The connected cross section round a point, as squares the size of a cell.
+struct Slab {
+    f: Frame,
+    half: i32,
+    on: Vec<bool>,
+    count: usize,
+}
+
+impl Slab {
+    fn new(c: &Cells, o: DVec3, n: DVec3) -> Slab {
+        let f = Frame::new(o, n);
+        let half = (c.n.as_dvec3().length() * 0.5) as i32 + 1;
+        let w = (half * 2 + 1) as usize;
+        let mut s = Slab { f, half, on: vec![false; w * w], count: 0 };
+        let solid = |x: i32, y: i32| c.inside(f.at(DVec2::new(x as f64, y as f64) * c.h, 0.0));
+        if !solid(0, 0) {
+            return s;
+        }
+        let mut stack = vec![(0i32, 0i32)];
+        let mid = s.spot(0, 0);
+        s.on[mid] = true;
+        while let Some((x, y)) = stack.pop() {
+            s.count += 1;
+            for (a, b) in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
+                if a.abs() <= half && b.abs() <= half && !s.on[s.spot(a, b)] && solid(a, b) {
+                    let i = s.spot(a, b);
+                    s.on[i] = true;
+                    stack.push((a, b));
+                }
+            }
+        }
+        s
+    }
+    fn spot(&self, x: i32, y: i32) -> usize {
+        ((y + self.half) * (self.half * 2 + 1) + x + self.half) as usize
+    }
+    /// Whether the plane is part of the cross section near this point.
+    fn covers(&self, p: DVec3, h: f64) -> bool {
+        let q = (self.f.to_2d(p) / h).round().as_ivec2();
+        (-1..=1).any(|a| {
+            (-1..=1).any(|b| {
+                let (x, y) = (q.x + a, q.y + b);
+                x.abs() <= self.half && y.abs() <= self.half && self.on[self.spot(x, y)]
+            })
+        })
+    }
+}
+
+impl Natural {
+    pub fn new(s: &Surface) -> Natural {
+        Natural::with(s, CELLS)
+    }
+
+    fn with(s: &Surface, count: f64) -> Natural {
+        let cells = Cells::new(&s.m, count);
+        let (paths, island) = skeleton(&cells);
+        let mut found: Vec<(DVec3, DVec3, f64)> = paths.par_iter().flat_map_iter(|p| narrow(&cells, p)).collect();
+        found.sort_by(|a, b| b.2.total_cmp(&a.2));
+        // The same place is often found from several sides.
+        let mut few: Vec<(DVec3, DVec3, f64)> = Vec::new();
+        for c in found {
+            let r = cells.depth_at(c.0);
+            if !few.iter().any(|f| f.0.distance(c.0) < r.max(cells.h * 2.0) && f.1.dot(c.1).abs() > 0.8) {
+                few.push(c);
+            }
+        }
+        let total = cells.deep.iter().filter(|d| **d > 0.0).count() as f64;
+        let mut necks: Vec<Neck> = few
+            .into_par_iter()
+            .filter_map(|(at, n, _)| {
+                // The freest turn that keeps the step in size.
+                let (at, n, clear, area) = [0.6, 0.85, 0.96].into_iter().find_map(|turn| {
+                    let (at, n) = square(s, at, n, turn, cells.h)?;
+                    let (clear, area) = growth(&cells, at, n);
+                    (clear >= CLEAR).then_some((at, n, clear, area))
+                })?;
+                let (n, part, count) = part(&cells, &island, at, n)?;
+                // The corner of a box also gets larger further in. A part has some length.
+                if (count as f64) < area.powf(1.5) * STUB {
+                    return None;
+                }
+                let share = count as f64 / total;
+                let all = plane_rings(s, at, n);
+                let rings = rings_at(&s.m, &all, at, n, at).into_iter().map(|i| all[i].p.clone()).collect();
+                Some(Neck { at, n, rings, clear, share, cells: part })
+            })
+            .collect();
+        // Two cuts that take off nearly the same: the clearer one stays.
+        necks.sort_by(|a, b| b.clear.total_cmp(&a.clear));
+        let mut few: Vec<Neck> = Vec::new();
+        for k in necks {
+            if !few.iter().any(|f| f.cells.alike(&k.cells) > SAME) {
+                few.push(k);
+            }
+        }
+        let mut necks = few;
+        necks.sort_by(|a, b| a.share.total_cmp(&b.share));
+        Natural { cells, necks }
+    }
+
+    /// Every place found, smallest part first.
+    pub fn all(&self) -> &[Neck] {
+        &self.necks
+    }
+
+    /// The places to cut to take off what is under a clicked point, smallest part first.
+    pub fn at(&self, p: DVec3, n: DVec3) -> Vec<&Neck> {
+        let under = (1..16).map(|i| self.cells.cell(p - n * (self.cells.h * 0.5 * i as f64))).find(|&i| self.cells.deep[i] > 0.0);
+        under.map_or(vec![], |c| self.necks.iter().filter(|k| k.cells.has(c)).collect())
+    }
+}
+
+/// Lines through the middle of everything thick enough to see, each from a tip toward the
+/// body, and the separate island each cell belongs to.
+fn skeleton(c: &Cells) -> (Vec<Vec<DVec3>>, Vec<u32>) {
+    #[derive(PartialEq)]
+    struct Item(f32, u32);
+    impl Eq for Item {}
+    impl PartialOrd for Item {
+        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(o))
+        }
+    }
+    impl Ord for Item {
+        fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+            o.0.total_cmp(&self.0)
+        }
+    }
+    let d = &c.deep;
+    let round = c.round();
+    let step: Vec<f32> = round.iter().map(|s| c.at(c.mid()).distance(c.at((c.mid() as isize + s) as usize)) as f32 / c.h as f32).collect();
+    let mut deepest: Vec<u32> = (0..d.len() as u32).filter(|&i| d[i as usize] >= 1.5).collect();
+    deepest.par_sort_unstable_by(|&a, &b| d[b as usize].total_cmp(&d[a as usize]).then(a.cmp(&b)));
+    let mut island = vec![NOTHING; d.len()];
+    let mut out = Vec::new();
+    let mut cost = vec![f32::INFINITY; d.len()];
+    let mut far = vec![0f32; d.len()];
+    let mut from = vec![NOTHING; d.len()];
+    let mut done = vec![false; d.len()];
+    let mut islands = 0;
+    for &s in &deepest {
+        if island[s as usize] != NOTHING {
+            continue;
+        }
+        // Paths that keep to the middle, from the deepest cell to every other one.
+        let mut heap = BinaryHeap::from([Item(0.0, s)]);
+        let mut order = Vec::new();
+        cost[s as usize] = 0.0;
+        while let Some(Item(w, i)) = heap.pop() {
+            let i = i as usize;
+            if island[i] != NOTHING {
+                continue;
+            }
+            island[i] = islands;
+            order.push(i as u32);
+            for (o, l) in round.iter().zip(&step) {
+                let q = (i as isize + o) as usize;
+                if d[q] <= 0.0 || island[q] != NOTHING {
+                    continue;
+                }
+                let to = w + l / (d[q] * d[q]);
+                if to < cost[q] {
+                    cost[q] = to;
+                    from[q] = i as u32;
+                    far[q] = far[i] + l;
+                    heap.push(Item(to, q as u32));
+                }
+            }
+        }
+        islands += 1;
+        order.retain(|&i| d[i as usize] >= 1.5);
+        order.sort_unstable_by(|&a, &b| far[b as usize].total_cmp(&far[a as usize]).then(a.cmp(&b)));
+        // Farthest first: follow each tip down, then forget everything near that line.
+        for &tip in &order {
+            if done[tip as usize] {
+                continue;
+            }
+            let mut line = vec![tip];
+            let mut past = 0.0;
+            loop {
+                let i = from[line[line.len() - 1] as usize];
+                if i == NOTHING {
+                    break;
+                }
+                line.push(i);
+                // On past the fork, to see what the branch grows out of.
+                if done[i as usize] {
+                    past += 1.0;
+                    if past > 4.0 * d[i as usize] + 8.0 {
+                        break;
+                    }
+                }
+            }
+            for &i in line.iter().step_by(2) {
+                let r = d[i as usize] * 1.25 + 2.5;
+                let k = r.ceil() as i32;
+                let (x, y, z) = c.place(i as usize);
+                for b in (y - k).max(0)..=(y + k).min(c.n.y as i32 - 1) {
+                    for a in (x - k).max(0)..=(x + k).min(c.n.x as i32 - 1) {
+                        for e in (z - k).max(0)..=(z + k).min(c.n.z as i32 - 1) {
+                            if ((a - x).pow(2) + (b - y).pow(2) + (e - z).pow(2)) as f32 <= r * r {
+                                done[((b * c.n.x as i32 + a) * c.n.z as i32 + e) as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if line.len() > 6 {
+                out.push(line.iter().map(|&i| c.at(i as usize)).collect());
+            }
+        }
+    }
+    (out, island)
+}
+
+/// Places along a line where the cross section is much smaller than a little further on:
+/// a wrist, or an arm where it meets the chest. Returns the place, a direction and how many
+/// times larger it gets.
+fn narrow(c: &Cells, line: &[DVec3]) -> Vec<(DVec3, DVec3, f64)> {
+    let n = line.len();
+    let smooth: Vec<DVec3> = (0..n)
+        .map(|i| {
+            let k = 3.min(i).min(n - 1 - i);
+            line[i - k..=i + k].iter().sum::<DVec3>() / (2 * k + 1) as f64
+        })
+        .collect();
+    let mut way = vec![0.0; n];
+    for i in 1..n {
+        way[i] = way[i - 1] + smooth[i].distance(smooth[i - 1]);
+    }
+    let area: Vec<f64> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let k = ((c.depth_at(line[i]) / c.h) as usize).clamp(3, 12);
+            let t = (smooth[(i + k).min(n - 1)] - smooth[i.saturating_sub(k)]).normalize_or(DVec3::Z);
+            Slab::new(c, line[i], t).count as f64
+        })
+        .collect();
+    let dir = |i: usize| {
+        let k = ((c.depth_at(line[i]) / c.h) as usize).clamp(3, 12);
+        (smooth[(i + k).min(n - 1)] - smooth[i.saturating_sub(k)]).normalize_or(DVec3::Z)
+    };
+    // The smaller of a few in a row, so one odd slice doesn't count.
+    let calm: Vec<f64> = (0..n)
+        .map(|i| {
+            let mut w: Vec<f64> = area[i.saturating_sub(2)..(i + 3).min(n)].to_vec();
+            w.sort_by(f64::total_cmp);
+            w[w.len() / 2]
+        })
+        .collect();
+    let mut out = Vec::new();
+    for back in [false, true] {
+        let grows: Vec<f64> = (0..n)
+            .map(|i| {
+                if calm[i] < 4.0 {
+                    return 0.0;
+                }
+                let reach = calm[i].sqrt() * c.h * REACH;
+                let mut most = calm[i];
+                let mut j = i;
+                loop {
+                    if back && j == 0 || !back && j + 1 == n {
+                        break;
+                    }
+                    j = if back { j - 1 } else { j + 1 };
+                    if (way[j] - way[i]).abs() > reach {
+                        break;
+                    }
+                    most = most.max(calm[j]);
+                }
+                most / calm[i]
+            })
+            .collect();
+        for i in 0..n {
+            if grows[i] < CLEAR {
+                continue;
+            }
+            let near = calm[i].sqrt() * c.h * REACH;
+            let best = (0..n).filter(|&j| (way[j] - way[i]).abs() < near).all(|j| (grows[j], j) <= (grows[i], i));
+            if best {
+                out.push((line[i], dir(i), grows[i]));
+            }
+        }
+    }
+    out
+}
+
+/// How many times larger the cross section gets just past a flat cut, on the side where it
+/// grows more, and the size of the cut in squares.
+fn growth(c: &Cells, at: DVec3, n: DVec3) -> (f64, f64) {
+    let area = Slab::new(c, at, n).count as f64;
+    if area < 4.0 {
+        return (0.0, area);
+    }
+    let reach = (area.sqrt() * REACH).max(3.0);
+    let most = |way: f64| {
+        let mut l: Vec<f64> =
+            (1..=8).map(|i| Slab::new(c, at + n * (way * reach * c.h * i as f64 / 8.0), n).count as f64).collect();
+        l.sort_by(f64::total_cmp);
+        // Not the very largest, so one odd slice doesn't count.
+        l[6]
+    };
+    (most(1.0).max(most(-1.0)) / area, area)
+}
+
+/// Turns and moves a rough cut until it goes round the shortest way.
+fn square(s: &Surface, c: DVec3, n: DVec3, turn: f64, h: f64) -> Option<(DVec3, DVec3)> {
+    let long = |p: DVec3, n: DVec3| s.girth(p, n);
+    let mut best = (long(c, n)?, n, c);
+    let mut step = 0.24;
+    while step > 0.008 {
+        let u = best.1.any_orthonormal_vector();
+        let w = best.1.cross(u);
+        let turned = (0..8).map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / 8.0;
+            (best.2, (best.1 + (u * a.cos() + w * a.sin()) * step).normalize())
+        });
+        let moved = [1.0, -1.0].map(|k| best.2 + best.1 * (h * step * 8.0 * k)).into_iter().filter(|p| p.distance(c) < 4.0 * h);
+        let better = turned
+            .chain(moved.map(|p| (p, best.1)))
+            .filter(|(_, m)| m.dot(n) > turn)
+            .filter_map(|(p, n)| Some((long(p, n)?, n, p)))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        match better {
+            Some(b) if b.0 < best.0 * 0.999 => best = b,
+            _ => step *= 0.5,
+        }
+    }
+    Some((best.2, best.1))
+}
+
+/// The cells on the smaller side of a cut and the direction toward them, or `None` when the
+/// cut doesn't take anything apart.
+fn part(c: &Cells, island: &[u32], at: DVec3, n: DVec3) -> Option<(DVec3, Bits, usize)> {
+    let slab = Slab::new(c, at, n);
+    if slab.count == 0 {
+        return None;
+    }
+    let high = |i: usize| (c.at(i) - at).dot(n) > 0.0;
+    let (a, b) = (c.n.z as isize, (c.n.x * c.n.z) as isize);
+    let all = island.iter().filter(|&&i| i == island[c.cell(at)]).count();
+    let mut start = (Vec::new(), Vec::new());
+    for y in -slab.half..=slab.half {
+        for x in -slab.half..=slab.half {
+            if slab.on[slab.spot(x, y)] {
+                for (k, l) in [(1.0, &mut start.0), (-1.0, &mut start.1)] {
+                    let i = c.cell(slab.f.at(DVec2::new(x as f64, y as f64) * c.h, k * c.h));
+                    if c.deep[i] > 0.0 && high(i) == (k > 0.0) {
+                        l.push(i);
+                    }
+                }
+            }
+        }
+    }
+    let fill = |from: &[usize], stop: &[usize]| -> Option<(Bits, usize)> {
+        let mut got = Bits::new(c.deep.len());
+        let mut wall = Bits::new(c.deep.len());
+        stop.iter().for_each(|&i| wall.add(i));
+        let mut stack: Vec<usize> = Vec::new();
+        for &i in from {
+            if !got.has(i) {
+                got.add(i);
+                stack.push(i);
+            }
+        }
+        let mut count = stack.len();
+        while let Some(i) = stack.pop() {
+            let up = high(i);
+            for o in [1, -1, a, -a, b, -b] {
+                let q = (i as isize + o) as usize;
+                if c.deep[q] <= 0.0 || got.has(q) {
+                    continue;
+                }
+                if high(q) != up && slab.covers((c.at(i) + c.at(q)) * 0.5, c.h) {
+                    continue;
+                }
+                if wall.has(q) {
+                    return None;
+                }
+                got.add(q);
+                count += 1;
+                stack.push(q);
+            }
+        }
+        Some((got, count))
+    };
+    let (up, count) = fill(&start.0, &start.1)?;
+    if count * 2 <= all {
+        return (count > 40).then_some((n, up, count));
+    }
+    let (down, count) = fill(&start.1, &start.0)?;
+    (count > 40).then_some((-n, down, count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::box_mesh;
+
+    #[test]
+    fn depth_is_the_distance_to_the_outside() {
+        let m = box_mesh(DVec3::ZERO, DVec3::new(40.0, 20.0, 30.0));
+        let c = Cells::new(&m, 2e5);
+        let at = |x, y, z| c.deep[c.cell(DVec3::new(x, y, z))] as f64 * c.h;
+        for (got, want) in [(at(20., 10., 15.), 10.0), (at(4., 10., 15.), 4.0), (at(20., 10., 27.), 3.0), (at(-0.6, 0., 0.), 0.0)] {
+            assert!((got - want).abs() < c.h, "{got} should be {want}");
+        }
+    }
+}
