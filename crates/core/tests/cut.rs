@@ -354,3 +354,27 @@ fn tiny_tips_stay_on_their_neighbor() {
     let o = v(0., 0., 39.);
     assert!(cut_but_tips(&s, o, n, 200.0, 5.0).unwrap().is_none());
 }
+
+/// A slot lies along the face, so what counts is its own outline, not a circle round it.
+#[test]
+fn a_slot_fits_a_narrow_face_lengthwise() {
+    let m = keymaster_core::mesh::box_mesh(DVec3::ZERO, DVec3::new(4.2, 9.0, 40.0));
+    let s = Settings { shape: Shape::Slot, wall: 1.0, gap: 0.1, smallest: 1.5, largest: 8.0, ..Settings::default() };
+    let (p, j, b) = keyed(&m, DVec3::new(0.0, 0.0, 20.0), DVec3::Z, &s);
+    assert_eq!(j.len(), 1);
+    assert!(j[0].width >= 1.5 && j[0].problem.is_none());
+    b.parts.iter().for_each(|m| assert_solid(m, "keyed"));
+    assert!(b.keyed);
+    // The wall is still there: 1 mm from the socket to the side of the box.
+    let f = &p.faces[j[0].face];
+    let turn = DVec2::from_angle(j[0].angle);
+    for q in joints::outline(Shape::Slot, j[0].width, s.gap) {
+        let at = f.frame.at(j[0].at + turn.rotate(q), 0.0);
+        assert!(at.x > 0.999 && at.x < 3.201 && at.y > 0.999 && at.y < 8.001, "{at}");
+    }
+    // Turned across the face, the same slot would break out.
+    let mut across = j.clone();
+    across[0].angle += std::f64::consts::FRAC_PI_2;
+    joints::check_all(&m, &Bvh::new(&m), &p.faces, &mut across, &s);
+    assert!(across[0].problem.is_some());
+}
