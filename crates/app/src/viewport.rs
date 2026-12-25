@@ -34,7 +34,7 @@ impl App {
         p.spread * self.spread_mm()
     }
 
-    fn piece_offset(&self, r: &Ready, i: usize) -> DVec3 {
+    pub fn piece_offset(&self, r: &Ready, i: usize) -> DVec3 {
         plan_spread(&r.plan.pieces, i) * self.spread_mm()
     }
 
@@ -81,7 +81,7 @@ impl App {
     }
 
     /// Moves the start of a ray past what the section hides. `None` when all of it is hidden.
-    fn into_view(&self, o: DVec3, d: DVec3) -> Option<DVec3> {
+    pub fn into_view(&self, o: DVec3, d: DVec3) -> Option<DVec3> {
         let Some((n, at)) = self.section.map(|s| s.plane()) else { return Some(o) };
         let (out, toward) = (o.dot(n) - at, -d.dot(n));
         if out <= 0.0 {
@@ -98,7 +98,7 @@ impl App {
     }
 
     /// Part under a screen point, with the ray in that part's space.
-    fn part_at(&self, rect: Rect, p: Pos2) -> Option<(u64, DVec3, DVec3)> {
+    pub fn part_at(&self, rect: Rect, p: Pos2) -> Option<(u64, DVec3, DVec3)> {
         let (o, d) = self.cam.ray(rect, p);
         let o = self.into_view(o, d)?;
         self.parts
@@ -135,6 +135,8 @@ impl App {
             ui.ctx().request_repaint();
         }
         self.mouse(ui, &resp, rect);
+        let idle = self.drag == Drag::None && self.busy.is_none() && !self.placing_key;
+        self.point_at_part(rect, idle);
         let tex = self.scene(ui, rect);
         ui.painter().image(tex, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         let paint = ui.painter().with_clip_rect(rect);
@@ -173,9 +175,10 @@ impl App {
             _ => None,
         };
         let split = ready.is_some_and(|r| !r.pieces.is_empty()) && !matches!(self.drag, Drag::Paint { .. });
+        let tint = self.tint_plane();
         for p in self.parts.iter().filter(|p| p.visible) {
             for g in p.keys.iter().filter(|_| inside).filter_map(|k| self.gpu.get(&(Arc::as_ptr(k) as usize))) {
-                items.push(Item { mesh: g, offset: self.part_offset(p), color: accent, paint: accent, glow: 0.0, kind: ItemKind::Inner });
+                items.push(Item { mesh: g, offset: self.part_offset(p), color: accent, paint: accent, glow: 0.0, kind: ItemKind::Inner, until: None });
             }
             let on = self.is_chosen(p.id);
             if self.selected == Some(p.id) && split {
@@ -189,6 +192,12 @@ impl App {
                 paint: accent,
                 glow: if on && !self.also.is_empty() { 0.3 } else if on && quiet { 0.10 } else { 0.0 },
                 kind: ItemKind::Part,
+                until: match tint {
+                    Some((o, n)) if self.selected == Some(p.id) => Some((n, n.dot(o + self.part_offset(p)))),
+                    // Paint from another tool would look like a part being pointed at.
+                    _ if self.tool == Tool::Part => Some((DVec3::ZERO, 1.0)),
+                    _ => None,
+                },
             });
         }
         let home = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
@@ -204,6 +213,7 @@ impl App {
                         paint: accent,
                         glow: 0.0,
                         kind: ItemKind::Part,
+                        until: None,
                     });
                 }
             }
@@ -218,6 +228,7 @@ impl App {
                     paint: accent,
                     glow: 0.0,
                     kind: ItemKind::Key,
+                    until: None,
                 });
             }
             if self.spread < 0.02 || !split {
@@ -229,6 +240,19 @@ impl App {
             }
         }
 
+        // Outline of the part under the pointer, on the piece it is on.
+        if let (Some(p), Some((o, n))) = (self.current(), self.pointed_rings().first().and_then(|_| self.plane.or(Some((DVec3::ZERO, DVec3::Z))))) {
+            for ring in self.pointed_rings() {
+                let mid = ring.iter().sum::<DVec3>() / ring.len() as f64;
+                let by = match ready.filter(|r| split && self.spread >= 0.02 && !r.pieces.is_empty()) {
+                    Some(r) => (0..r.pieces.len()).map(|i| self.piece_offset(r, i)).find(|b| (b.dot(n) > 0.0) == ((mid - o).dot(n) > 0.0)).unwrap_or_default(),
+                    None => DVec3::ZERO,
+                };
+                let at = |i: usize| self.part_offset(p) + by + ring[i % ring.len()];
+                seams.extend((0..ring.len()).map(|i| Line::new(at(i), at(i + 1), pal.text, 2.2)));
+            }
+        }
+
         let all = bounds(self.parts.iter().filter(|p| p.visible));
         self.floor(&all, pal, &mut lines);
         if let (Some(b), Some(p)) = (self.current().map(|p| p.bounds), self.current()) {
@@ -237,7 +261,7 @@ impl App {
                     plane_frame(&b, o, n, self.part_offset(p), pal.accent, &mut seams);
                 }
             }
-            if let Some((o, n)) = self.plane.filter(|_| self.tool.planar() && self.also.is_empty() && self.only.is_none() && !split) {
+            if let Some((o, n)) = self.plane.filter(|_| self.tool.planar() && self.also.is_empty() && self.only.is_empty() && !split) {
                 plane_frame(&b, o, n, home, pal.accent, &mut lines);
             }
         }
@@ -301,9 +325,9 @@ impl App {
         let (o, n) = self.plane.filter(|_| self.tool.planar() && self.also.is_empty())?;
         let p = self.current()?;
         // Handles sit where the plane meets the middle of what is cut.
-        let mid = match (&self.ready, self.only) {
+        let mid = match (&self.ready, self.only.first()) {
             (Some(Ok(r)), _) if !r.plan.pieces.faces.is_empty() && self.drag == Drag::None => r.plan.pieces.faces[0].frame.o,
-            (_, Some(a)) => (a + o) * 0.5,
+            (_, Some(a)) => (*a + o) * 0.5,
             _ => p.bounds.center(),
         };
         Some((mid - n * (mid - o).dot(n) + self.part_offset(p), n))
@@ -442,7 +466,7 @@ impl App {
     // ---- Mouse
 
     fn mouse(&mut self, ui: &Ui, resp: &Response, rect: Rect) {
-        self.hover = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
+        self.hover = self.pointer.or_else(|| resp.hover_pos()).or_else(|| resp.interact_pointer_pos());
         let (mods, delta) = ui.input(|i| (i.modifiers, i.pointer.delta()));
         if resp.hovered() {
             let z = ui.input(|i| (i.smooth_scroll_delta.y as f64 * 0.0035).exp() * i.zoom_delta() as f64);
@@ -495,7 +519,7 @@ impl App {
                         let by = n * (t - grab);
                         if by.length() > 1e-9 {
                             self.plane = Some((o + by, n));
-                            if let Some(a) = &mut self.only {
+                            for a in &mut self.only {
                                 *a += by;
                             }
                             self.preview();
@@ -562,7 +586,7 @@ impl App {
         let c = match self.drag {
             Drag::Orbit | Drag::Pan => Some(CursorIcon::Grabbing),
             Drag::Slide { .. } | Drag::Tilt { .. } | Drag::Key(_) => Some(CursorIcon::Grabbing),
-            _ if self.tool == Tool::Slice || self.placing_key || self.tool == Tool::Outline || self.tool == Tool::Limb => Some(CursorIcon::Crosshair),
+            _ if self.tool == Tool::Slice || self.placing_key || self.tool == Tool::Outline || self.tool == Tool::Part => Some(CursorIcon::Crosshair),
             _ => None,
         };
         if let Some(c) = c.filter(|_| resp.hovered()) {
@@ -623,13 +647,15 @@ impl App {
                 return;
             }
         }
-        let Some((id, o, d)) = self.part_at(rect, p) else { return };
+        // A planned cut shows the chosen part pulled apart, so clicks go to where it is seen.
+        let apart = self.split_ray(rect, p).filter(|_| self.tool == Tool::Part && self.also.is_empty()).zip(self.selected);
+        let Some((id, o, d)) = apart.map(|((o, d), id)| (id, o, d)).or_else(|| self.part_at(rect, p)) else { return };
         let same = self.selected == Some(id) && self.also.is_empty();
         if !same {
             self.select(Some(id));
         }
         match self.tool {
-            Tool::Limb => self.across_limb(o, d),
+            Tool::Part => self.take_part(o, d),
             Tool::Outline if same => self.outline_click(o, d, false),
             _ => {}
         }
@@ -676,7 +702,7 @@ impl App {
         let n = if n.z < -1e-6 { -n } else { n };
         let c = self.current().map_or(DVec3::ZERO, |p| p.bounds.center());
         self.plane = Some((c - n * (c - o).dot(n), n));
-        self.only = None;
+        self.only.clear();
         self.preview();
     }
 

@@ -267,6 +267,17 @@ fn escape(s: &str) -> String {
 
 /// All parts in one 3MF, each its own named object, in place.
 pub fn write_3mf(w: impl Write + Seek, parts: &[(String, &TriMesh)]) -> Result<(), String> {
+    write_3mf_at(w, parts, &vec![DVec3::ZERO; parts.len()])
+}
+
+/// The same with the parts side by side on the floor, ready to slice. Left in place they stand
+/// in each other, which slicers refuse to print.
+pub fn write_3mf_apart(w: impl Write + Seek, parts: &[(String, &TriMesh)]) -> Result<(), String> {
+    let boxes: Vec<_> = parts.iter().map(|p| p.1.bounds()).collect();
+    write_3mf_at(w, parts, &crate::fit::side_by_side(&boxes))
+}
+
+fn write_3mf_at(w: impl Write + Seek, parts: &[(String, &TriMesh)], to: &[DVec3]) -> Result<(), String> {
     let mut z = zip::ZipWriter::new(w);
     let o = SimpleFileOptions::default().large_file(true);
     let e = |e: zip::result::ZipError| e.to_string();
@@ -295,8 +306,8 @@ pub fn write_3mf(w: impl Write + Seek, parts: &[(String, &TriMesh)]) -> Result<(
         s.push_str("</triangles></mesh></object>\n");
     }
     s.push_str("</resources>\n<build>\n");
-    for i in 0..parts.len() {
-        let _ = writeln!(s, "<item objectid=\"{}\"/>", i + 1);
+    for (i, p) in to.iter().enumerate() {
+        let _ = writeln!(s, "<item objectid=\"{}\" transform=\"1 0 0 0 1 0 0 0 1 {} {} {}\"/>", i + 1, p.x as f32, p.y as f32, p.z as f32);
     }
     s.push_str("</build>\n</model>\n");
     z.write_all(s.as_bytes()).map_err(|e| e.to_string())?;

@@ -60,7 +60,7 @@ fn draw(s: &Surface, n: &Natural, to: &str) {
             let light = 0.35 + 0.65 * nn.dot((eye + top * 0.5).normalize()).max(0.0);
             let on = n.at(h.p, nn);
             let col = on.first().map_or([0.75, 0.75, 0.75], |k| {
-                let i = n.all().iter().position(|q| std::ptr::eq(q, *k)).unwrap() as f64;
+                let i = *k as f64;
                 [0.0, 0.33, 0.67].map(|o| 0.5 + 0.45 * (std::f64::consts::TAU * (i * 0.381966 + o)).cos())
             });
             col.map(|c| (c * light * 255.0) as u8)

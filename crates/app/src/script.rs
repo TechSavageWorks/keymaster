@@ -50,7 +50,7 @@ pub fn step(a: &mut App) {
     }
     s.frames += 1;
     // Let work finish and the picture settle between steps.
-    let settled = a.busy.is_none() && !a.checking() && s.shot.is_none() && s.frames > 8;
+    let settled = a.busy.is_none() && !a.finding_parts() && !a.checking() && s.shot.is_none() && s.frames > 8;
     if settled {
         s.frames = 0;
         if let Some(l) = s.steps.pop_front() {
@@ -71,7 +71,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
     let rest = line.split_once(' ').map_or("", |x| x.1).to_string();
     match w[0] {
         "tool" => a.use_tool(match w[1] {
-            "limb" => Tool::Limb,
+            "part" => Tool::Part,
             "slice" => Tool::Slice,
             "paint" => Tool::Paint,
             "outline" => Tool::Outline,
@@ -80,6 +80,21 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         }),
         // Rays: from a point, along a direction, in model space.
         "limb" => a.across_limb(v(1), v(4)),
+        "part" => a.take_part(v(1), v(4)),
+        "bigger" => a.resize_part(true),
+        "smaller" => a.resize_part(false),
+        // Where the pointer would be, in points.
+        "point" if w.len() == 3 => a.pointer = Some(eframe::egui::pos2(n(1) as f32, n(2) as f32)),
+        "whole" => a.whole_part_instead(),
+        "crease" => {
+            a.prefs.brush = crate::app::BrushKind::Fill;
+            a.prefs.crease = n(1);
+        }
+        "anywhere" => a.prefs.whole = n(1) == 0.0,
+        "resin" => {
+            a.prefs.suit(n(1) > 0.0);
+            a.refresh_keys();
+        }
         "dab" => a.dab(v(1), v(4), false),
         "stroke" => a.begin_paint(),
         "preview" => a.preview(),
@@ -87,7 +102,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         "close" => a.outline_click(DVec3::ZERO, DVec3::X, true),
         "plane" => {
             a.plane = Some((v(1), v(4).normalize()));
-            a.only = None;
+            a.only.clear();
             a.preview();
         }
         "brush" => a.prefs.brush_size = n(1),

@@ -80,8 +80,8 @@ pub enum Spec {
     Plane {
         o: DVec3,
         n: DVec3,
-        /// Only the cross section nearest this point.
-        only: Option<DVec3>,
+        /// Only the cross sections nearest these points, or everything when there are none.
+        only: Vec<DVec3>,
     },
     Painted {
         mask: Arc<Vec<bool>>,
@@ -97,11 +97,13 @@ pub struct Plan {
     pub joints: Vec<Joint>,
     pub settings: Settings,
     pub rings: Vec<Vec<DVec3>>,
+    /// Average thickness of a painted piece that is only a skin.
+    pub thin: Option<f64>,
 }
 
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
     let (field, only, flat) = match spec {
-        Spec::Plane { o, n, only } => (cut::plane_field(&s.m, *o, *n), only.map(|p| (*o, *n, p)), true),
+        Spec::Plane { o, n, only } => (cut::plane_field(&s.m, *o, *n), (!only.is_empty()).then(|| (*o, *n, only.clone())), true),
         Spec::Painted { mask, smooth, flat } => {
             let f = s.seam_field(mask, *smooth);
             // Whole shells painted leave no seam to lay a plane through.
@@ -110,15 +112,15 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
                 // Lay a plane through the longest seam.
                 let c = r.p.iter().sum::<DVec3>() / r.p.len() as f64;
                 let n = -keymaster_core::cap::loop_normal(&r.p).normalize_or(DVec3::Z);
-                (cut::plane_field(&s.m, c, n), Some((c, n, r.p[0])), true)
+                (cut::plane_field(&s.m, c, n), Some((c, n, vec![r.p[0]])), true)
             } else {
                 (f, None, false)
             }
         }
     };
     let rings = cut::rings(&s.m, &s.nb, &field);
-    let chosen: Option<Vec<usize>> = match only {
-        Some((o, n, p)) => Some(cut::rings_at(&s.m, &rings, o, n, p)),
+    let chosen: Option<Vec<usize>> = match &only {
+        Some((o, n, p)) => Some(cut::rings_near(&s.m, &rings, *o, *n, p)),
         // Crumbs where the brush just missed a triangle aren't seams.
         None if !flat => {
             let long = rings.first().map_or(0.0, |r| r.length);
@@ -136,15 +138,28 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
         None => rings.iter().map(|r| r.p.clone()).collect(),
     };
     let pieces = cut::cut_shells(&s.m, &s.nb, s.shells(), &field, chosen.as_deref(), flat, reach).map_err(|e| match (e, spec) {
+        (cut::CutError::Misses, Spec::Painted { mask, .. }) if mask.contains(&true) => "This is only a flat patch of the surface, so there is nothing to cut off. Paint all the way round, or take the whole part.".into(),
         (cut::CutError::Misses, Spec::Painted { .. }) => "Paint the area you want to cut off.".into(),
         _ => e.to_string(),
     })?;
     let total: f64 = s.m.volume();
     if pieces.parts.iter().any(|p| p.volume() < total * 1e-7) {
-        return Err("The painted area is flat, so there is nothing to cut off. Paint around the whole part, or use a flat cut.".into());
+        return Err("This is only a flat patch of the surface, so there is nothing to cut off. Paint all the way round, or take the whole part.".into());
     }
     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-    Ok(Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: shown })
+    let thin = match spec {
+        Spec::Painted { .. } => pieces.parts.iter().filter_map(skin).reduce(f64::min),
+        _ => None,
+    };
+    Ok(Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: shown, thin })
+}
+
+/// How thick a piece is when it is only a skin peeled off the surface, not something with a
+/// body of its own.
+fn skin(m: &TriMesh) -> Option<f64> {
+    let area: f64 = (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum();
+    let thick = 2.0 * m.volume() / area.max(1e-12);
+    (thick < (area / 2.0).sqrt() * 0.09).then_some(thick)
 }
 
 /// Turns finished meshes into parts named after the one they came from.
@@ -213,7 +228,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings) 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![] };
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![], thin: None };
                     let (got, w) = finish(&p, &pl);
                     warnings.extend(w);
                     next.extend(got);
@@ -262,6 +277,8 @@ pub enum Done {
     Saved(Result<PathBuf, String>),
     Failed(String),
     Update(Box<crate::update::State>),
+    /// The natural parts of a surface, or nothing where the search failed.
+    Parts(Arc<Surface>, Option<Arc<crate::natural::Found>>),
 }
 
 pub fn load(paths: Vec<PathBuf>, first_color: usize) -> Done {
@@ -393,7 +410,10 @@ pub fn transform(p: &Part, m: DAffine3) -> Done {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Format {
     Stl,
+    /// Side by side on the floor.
     ThreeMf,
+    /// Where the parts belong in the model.
+    Together,
     Zip,
 }
 
@@ -414,7 +434,8 @@ pub fn save(parts: Vec<Part>, format: Format, to: PathBuf) -> Done {
         r
     };
     let r = match format {
-        Format::ThreeMf => write(&to, &|f| io::write_3mf(f, &list)),
+        Format::ThreeMf => write(&to, &|f| io::write_3mf_apart(f, &list)),
+        Format::Together => write(&to, &|f| io::write_3mf(f, &list)),
         Format::Zip => write(&to, &|f| io::write_zip(f, &list)),
         // One part goes to the named file, several into a folder.
         Format::Stl if list.len() == 1 => write(&to, &|f| {
@@ -489,7 +510,7 @@ mod tests {
     fn parts_remember_their_keys() {
         let from = Part::new("box".into(), 0, box_mesh(DVec3::ZERO, DVec3::new(30.0, 30.0, 80.0)));
         let cut = |p: &Part, z: f64| {
-            let spec = Spec::Plane { o: DVec3::new(0.0, 0.0, z), n: DVec3::Z, only: None };
+            let spec = Spec::Plane { o: DVec3::new(0.0, 0.0, z), n: DVec3::Z, only: vec![] };
             finish(p, &plan(&p.surf, &spec, &Settings::default()).unwrap()).0
         };
         let parts = cut(&from, 40.0);
@@ -515,7 +536,7 @@ mod tests {
         let whole = Part::new("Robot".into(), 3, box_mesh(DVec3::splat(-20.0), DVec3::splat(20.0)));
         let k = Settings::default();
         let cut = |p: &Part, o: DVec3, n: DVec3| {
-            finish(p, &plan(&p.surf, &Spec::Plane { o, n, only: None }, &k).unwrap()).0
+            finish(p, &plan(&p.surf, &Spec::Plane { o, n, only: vec![] }, &k).unwrap()).0
         };
         let mut parts = cut(&whole, DVec3::Z * 3.0, DVec3::Z);
         let low = parts.pop().unwrap();

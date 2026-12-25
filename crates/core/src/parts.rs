@@ -7,12 +7,12 @@
 //! the finger, then the hand, then the whole arm.
 
 use crate::cap::Frame;
-use crate::cut::{plane_rings, rings_at};
+use crate::cut::{plane_rings, rings_near};
 use crate::mesh::{Aabb, TriMesh};
 use crate::select::Surface;
 use glam::{DVec2, DVec3, UVec3};
 use rayon::prelude::*;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 
 const CELLS: f64 = 2.5e6;
 const NOTHING: u32 = u32::MAX;
@@ -270,11 +270,22 @@ struct Slab {
 
 impl Slab {
     fn new(c: &Cells, o: DVec3, n: DVec3) -> Slab {
+        Slab::every(c, o, n, 1.0)
+    }
+
+    /// Size of the cross section in squares the size of a cell. Where the model is thick,
+    /// larger squares measure it just as well and much faster.
+    fn size(c: &Cells, o: DVec3, n: DVec3, thick: f64) -> f64 {
+        let step = (thick / c.h / 9.0).max(1.0);
+        Slab::every(c, o, n, step).count as f64 * step * step
+    }
+
+    fn every(c: &Cells, o: DVec3, n: DVec3, step: f64) -> Slab {
         let f = Frame::new(o, n);
-        let half = (c.n.as_dvec3().length() * 0.5) as i32 + 1;
+        let half = (c.n.as_dvec3().length() * 0.5 / step) as i32 + 1;
         let w = (half * 2 + 1) as usize;
         let mut s = Slab { f, half, on: vec![false; w * w], count: 0 };
-        let solid = |x: i32, y: i32| c.inside(f.at(DVec2::new(x as f64, y as f64) * c.h, 0.0));
+        let solid = |x: i32, y: i32| c.inside(f.at(DVec2::new(x as f64, y as f64) * (c.h * step), 0.0));
         if !solid(0, 0) {
             return s;
         }
@@ -367,6 +378,8 @@ impl Natural {
     fn with(s: &Surface, count: f64) -> Natural {
         let cells = Cells::new(&s.m, count);
         let (paths, island) = skeleton(&cells);
+        let mut islands = vec![0usize; 1 + island.iter().filter(|i| **i != NOTHING).max().map_or(0, |i| *i as usize)];
+        island.iter().filter(|i| **i != NOTHING).for_each(|&i| islands[i as usize] += 1);
         let mut found: Vec<Rough> = paths.par_iter().flat_map_iter(|p| narrow(&cells, p)).collect();
         found.extend(borders(s, &cells));
         found.sort_by(|a, b| a.least.total_cmp(&b.least).reverse().then(b.clear.total_cmp(&a.clear)));
@@ -381,31 +394,49 @@ impl Natural {
         let total = cells.deep.iter().filter(|d| **d > 0.0).count() as f64;
         let fits = |g: &Step, least: f64| g.clear >= least && (g.joint || least < CLEAR);
         let settle = |at: DVec3, n: DVec3, g: Step| -> Option<Neck> {
-            let (n, part, count, also) = part(&cells, &island, at, n)?;
+            let (n, part, count, also) = part(&cells, &island, &islands, at, n)?;
             // The corner of a box also gets larger further in. A part has some length.
             // Nor is a slice along something thin one.
             let slab = Slab::new(&cells, at, n);
-            if (count as f64) < g.area.powf(1.5) * STUB * (slab.long() / g.area.sqrt() / 1.3).max(1.0) || slab.double() {
+            let long = slab.long() / g.area.sqrt();
+            if (count as f64) < g.area.powf(1.5) * STUB * (long / 1.3).max(1.0) || slab.double() {
                 return None;
             }
             let share = count as f64 / total;
+            // Wings and sheets get narrower in many places that aren't joints.
+            if long > 2.2 && g.clear < 2.0 {
+                return None;
+            }
             // Taking the body itself apart needs a better reason.
             if share > 0.2 && g.clear < 1.8 {
                 return None;
             }
             let spots: Vec<DVec3> = std::iter::once(at).chain(also).collect();
             let all = plane_rings(s, at, n);
-            let mut on: Vec<usize> = spots.iter().flat_map(|p| rings_at(&s.m, &all, at, n, *p)).collect();
-            on.sort_unstable();
-            on.dedup();
-            let rings = on.into_iter().map(|i| all[i].p.clone()).collect();
+            let rings: Vec<Vec<DVec3>> = rings_near(&s.m, &all, at, n, &spots).into_iter().map(|i| all[i].p.clone()).collect();
+            // A cut that only grazes a flat face goes round next to nothing of what it should.
+            let f = Frame::new(at, n);
+            let round = |r: &Vec<DVec3>| {
+                let p: Vec<DVec2> = r.iter().map(|q| f.to_2d(*q)).collect();
+                (0..p.len()).map(|i| p[i].perp_dot(p[(i + 1) % p.len()])).sum::<f64>().abs() / 2.0
+            };
+            if rings.iter().map(round).sum::<f64>() < g.area * cells.h * cells.h * 0.25 {
+                return None;
+            }
             Some(Neck { spots, n, rings, clear: g.clear, share, width: g.area.sqrt() * cells.h, cells: part })
         };
         let finish = |r: &Rough| -> Option<Neck> {
             let Rough { at, n, least, .. } = *r;
             // The freest turn that keeps the step in size.
+            let mut turned = 0.0;
             [0.6, 0.85, 0.96, 1.0].into_iter().find_map(|turn| {
+                // Held less tightly, it would only turn the same way again.
+                if turn < 1.0 && turned > turn {
+                    return None;
+                }
+                let rough = n;
                 let (at, n) = if turn < 1.0 { square(s, at, n, turn, cells.h)? } else { (at, n) };
+                turned = n.dot(rough);
                 let g = growth(&cells, at, n);
                 if !fits(&g, least) {
                     return None;
@@ -426,8 +457,12 @@ impl Natural {
         if let Some(axis) = cells.mirror(mid) {
             let turn = |p: DVec3| p - DVec3::AXES[axis] * (2.0 * p[axis]);
             let exact = |at: DVec3, n: DVec3| {
-                let g = growth(&cells, at, n);
-                if g.clear >= STEP { settle(at, n, g) } else { None }
+                // A hair to either side where it would run along a flat face.
+                [0.0, 0.1, -0.1, 0.5, -0.5].into_iter().find_map(|by| {
+                    let at = at + n * (cells.h * by);
+                    let g = growth(&cells, at, n);
+                    if g.clear >= STEP { settle(at, n, g) } else { None }
+                })
             };
             necks = necks
                 .into_par_iter()
@@ -474,10 +509,47 @@ impl Natural {
         &self.necks
     }
 
-    /// The places to cut to take off what is under a clicked point, smallest part first.
-    pub fn at(&self, p: DVec3, n: DVec3) -> Vec<&Neck> {
-        let under = (1..16).map(|i| self.cells.cell(p - n * (self.cells.h * 0.5 * i as f64))).find(|&i| self.cells.deep[i] > 0.0);
-        under.map_or(vec![], |c| self.necks.iter().filter(|k| k.cells.has(c)).collect())
+    /// Whether a spot on the surface belongs to what a cut takes off. `n` points out of the model.
+    pub fn takes(&self, k: &Neck, p: DVec3, n: DVec3) -> bool {
+        self.under(p, n).is_some_and(|c| k.cells.has(c))
+    }
+
+    /// Triangles that are part of what each cut takes off, whole or in part.
+    pub fn triangles(&self, s: &Surface) -> Vec<Vec<u32>> {
+        let on: Vec<Vec<usize>> = (0..s.m.t.len())
+            .into_par_iter()
+            .map(|t| {
+                let [a, b, c] = s.m.tri(t);
+                let n = s.m.normal(t);
+                let long = a.distance(b).max(b.distance(c)).max(c.distance(a));
+                let k = ((long / (self.cells.h * 5.0)).ceil() as usize).clamp(1, 14);
+                let mut cells = Vec::new();
+                for i in 0..k {
+                    for j in 0..k - i {
+                        let (u, v) = ((i as f64 + 1.0 / 3.0) / k as f64, (j as f64 + 1.0 / 3.0) / k as f64);
+                        cells.extend(self.under(a + (b - a) * u + (c - a) * v, n));
+                    }
+                }
+                (0..self.necks.len()).filter(|&i| cells.iter().any(|&c| self.necks[i].cells.has(c))).collect()
+            })
+            .collect();
+        let mut out = vec![Vec::new(); self.necks.len()];
+        for (t, l) in on.iter().enumerate() {
+            l.iter().for_each(|&i| out[i].push(t as u32));
+        }
+        out
+    }
+
+    /// The first solid cell below a spot on the surface.
+    fn under(&self, p: DVec3, n: DVec3) -> Option<usize> {
+        (1..16).map(|i| self.cells.cell(p - n * (self.cells.h * 0.5 * i as f64))).find(|&i| self.cells.deep[i] > 0.0)
+    }
+
+    /// The places to cut to take off what is under a clicked point, smallest part first, as
+    /// positions in `all`.
+    pub fn at(&self, p: DVec3, n: DVec3) -> Vec<usize> {
+        let c = self.under(p, n);
+        c.map_or(vec![], |c| (0..self.necks.len()).filter(|&i| self.necks[i].cells.has(c)).collect())
     }
 }
 
@@ -548,6 +620,7 @@ fn skeleton(c: &Cells) -> (Vec<Vec<DVec3>>, Vec<u32>) {
             }
             let mut line = vec![tip];
             let mut past = 0.0;
+            let mut fresh = usize::MAX;
             loop {
                 let i = from[line[line.len() - 1] as usize];
                 if i == NOTHING {
@@ -556,14 +629,20 @@ fn skeleton(c: &Cells) -> (Vec<Vec<DVec3>>, Vec<u32>) {
                 line.push(i);
                 // On past the fork, to see what the branch grows out of.
                 if done[i as usize] {
+                    fresh = fresh.min(line.len());
                     past += 1.0;
                     if past > 4.0 * d[i as usize] + 8.0 {
                         break;
                     }
                 }
             }
-            for &i in line.iter().step_by(2) {
+            let mut next = 0;
+            for (at, &i) in line.iter().take(fresh.saturating_add(12)).enumerate() {
+                if at < next {
+                    continue;
+                }
                 let r = d[i as usize] * 1.1 + 2.0;
+                next = at + (r / 6.0).max(2.0) as usize;
                 let k = r.ceil() as i32;
                 let (x, y, z) = c.place(i as usize);
                 for b in (y - k).max(0)..=(y + k).min(c.n.y as i32 - 1) {
@@ -646,7 +725,7 @@ fn narrow(c: &Cells, line: &[DVec3]) -> Vec<Rough> {
         .map(|i| {
             let k = ((c.depth_at(line[i]) / c.h) as usize).clamp(3, 12);
             let t = (smooth[(i + k).min(n - 1)] - smooth[i.saturating_sub(k)]).normalize_or(DVec3::Z);
-            Slab::new(c, line[i], t).count as f64
+            Slab::size(c, line[i], t, c.depth_at(line[i]))
         })
         .collect();
     let dir = |i: usize| {
@@ -710,14 +789,15 @@ struct Step {
 }
 
 fn growth(c: &Cells, at: DVec3, n: DVec3) -> Step {
-    let area = Slab::new(c, at, n).count as f64;
+    let thick = c.depth_at(at);
+    let area = Slab::size(c, at, n, thick);
     if area < 4.0 {
         return Step { clear: 0.0, area, joint: false };
     }
     let reach = (area.sqrt() * REACH).max(3.0);
     let [up, down] = [1.0, -1.0].map(|way: f64| {
         let l: Vec<f64> =
-            (1..=8).map(|i| Slab::new(c, at + n * (way * reach * c.h * i as f64 / 8.0), n).count as f64 / area).collect();
+            (1..=8).map(|i| Slab::size(c, at + n * (way * reach * c.h * i as f64 / 8.0), n, thick) / area).collect();
         // Not the very largest, so one odd slice doesn't count.
         let most = |l: &[f64]| {
             let mut l = l.to_vec();
@@ -805,14 +885,14 @@ fn flush(s: &Surface, at: DVec3, n: DVec3, area: f64, h: f64) -> Option<(DVec3, 
 
 /// The cells on the smaller side of a cut and the direction toward them, or `None` when the
 /// cut doesn't take anything apart.
-fn part(c: &Cells, island: &[u32], at: DVec3, n: DVec3) -> Option<(DVec3, Bits, usize, Vec<DVec3>)> {
+fn part(c: &Cells, island: &[u32], islands: &[usize], at: DVec3, n: DVec3) -> Option<(DVec3, Bits, usize, Vec<DVec3>)> {
     let slab = Slab::new(c, at, n);
     if slab.count == 0 {
         return None;
     }
     let high = |i: usize| (c.at(i) - at).dot(n) > 0.0;
     let (a, b) = (c.n.z as isize, (c.n.x * c.n.z) as isize);
-    let all = island.iter().filter(|&&i| i == island[c.cell(at)]).count();
+    let all = *islands.get(island[c.cell(at)] as usize)?;
     let mut start = (Vec::new(), Vec::new());
     for y in -slab.half..=slab.half {
         for x in -slab.half..=slab.half {
@@ -826,63 +906,65 @@ fn part(c: &Cells, island: &[u32], at: DVec3, n: DVec3) -> Option<(DVec3, Bits, 
             }
         }
     }
-    let fill = |from: &[usize], stop: &[usize], also: &mut Option<Vec<Slab>>| -> Option<(Bits, usize)> {
-        let mut got = Bits::new(c.deep.len());
-        let mut wall = Bits::new(c.deep.len());
-        stop.iter().for_each(|&i| wall.add(i));
-        let mut stack: Vec<usize> = Vec::new();
-        for &i in from {
-            if !got.has(i) {
-                got.add(i);
-                stack.push(i);
+    // Both sides grow in step, so this takes no longer than the smaller one is large, and
+    // stops soon where they meet round the cut.
+    let split = |mut also: Option<Vec<Slab>>| -> Option<(DVec3, Bits, usize, Vec<DVec3>)> {
+        let mut got = [Bits::new(c.deep.len()), Bits::new(c.deep.len())];
+        let mut edge = [VecDeque::new(), VecDeque::new()];
+        let mut count = [0usize; 2];
+        for (k, from) in [&start.0, &start.1].into_iter().enumerate() {
+            for &i in from {
+                if !got[k].has(i) {
+                    got[k].add(i);
+                    edge[k].push_back(i);
+                    count[k] += 1;
+                }
             }
         }
-        let mut count = stack.len();
-        while let Some(i) = stack.pop() {
-            let up = high(i);
-            for o in [1, -1, a, -a, b, -b] {
-                let q = (i as isize + o) as usize;
-                if c.deep[q] <= 0.0 || got.has(q) {
-                    continue;
-                }
-                if high(q) != up {
-                    let p = (c.at(i) + c.at(q)) * 0.5;
-                    if slab.covers(p, c.h) {
-                        continue;
-                    }
-                    if let Some(more) = also {
-                        if more.iter().any(|m| m.covers(p, c.h)) {
+        loop {
+            for k in 0..2 {
+                for _ in 0..512 {
+                    let Some(i) = edge[k].pop_front() else {
+                        let also = also.unwrap_or_default().iter().map(|m| m.f.o).collect();
+                        let [a, b] = got;
+                        let (n, got) = if k == 0 { (n, a) } else { (-n, b) };
+                        return (count[k] > 40 && count[k] * 2 <= all).then_some((n, got, count[k], also));
+                    };
+                    let up = high(i);
+                    for o in [1, -1, a, -a, b, -b] {
+                        let q = (i as isize + o) as usize;
+                        if c.deep[q] <= 0.0 || got[k].has(q) {
                             continue;
                         }
-                        // Something smaller that runs along beside it is cut too.
-                        let m = Slab::new(c, p - n * (p - at).dot(n), n);
-                        if more.len() < 3 && m.count > 0 && (m.count as f64) < slab.count as f64 * 0.8 {
-                            more.push(m);
-                            continue;
+                        if high(q) != up {
+                            let p = (c.at(i) + c.at(q)) * 0.5;
+                            if slab.covers(p, c.h) {
+                                continue;
+                            }
+                            if let Some(more) = &mut also {
+                                if more.iter().any(|m| m.covers(p, c.h)) {
+                                    continue;
+                                }
+                                // Something smaller that runs along beside it is cut too.
+                                let m = Slab::new(c, p - n * (p - at).dot(n), n);
+                                if more.len() < 3 && m.count > 0 && (m.count as f64) < slab.count as f64 * 0.8 {
+                                    more.push(m);
+                                    continue;
+                                }
+                            }
                         }
+                        if got[1 - k].has(q) {
+                            return None;
+                        }
+                        got[k].add(q);
+                        count[k] += 1;
+                        edge[k].push_back(q);
                     }
                 }
-                if wall.has(q) {
-                    return None;
-                }
-                got.add(q);
-                count += 1;
-                stack.push(q);
             }
         }
-        Some((got, count))
     };
-    for beside in [false, true] {
-        for (from, stop, n) in [(&start.0, &start.1, n), (&start.1, &start.0, -n)] {
-            let mut also = beside.then(Vec::new);
-            let Some((got, count)) = fill(from, stop, &mut also) else { break };
-            if count * 2 <= all {
-                let also = also.unwrap_or_default().iter().map(|m| m.f.o).collect();
-                return (count > 40).then_some((n, got, count, also));
-            }
-        }
-    }
-    None
+    split(None).or_else(|| split(Some(vec![])))
 }
 
 #[cfg(test)]

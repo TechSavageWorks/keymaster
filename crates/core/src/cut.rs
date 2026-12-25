@@ -167,6 +167,14 @@ pub fn rings_at(m: &TriMesh, rings: &[Ring], o: DVec3, n: DVec3, p: DVec3) -> Ve
     nearest_ring(rings, p).map_or(vec![], |r| section(rings, &Frame::new(o, n), r, tolerance(&m.bounds())))
 }
 
+/// The same for several spots on one plane, such as a neck and the cord behind it.
+pub fn rings_near(m: &TriMesh, rings: &[Ring], o: DVec3, n: DVec3, spots: &[DVec3]) -> Vec<usize> {
+    let mut on: Vec<usize> = spots.iter().flat_map(|p| rings_at(m, rings, o, n, *p)).collect();
+    on.sort_unstable();
+    on.dedup();
+    on
+}
+
 /// Ring `from` and all rings of a flat cut it touches, overlaps or lies in, and so on: the
 /// whole cross section at that spot, however many shells it is made of.
 pub fn section(rings: &[Ring], f: &Frame, from: usize, tol: f64) -> Vec<usize> {

@@ -1,5 +1,6 @@
 //! Cutting a model to pieces that fit a printer.
 
+use crate::mesh::Aabb;
 use glam::DVec3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,3 +48,27 @@ pub fn even(min: DVec3, max: DVec3, axis: usize, count: usize) -> Vec<DVec3> {
         })
         .collect()
 }
+/// Moves that set parts down side by side on the floor, in rows, so none stands in another.
+pub fn side_by_side(parts: &[Aabb]) -> Vec<DVec3> {
+    const APART: f64 = 5.0;
+    let area: f64 = parts.iter().map(|b| (b.size().x + APART) * (b.size().y + APART)).sum();
+    let widest = parts.iter().map(|b| b.size().x).fold(0.0, f64::max);
+    let wide = (area.sqrt() * 1.1).max(widest);
+    // Deepest first keeps the rows tight.
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by(|&a, &b| parts[b].size().y.total_cmp(&parts[a].size().y).then(a.cmp(&b)));
+    let mut out = vec![DVec3::ZERO; parts.len()];
+    let (mut x, mut y, mut deep) = (0.0, 0.0, 0.0);
+    for i in order {
+        let (b, s) = (parts[i], parts[i].size());
+        if x > 0.0 && x + s.x > wide + 1e-9 {
+            y += deep + APART;
+            (x, deep) = (0.0, 0.0);
+        }
+        out[i] = DVec3::new(x, y, 0.0) - b.min;
+        x += s.x + APART;
+        deep = f64::max(deep, s.y);
+    }
+    out
+}
+
