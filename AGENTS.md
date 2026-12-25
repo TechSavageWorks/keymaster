@@ -8,8 +8,8 @@ Read [DEVELOPMENT_HANDOFF.md](DEVELOPMENT_HANDOFF.md) next, then [docs/REPOSITOR
 
 ## Layout
 
-- `crates/core` (`keymaster-core`): all geometry, no interface. `mesh` (triangles, welding, health), `bvh` (rays, inside tests), `cut` (splitting along a field), `cap` (filling cut faces), `joints` (placing, checking and building keys), `select` (limbs, painting, outlines), `shells` (which closed shells touch), `repair`, `solid` (booleans through `manifold-rust`, closing cuts again), `fit` (printers), `io` (STL, OBJ, 3MF, ZIP).
-- `crates/app` (`Keymaster.exe`): egui on wgpu, Direct3D 12 on Windows. `app` (state and actions), `panels` (everything around the 3D view), `viewport` (3D view, handles, mouse), `render` and `scene.wgsl`, `model` (background jobs), `theme`, `update`, `script`.
+- `crates/core` (`keymaster-core`): all geometry, no interface. `mesh` (triangles, welding, health), `bvh` (rays, inside tests), `cut` (splitting along a field), `cap` (filling cut faces), `joints` (placing, checking and building keys), `select` (limbs, painting, outlines), `parts` (finding arms, heads and tails by themselves), `shells` (which closed shells touch), `repair`, `solid` (booleans through `manifold-rust`, closing cuts again), `fit` (printers), `io` (STL, OBJ, 3MF, ZIP).
+- `crates/app` (`Keymaster.exe`): egui on wgpu, Direct3D 12 on Windows. `app` (state and actions), `panels` (everything around the 3D view), `viewport` (3D view, handles, mouse), `render` and `scene.wgsl`, `model` (background jobs), `natural` (the Part tool), `theme`, `update`, `script`.
 - `scripts/make_icon.py` draws the icon; `logo` in `panels.rs` draws the same mark. `scripts/third_party.py` writes `docs/THIRD_PARTY.md`; run it when `Cargo.lock` changes.
 - `index.html` and `CNAME`: the download page at keymaster.techsavage3d.com, served by GitHub Pages from the root of `main`.
 
@@ -21,6 +21,8 @@ cargo test -p keymaster
 cargo build --release -p keymaster
 cargo run --release -p keymaster-core --example sample -- dragon.stl 150 260
 cargo run --release -p keymaster-core --example speed
+cargo run --release -p keymaster-core --example parts -- model.stl   # parts found; PICTURES=<dir> draws them
+cargo run --release -p keymaster-core --example apart -- model.stl   # cuts all of them off and checks the pieces
 target/release/Keymaster dragon.stl --script steps.txt   # steps and screenshots, see script.rs
 scripts/check-root.sh
 ```
@@ -42,6 +44,8 @@ The app also builds and runs on Linux (with `xvfb-run` when there is no screen),
 A cut is a number at every vertex (a field): the seam is where it crosses zero, and `chosen` can limit it to one seam. `cut` splits the crossing triangles, links the new points into rings, and fills each ring once so both parts share exactly the same face. A plane gives a flat field; painted areas give a smoothed one (`seam_field`), whose face is lifted to follow the seam.
 
 Many models are dozens of closed shells pushed into each other. A flat cut at one spot takes every ring in that cross section (`rings_at`), and `Gather` then joins pieces that touch, firmest contact first, never across the cut. `Reach` says how shells the cut misses pick a side. Never hand them out by distance alone: that once gave a hand the robot's legs.
+
+`parts::Natural` finds what a click means. It fills the model with cells, follows lines from every tip to the thickest spot, and keeps the narrow places the model gets larger past. Each is squared up, mirrored where the model is symmetric, and tried with a real cut before it is offered. A change there needs the `parts` and `apart` examples on smooth and blocky models, by eye.
 
 `joints::place` finds the roomiest spots on each face, `check_all` measures the wall around each key, and `build` carves the keys with exact booleans. It also returns a `Seam` per face; parts carry these so `solid::rejoin` can close the cut. It fills key gaps before the parts meet, because booleans on two faces that agree only up to rounding go wrong.
 

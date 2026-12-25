@@ -25,6 +25,13 @@ pub struct Ring {
     edges: Vec<u32>,
 }
 
+impl Ring {
+    /// A triangle the ring runs over.
+    pub fn triangle(&self) -> usize {
+        self.tris[0] as usize
+    }
+}
+
 /// One cut face shared by two of the resulting pieces.
 #[derive(Clone, Debug)]
 pub struct CutFace {

@@ -7,7 +7,7 @@
 //! the finger, then the hand, then the whole arm.
 
 use crate::cap::Frame;
-use crate::cut::{plane_rings, rings_near};
+use crate::cut::{cut_shells, plane_field, plane_rings, rings, rings_near, CutError, Reach, Ring};
 use crate::mesh::{Aabb, TriMesh};
 use crate::select::Surface;
 use glam::{DVec2, DVec3, UVec3};
@@ -23,7 +23,7 @@ const REACH: f64 = 0.9;
 /// The same where one block of a model ends and the next begins.
 const STEP: f64 = 1.2;
 /// Least volume of a part, against a cube as wide as its joint.
-const STUB: f64 = 0.45;
+const STUB: f64 = 0.55;
 /// Least volume between two cuts, against a cube as wide as the smaller.
 const SLICE: f64 = 0.8;
 
@@ -423,6 +423,9 @@ impl Natural {
             if rings.iter().map(round).sum::<f64>() < g.area * cells.h * cells.h * 0.25 {
                 return None;
             }
+            if through_another(s, &rings_near(&s.m, &all, at, n, &[at]).into_iter().map(|i| &all[i]).collect::<Vec<_>>(), &f) {
+                return None;
+            }
             Some(Neck { spots, n, rings, clear: g.clear, share, width: g.area.sqrt() * cells.h, cells: part })
         };
         let finish = |r: &Rough| -> Option<Neck> {
@@ -496,7 +499,7 @@ impl Natural {
                 if both == 0.0 { false } else if spot { true } else { only.min(other) > slice * 0.1 || only + other < slice }
             };
             if !few.iter().any(clash) {
-                few.push(k);
+                few.extend(clean(s, k, cells.h));
             }
         }
         let mut necks = few;
@@ -551,6 +554,55 @@ impl Natural {
         let c = self.under(p, n);
         c.map_or(vec![], |c| (0..self.necks.len()).filter(|&i| self.necks[i].cells.has(c)).collect())
     }
+}
+
+/// Whether the cut also goes through something that only lies against what is cut, such as a
+/// hand on a hip: outlines that touch the largest one but lie beside it.
+fn through_another(s: &Surface, on: &[&Ring], f: &Frame) -> bool {
+    let flat: Vec<Vec<DVec2>> = on.iter().map(|r| r.p.iter().map(|q| f.to_2d(*q)).collect()).collect();
+    let area = |p: &[DVec2]| (0..p.len()).map(|i| p[i].perp_dot(p[(i + 1) % p.len()])).sum::<f64>().abs() / 2.0;
+    let Some(main) = (0..on.len()).max_by(|&a, &b| area(&flat[a]).total_cmp(&area(&flat[b]))) else { return false };
+    let label = &s.shells().label;
+    let shell = |r: &Ring| label[r.triangle()];
+    (0..on.len()).filter(|&i| i != main && area(&flat[i]) > area(&flat[main]) * 0.02).any(|i| {
+        let out = flat[i].iter().filter(|p| !crate::cap::inside(**p, &flat[main])).count();
+        if out * 20 < flat[i].len() * 11 {
+            return false;
+        }
+        let own = shell(on[i]);
+        if own == shell(on[main]) {
+            return true;
+        }
+        // A block that ends here is part of the joint. One that goes on both ways isn't.
+        let (lo, hi) = (0..s.m.t.len())
+            .filter(|&t| label[t] == own)
+            .flat_map(|t| s.m.tri(t))
+            .map(|p| (p - f.o).dot(f.n))
+            .fold((0.0, 0.0), |(lo, hi), d| (f64::min(lo, d), f64::max(hi, d)));
+        hi.min(-lo) > (hi - lo) * 0.15
+    })
+}
+
+/// Tries the cut for real: it must give two parts, each as large as it should be, and no
+/// crumbs. Where it doesn't, a place just beside it may.
+fn clean(s: &Surface, mut k: Neck, h: f64) -> Option<Neck> {
+    let spots = k.spots.clone();
+    for by in [0.0, 1.5, -1.5, 3.0, -3.0] {
+        k.spots = spots.iter().map(|p| p + k.n * (h * by)).collect();
+        let field = plane_field(&s.m, k.at(), k.n);
+        let all = rings(&s.m, &s.nb, &field);
+        let on = rings_near(&s.m, &all, k.at(), k.n, &k.spots);
+        match cut_shells(&s.m, &s.nb, s.shells(), &field, Some(&on), true, Reach::Here) {
+            Ok(p) if p.parts.len() == 2 && p.parts.iter().all(|m| m.volume() > s.m.volume() * k.share * 0.4) => {
+                k.rings = on.into_iter().map(|i| all[i].p.clone()).collect();
+                return Some(k);
+            }
+            // Nothing can be cut on an open surface, but the parts are still worth showing.
+            Err(CutError::OpenMesh) => return Some(k),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Lines through the middle of everything thick enough to see, each from a tip toward the

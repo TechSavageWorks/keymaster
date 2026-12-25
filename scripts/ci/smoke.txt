@@ -1,7 +1,9 @@
 # Every tool once, on a real build. Run by scripts/ci/smoke.ps1.
 frame
-tool limb
-limb 0 -200 104 0 1 0
+tool part
+part 0 -200 118 0 1 0
+bigger
+smaller
 inside 1
 section x
 shot dist/inside.png

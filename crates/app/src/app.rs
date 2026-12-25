@@ -1128,6 +1128,11 @@ impl eframe::App for App {
         }
     }
 
+    /// Scripts leave the person's settings alone.
+    fn persist_egui_memory(&self) -> bool {
+        self.script.is_none()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.dark = ui.visuals().dark_mode;
         self.poll();
