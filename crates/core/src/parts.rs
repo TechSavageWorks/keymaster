@@ -22,6 +22,10 @@ const CLEAR: f64 = 1.45;
 const REACH: f64 = 0.9;
 /// The same where one block of a model ends and the next begins.
 const STEP: f64 = 1.2;
+/// The same for a place that a symmetric model has on one side only.
+const ONE_SIDED: f64 = 2.0;
+/// Largest thing that is cut along with a neck because it runs beside it, against the neck.
+const BESIDE: f64 = 0.4;
 /// Least volume of a part, against a cube as wide as its joint.
 const STUB: f64 = 0.55;
 /// Least volume between two cuts, against a cube as wide as the smaller.
@@ -461,7 +465,8 @@ impl Natural {
                 settle(at, n, g)
             })
         };
-        let mut necks: Vec<Neck> = few.par_iter().filter_map(finish).collect();
+        // Where blocks meet, one side is enough: their maker put the joint there.
+        let mut necks: Vec<(Neck, bool)> = few.par_iter().filter_map(|r| Some((finish(r)?, r.least < CLEAR))).collect();
         // What is found on one side of a symmetric model is there on the other side too, and
         // what sits in the middle is cut straight.
         let mid = s.m.bounds().center();
@@ -477,17 +482,19 @@ impl Natural {
             };
             necks = necks
                 .into_par_iter()
-                .flat_map_iter(|k| {
+                .flat_map_iter(|(k, block)| {
                     let (at, n) = (k.at(), k.n);
                     if (at - mid)[axis].abs() < k.width * 0.25 && n[axis].abs() < 0.3 {
                         let (mut at, mut n) = (at, n);
                         // A hair off the middle, where many models have an edge.
                         at[axis] = mid[axis] + cells.h * 0.01;
                         n[axis] = 0.0;
-                        return [Some(exact(at, n.normalize()).unwrap_or(k)), None];
+                        return [Some((exact(at, n.normalize()).unwrap_or(k), block)), None];
                     }
                     let other = exact(turn(at - mid) + mid, turn(n));
-                    [Some(k), other]
+                    // A weak place on one side only is a chance shape, not a joint.
+                    let real = other.is_some() || block || k.clear >= ONE_SIDED;
+                    [real.then_some((k, block)), other.map(|k| (k, block))]
                 })
                 .flatten()
                 .collect();
@@ -495,9 +502,9 @@ impl Natural {
         // Straight across and clear comes first. Later ones that run through an earlier cut, or
         // leave only a slice between the two, are dropped.
         let good = |k: &Neck| (k.clear.min(8.0) * cells.depth_at(k.at()) / k.width * 100.0).round();
-        necks.sort_by(|a, b| good(b).total_cmp(&good(a)));
+        necks.sort_by(|a, b| good(&b.0).total_cmp(&good(&a.0)));
         let mut few: Vec<Neck> = Vec::new();
-        for k in necks {
+        for (k, _) in necks {
             let clash = |f: &Neck| {
                 let (both, only, other) = f.cells.compare(&k.cells);
                 // The weaker they are, the further apart two have to be.
@@ -1007,7 +1014,7 @@ fn part(c: &Cells, island: &[u32], islands: &[usize], at: DVec3, n: DVec3) -> Op
                                 }
                                 // Something smaller that runs along beside it is cut too.
                                 let m = Slab::new(c, p - n * (p - at).dot(n), n);
-                                if more.len() < 3 && m.count > 0 && (m.count as f64) < slab.count as f64 * 0.8 {
+                                if more.len() < 3 && m.count > 0 && (m.count as f64) < slab.count as f64 * BESIDE {
                                     more.push(m);
                                     continue;
                                 }

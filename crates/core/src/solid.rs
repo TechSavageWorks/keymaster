@@ -1,7 +1,7 @@
 //! Bridge to the boolean kernel (manifold-rust).
 
 use crate::bvh::Bvh;
-use crate::mesh::TriMesh;
+use crate::mesh::{Aabb, TriMesh};
 use glam::DVec3;
 use manifold_rust::manifold::Manifold;
 use manifold_rust::types::{BooleanEngine, Error, MeshGL64, OpType};
@@ -161,7 +161,45 @@ pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
 pub fn unite(m: &TriMesh) -> Result<TriMesh, String> {
     let k = to_kernel(m)?.rebuild_solid(manifold_rust::types::WindingRule::Positive);
     match k.status() {
-        Error::NoError if !k.is_empty() => Ok(from_kernel(&k)),
+        Error::NoError if !k.is_empty() => Ok(without_pockets(from_kernel(&k), m)),
         e => Err(format!("The shells could not be merged ({}).", e.to_str())),
     }
+}
+
+/// The largest pocket that is filled, against the solid round it. More than that is a room
+/// someone made.
+const POCKET: f64 = 0.03;
+
+/// Fills the small sealed pockets that melting shells together leaves where they don't quite
+/// meet, since resin can't get out of those, and drops flaps with no thickness. `was` is the
+/// solid before: hollows it already had belong to the model.
+pub fn without_pockets(m: TriMesh, was: &TriMesh) -> TriMesh {
+    let shells = |m: &TriMesh| {
+        let (label, n) = m.shells(&m.neighbors());
+        let mut all = vec![(0.0, Aabb::EMPTY); n];
+        for (t, &l) in m.t.iter().zip(&label) {
+            let [a, b, c] = t.map(|k| m.v[k as usize]);
+            let s = &mut all[l as usize];
+            s.0 += a.dot(b.cross(c)) / 6.0;
+            [a, b, c].into_iter().for_each(|p| s.1.add(p));
+        }
+        (label, all)
+    };
+    let (label, now) = shells(&m);
+    if now.len() < 2 {
+        return m;
+    }
+    let total = m.volume();
+    let least = total * 1e-7;
+    let hollows: Vec<Aabb> = shells(was).1.into_iter().filter(|s| s.0 < -least).map(|s| s.1).collect();
+    let drop: Vec<bool> = now
+        .iter()
+        .map(|(v, b)| v.abs() < least || *v < 0.0 && -v < total * POCKET && !hollows.iter().any(|h| h.overlaps(b)))
+        .collect();
+    if !drop.contains(&true) {
+        return m;
+    }
+    let rest = m.subset((0..m.t.len()).filter(|&i| !drop[label[i] as usize]));
+    // A shell that shares an edge with another can't always go by itself.
+    if rest.health().closed() { rest } else { m }
 }

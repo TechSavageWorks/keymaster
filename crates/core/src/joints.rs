@@ -518,6 +518,7 @@ pub fn build(p: &Pieces, joints: &[Joint], s: &Settings) -> Built {
         .into_par_iter()
         .map(|i| {
             let m = solid::combine(&p.parts[i], &add[i], &sub[i])?;
+            let m = if add[i].is_empty() && sub[i].is_empty() { m } else { solid::without_pockets(m, &p.parts[i]) };
             if m.health().closed() && m.volume() > 0.0 {
                 Ok(m)
             } else {

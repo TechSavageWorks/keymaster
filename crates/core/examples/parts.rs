@@ -1,8 +1,11 @@
 //! Lists the natural parts found in made-up models, or in files given as arguments, and
-//! draws them from two sides into `<name>.ppm` in the folder named by PICTURES.
+//! draws them from two sides into `<name>.ppm` in the folder named by PICTURES. With PROFILE set,
+//! also lists how large the cross section is on the way past each cut, from two widths before it
+//! to two after it, against the cut itself.
 #[path = "../tests/common/mod.rs"]
 mod common;
 use keymaster_core::glam::{DAffine3, DVec3};
+use keymaster_core::cut::{plane_rings, rings_near};
 use keymaster_core::{io, parts::Natural, repair::repair, select::Surface, TriMesh};
 use rayon::prelude::*;
 use std::time::Instant;
@@ -32,6 +35,22 @@ fn main() {
         println!("  worked out in {} ms", t.elapsed().as_millis());
         for k in n.all() {
             println!("  at {:.1}, facing {:.2}: takes {:.1}%, {:.1}x larger past it, {} rings", k.at(), k.n, k.share * 100.0, k.clear, k.rings.len());
+            if std::env::var("PROFILE").is_ok() {
+                let size = |by: f64| {
+                    let at = k.at() + k.n * by;
+                    let all = plane_rings(&s, at, k.n);
+                    rings_near(&s.m, &all, at, k.n, &[at])
+                        .into_iter()
+                        .map(|i| {
+                            let p = &all[i].p;
+                            (0..p.len()).map(|j| (p[j] - at).cross(p[(j + 1) % p.len()] - at)).sum::<DVec3>().dot(k.n).abs() / 2.0
+                        })
+                        .sum::<f64>()
+                };
+                let own = size(0.0);
+                let l: Vec<String> = (-8..=8).map(|i| format!("{:.2}", size(k.width * i as f64 * 0.25) / own)).collect();
+                println!("    {:.1} mm wide, {} spots: {}", k.width, k.spots.len(), l.join(" "));
+            }
         }
         if let Ok(to) = std::env::var("PICTURES") {
             draw(&s, &n, &format!("{to}/{name}.ppm"));

@@ -239,3 +239,37 @@ fn parts_that_do_not_touch_still_combine() {
     assert_solid(&m, "two in one");
     near(m.volume(), a.volume() + b.volume(), 1e-6, "volume");
 }
+
+/// A block of slabs that leaves a small room in the middle, 6 x 6 x 2.
+fn block_with_a_gap() -> TriMesh {
+    let v = DVec3::new;
+    let mut m = box_mesh(v(0., 0., 0.), v(30., 30., 20.));
+    for (a, b) in [
+        (v(0., 0., 22.), v(30., 30., 60.)),
+        (v(0., 0., 19.), v(12., 30., 23.)),
+        (v(18., 0., 18.), v(30., 30., 24.)),
+        (v(11., 0., 17.), v(19., 12., 25.)),
+        (v(10., 18., 17.5), v(20., 30., 24.5)),
+    ] {
+        m.append(&box_mesh(a, b));
+    }
+    m
+}
+
+#[test]
+fn gaps_between_blocks_do_not_trap_resin() {
+    let m = block_with_a_gap();
+    let gap = DVec3::new(15., 15., 21.);
+    let filled = |m: &TriMesh, what: &str| {
+        assert!(m.health().closed() && m.volume() > 0.0, "{what}: {:?}", m.health());
+        assert!(keymaster_core::bvh::Bvh::new(m).winding(m, gap) > 0, "{what} still has a gap inside");
+    };
+    let f = plane_field(&m, DVec3::new(0., 0., 40.), DVec3::Z);
+    let b = keyed(&m, &f, true, &Settings::default());
+    assert!(b.keyed);
+    let low = b.parts.iter().min_by(|a, b| a.bounds().min.z.total_cmp(&b.bounds().min.z)).unwrap();
+    filled(low, "the keyed part");
+    let u = solid::unite(&m).unwrap();
+    filled(&u, "the merged block");
+    assert!((u.volume() - 54000.0).abs() < 1.0, "{}", u.volume());
+}
