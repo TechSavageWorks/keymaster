@@ -4,6 +4,7 @@ use crate::model::Done;
 use crate::panels::VERSION;
 use eframe::egui::Context;
 use sha2::{Digest, Sha256};
+use std::time::Instant;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -190,15 +191,13 @@ fn olds(exe: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     std::iter::once(exe.with_extension("old")).chain((2..10).map(|i| exe.with_extension(format!("old{i}"))))
 }
 
-/// Renames a file, waiting up to two seconds while another program holds it. Virus scanners
+/// Renames a file, waiting until `until` while another program holds it. Virus scanners
 /// open a program right after it is written.
-fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut tries = 20;
+fn rename(from: &Path, to: &Path, until: Instant) -> std::io::Result<()> {
     loop {
         match std::fs::rename(from, to) {
             // Windows: sharing and lock violations.
-            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) && tries > 0 => {
-                tries -= 1;
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) && Instant::now() < until => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             r => return r,
@@ -216,10 +215,11 @@ fn swap(exe: &Path, data: &[u8]) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&staged);
         return Err(written.map_or_else(no, |_| "The update changed on disk, so it wasn't installed.".into()));
     }
+    let until = Instant::now() + std::time::Duration::from_secs(2);
     let mut moved = Err(std::io::ErrorKind::NotFound.into());
     for old in olds(exe) {
         let _ = std::fs::remove_file(&old);
-        moved = rename(exe, &old).map(|_| old);
+        moved = rename(exe, &old, until).map(|_| old);
         if moved.is_ok() {
             break;
         }
@@ -228,8 +228,8 @@ fn swap(exe: &Path, data: &[u8]) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&staged);
         no(e)
     })?;
-    if let Err(e) = rename(&staged, exe) {
-        let _ = rename(&old, exe);
+    if let Err(e) = rename(&staged, exe, until) {
+        let _ = rename(&old, exe, until);
         let _ = std::fs::remove_file(&staged);
         return Err(no(e));
     }
