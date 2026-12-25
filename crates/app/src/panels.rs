@@ -76,13 +76,15 @@ impl App {
                 self.remove(&ids);
             }
         }
-        for (k, t) in [(Key::Num1, Tool::Limb), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer)] {
+        for (k, t) in [(Key::Num1, Tool::Part), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer)] {
             if hit(Modifiers::NONE, k) {
                 self.use_tool(t);
             }
         }
         for (k, by) in [(Key::OpenBracket, 1.0 / 1.15), (Key::CloseBracket, 1.15)] {
-            if hit(Modifiers::NONE, k) {
+            if hit(Modifiers::NONE, k) && self.tool == Tool::Part {
+                self.resize_part(by > 1.0);
+            } else if hit(Modifiers::NONE, k) {
                 self.prefs.brush_size = (self.prefs.brush_size * by).clamp(0.2, 60.0);
             }
         }
@@ -140,7 +142,7 @@ impl App {
                         .width(132.0)
                         .selected_text(format_name(self.prefs.format))
                         .show_ui(ui, |ui| {
-                            for f in [Format::ThreeMf, Format::Stl, Format::Zip] {
+                            for f in [Format::ThreeMf, Format::Together, Format::Stl, Format::Zip] {
                                 ui.selectable_value(&mut self.prefs.format, f, format_name(f));
                             }
                         });
@@ -368,7 +370,7 @@ impl App {
                 ui.label(bold("Choose how to cut").size(15.0));
                 let w = (ui.available_width() - 16.0) / 3.0;
                 let rows = [
-                    [(Tool::Limb, icon::HAND_POINTING, "Limb", "Click an arm, neck or leg to cut straight across it  (1)"), (Tool::Plane, icon::SQUARE_SPLIT_VERTICAL, "Plane", "Place a flat cut with handles  (2)"), (Tool::Slice, icon::KNIFE, "Slice", "Draw a line across the view  (3)")],
+                    [(Tool::Part, icon::HAND_POINTING, "Part", "Click an arm, head or tail to cut off all of it  (1)"), (Tool::Plane, icon::SQUARE_SPLIT_VERTICAL, "Plane", "Place a flat cut with handles  (2)"), (Tool::Slice, icon::KNIFE, "Slice", "Draw a line across the view  (3)")],
                     [(Tool::Paint, icon::PAINT_BRUSH, "Paint", "Paint the area to cut off  (4)"), (Tool::Outline, icon::POLYGON, "Outline", "Click points around the area to cut off  (5)"), (Tool::Printer, icon::CUBE_FOCUS, "Printer", "Cut a big model to fit your printer  (6)")],
                 ];
                 for r in rows {
@@ -382,8 +384,8 @@ impl App {
                 }
                 ui.add_space(2.0);
                 match self.tool {
-                    Tool::Limb => {
-                        hint(ui, "Click a narrow spot such as a wrist, neck or ankle. Keymaster finds the straightest way across, and you can fine-tune it with the handles.");
+                    Tool::Part => {
+                        self.part_settings(ui);
                         self.plane_settings(ui);
                     }
                     Tool::Plane => {
@@ -408,6 +410,28 @@ impl App {
                 self.key_settings(ui);
                 ui.add_space(8.0);
             });
+        });
+    }
+
+    fn part_settings(&mut self, ui: &mut Ui) {
+        if segmented(ui, "whole", &mut self.prefs.whole, &[(true, "The whole part"), (false, "Right where I click")]) {
+            self.natural.choice = None;
+            self.plane = None;
+            self.only.clear();
+            self.preview();
+        }
+        if !self.prefs.whole {
+            return hint(ui, "Click a narrow spot such as a wrist. Keymaster cuts the straightest way across it.");
+        }
+        hint(ui, "Point at an arm, a head or a tail to see what comes off, then click. Fine-tune the cut with the handles.");
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 8.0) / 2.0;
+            for (bigger, i, l, tip) in [(false, icon::MINUS, "Smaller part", "Just the hand, not the whole arm  ( [ )"), (true, icon::PLUS, "Bigger part", "The whole arm, not just the hand  ( ] )")] {
+                let b = Button::new(format!("{i}  {l}")).min_size(vec2(w, 28.0));
+                if ui.add_enabled(self.can_resize_part(bigger), b).on_hover_text(tip).clicked() {
+                    self.resize_part(bigger);
+                }
+            }
         });
     }
 
@@ -454,13 +478,13 @@ impl App {
             }
         });
         if let Some((o2, n2)) = next {
-            if let Some(a) = &mut self.only {
+            for a in &mut self.only {
                 *a += o2 - o;
             }
             self.plane = Some((o2, n2));
             self.preview();
         }
-        let mut one = self.only.is_some();
+        let mut one = !self.only.is_empty();
         if segmented(ui, "rings", &mut one, &[(false, "Everything it crosses"), (true, "One spot only")]) {
             self.only = if one {
                 // The ring nearest the plane's own center.
@@ -468,8 +492,10 @@ impl App {
                     Some(Ok(r)) => r.plan.rings.iter().filter_map(|r| r.first().copied()).min_by(|a, b| a.distance(o).total_cmp(&b.distance(o))),
                     _ => Some(o),
                 }
+                .into_iter()
+                .collect()
             } else {
-                None
+                vec![]
             };
             self.preview();
         }
@@ -480,7 +506,7 @@ impl App {
         segmented(ui, "brush", &mut self.prefs.brush, &[(BrushKind::Surface, "Surface"), (BrushKind::Ball, "Through"), (BrushKind::Fill, "Fill")]);
         match self.prefs.brush {
             BrushKind::Fill => {
-                hint(ui, "One click paints up to the nearest creases.");
+                hint(ui, "One click paints up to the nearest creases. To cut off a whole arm or head, use Part.");
                 ui.horizontal(|ui| {
                     ui.label("Stop at folds over");
                     slider(ui, &mut self.prefs.crease, 5.0..=90.0, "°");
@@ -541,7 +567,7 @@ impl App {
             for (i, p) in PRINTERS.iter().enumerate() {
                 if ui.selectable_value(&mut self.prefs.printer, i, p.name).clicked() {
                     self.prefs.bed = p.bed;
-                    self.prefs.gap = if p.resin { 0.1 } else { 0.15 };
+                    self.prefs.suit(p.resin);
                     changed = true;
                 }
             }
@@ -575,8 +601,13 @@ impl App {
             ui.label(bold("Keys").size(15.0));
             ui.label(RichText::new("hold the parts in line").small().color(theme::of(ui).muted));
         });
+        let mut resin = self.prefs.resin;
+        let mut c = segmented(ui, "material", &mut resin, &[(true, "For resin"), (false, "For filament")]);
+        if c {
+            self.prefs.suit(resin);
+        }
         let names: Vec<(u8, &str)> = KINDS.iter().enumerate().map(|(i, k)| (i as u8, k.1)).collect();
-        let mut c = segmented(ui, "kind", &mut self.prefs.kind, &names);
+        c |= segmented(ui, "kind", &mut self.prefs.kind, &names);
         let kind = KINDS[self.prefs.kind as usize % KINDS.len()].0;
         match kind {
             Kind::None => {
@@ -668,7 +699,9 @@ impl App {
                     let faces = p.pieces.faces.len();
                     let bare = (0..faces).filter(|&f| !p.joints.iter().any(|j| j.face == f && j.problem.is_none())).count();
                     let n = p.pieces.parts.len();
-                    if let Some(w) = p.joints.iter().find_map(|j| j.problem) {
+                    if let Some(t) = p.thin {
+                        (format!("This only peels off a skin about {t:.1} mm thick. Paint all the way round, or take the whole part."), pal.bad)
+                    } else if let Some(w) = p.joints.iter().find_map(|j| j.problem) {
                         (format!("{bad} {} won't be made: {}.", if bad == 1 { "key" } else { "keys" }, w.to_lowercase()), pal.bad)
                     } else if faces == 0 {
                         (format!("{n} parts. They come apart between their own pieces, so there is no cut face for keys."), pal.muted)
@@ -684,7 +717,9 @@ impl App {
                 }
                 None => (
                     match self.tool {
-                        Tool::Limb => "Click a limb to place the cut.",
+                        Tool::Part if self.finding_parts() => "Finding the parts of this model…",
+                        Tool::Part if self.prefs.whole => "Point at a part and click it.",
+                        Tool::Part => "Click a narrow spot to cut across it.",
                         Tool::Paint => "Paint the area to cut off.",
                         Tool::Outline => "Click around the area to cut off.",
                         Tool::Slice => "Draw a line across the model.",
@@ -701,6 +736,17 @@ impl App {
             ui.set_min_size(two);
             ui.add(Label::new(RichText::new(text).color(col).size(13.0)).wrap());
         });
+        let skin = match &self.ready {
+            Some(Ok(r)) => r.plan.thin.is_some(),
+            Some(Err(_)) => self.paint.as_ref().is_some_and(|p| p.any()),
+            None => false,
+        };
+        if skin && self.tool.painting() && !self.checking() && self.busy.is_none() {
+            let b = Button::new(format!("{}  Take the whole part instead", icon::HAND_POINTING));
+            if ui.add_sized(vec2(ui.available_width(), 30.0), b).clicked() {
+                self.whole_part_instead();
+            }
+        }
         if primary(ui, icon::SCISSORS, "Cut", self.can_cut()).on_hover_text("Enter").clicked() {
             self.cut();
         }
@@ -837,7 +883,7 @@ impl App {
                     ui.label(bold("How it works").size(18.0));
                     for (n, t) in [
                         ("1", "Open a model. Holes and inside-out surfaces are repaired for you."),
-                        ("2", "Choose how to cut. Limb is the quickest: click a wrist, neck or ankle."),
+                        ("2", "Choose how to cut. Part is the quickest: point at an arm or a head and click it."),
                         ("3", "Look at the keys. They are sized to fit, and red ones won't be made."),
                         ("4", "Press Cut, repeat for other parts, then Export parts."),
                         ("5", "Cut too much? Ctrl+click the parts that belong together, then Combine into one."),
@@ -860,7 +906,7 @@ impl App {
                             ("1 to 6", "Choose a cutting tool"),
                             ("Enter", "Cut"),
                             ("Ctrl+click, Ctrl+J", "Choose more parts, combine them"),
-                            ("[ and ]", "Smaller or larger brush"),
+                            ("[ and ]", "Smaller or bigger part, or brush"),
                             ("Shift while painting", "Erase"),
                             ("Ctrl+Z, Ctrl+Y", "Undo, redo"),
                             ("Ctrl+O, Ctrl+S", "Open, export"),
@@ -1067,7 +1113,8 @@ fn main_button(ui: &mut Ui, t: &str) -> bool {
 
 fn format_name(f: Format) -> &'static str {
     match f {
-        Format::ThreeMf => "One 3MF file",
+        Format::ThreeMf => "3MF, ready to slice",
+        Format::Together => "3MF, put together",
         Format::Stl => "STL files",
         Format::Zip => "STLs in a ZIP",
     }

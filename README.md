@@ -26,7 +26,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 <table>
   <tr>
-    <td width="33%" valign="top"><h3>👆 Click a limb</h3>Click a wrist, neck or ankle and Keymaster finds the straightest way across.</td>
+    <td width="33%" valign="top"><h3>👆 Click a part</h3>Point at an arm, a head or a tail to see what comes off, then click to cut all of it.</td>
     <td width="33%" valign="top"><h3>🖌️ Paint or outline</h3>Mark any area and cut along the seam you drew, curved or flat.</td>
     <td width="33%" valign="top"><h3>🔑 Keys that fit</h3>Pegs, dowels and magnet pockets, placed and sized for each cut face.</td>
   </tr>
@@ -39,13 +39,14 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 ### Cutting
 
-- **Limb:** click a narrow spot. The cut goes straight across that limb and leaves the rest alone.
+- **Part:** Keymaster finds where the model naturally comes apart, on smooth sculpts and blocky robots alike. Point to see the part in color, click to take it, and press **Smaller part** or **Bigger part** to go from hand to forearm to arm. **Right where I click** cuts straight across that spot instead.
 - **Plane:** slide and tilt a flat cut with handles or exact numbers, through **Everything it crosses** or **One spot only**.
 - **Slice:** draw a line across the view, like a knife seen edge on.
 - **Paint:** brush the area to cut off, on the surface, right through the model, or filled up to the nearest creases.
 - **Outline:** click points around an area. The line can follow creases and folds.
 - **Printer:** pick your printer or type its size, and get the fewest cuts that fit. Tiny tips stay on their neighbor where there is room.
 - **Made of many blocks? No problem:** a cut goes through every overlapping piece at that spot, and the rest stays with what it is attached to.
+- **No peeled-off skins:** when a painted patch is only a skin, Keymaster says so and offers the whole part.
 - **Put parts back together:** choose the parts that belong together and press **Combine into one**. The cut and its keys close again.
 - **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves the parts away from each other.
 - **See through:** turns the parts to glass so the keys inside them show, before and after the cut.
@@ -53,6 +54,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 ### Keys
 
+- **For resin or filament:** one press sets the gap, the walls and the smallest key that prints well.
 - **Three kinds:** pegs that are part of one side, loose dowels for both sides, or round pockets for magnets.
 - **Six shapes:** square, round, hexagon, D-shape, slot and cross. All but round also stop parts from turning.
 - **Sized to fit:** each key shrinks from the largest size you allow until it fits with a sturdy wall around it.
@@ -61,9 +63,16 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 ### Files
 
 - **Opens** STL, OBJ and 3MF, several at once if you like.
-- **Exports** one 3MF with every part, separate STL files, or STLs in a ZIP.
+- **Exports** one 3MF with the parts side by side, ready to slice, or put together as in the model. Or separate STL files, loose or in a ZIP.
 
 ## Screenshots
+
+<details>
+<summary>Pointing at a part before cutting it off</summary>
+
+<img src="docs/images/part.png" alt="The sample dragon with one whole wing in amber under the pointer and a white line where it would be cut">
+
+</details>
 
 <details>
 <summary>Cross section through the neck and its peg</summary>
@@ -89,7 +98,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 <details>
 <summary>Painting an area to cut off</summary>
 
-<img src="docs/images/paint.png" alt="The sample dragon's head painted amber with the round brush">
+<img src="docs/images/paint.png" alt="The sample dragon's face painted with the round brush, with a warning that this only peels off a thin skin and a button to take the whole part instead">
 
 </details>
 
@@ -133,14 +142,14 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 1. Download `Keymaster.exe` and run it.
 2. Drop an STL, OBJ or 3MF file on the window, or press **Open model**.
-3. Choose **Limb** and click a wrist, neck or ankle.
-4. Check the key, then press **Cut**.
+3. With **Part** chosen, point at an arm, a head or a tail and click it.
+4. Choose **For resin** or **For filament**, check the key, then press **Cut**.
 5. Repeat for other parts, and press **Export parts**.
 
 ## How to use
 
 - **Cut a part again:** click it, or pick it in the **Parts** list, and cut as before.
-- **Make parts easier to push together:** raise **Gap**. The default is 0.15 mm on each side; resin printers can go lower.
+- **Make parts easier to push together:** raise **Gap**. **For resin** starts at 0.1 mm on each side and **For filament** at 0.2 mm.
 - **Resize or turn a part:** use **Scale** and **Turn 90°** under **Selected part**.
 - **Combine parts:** hold Ctrl and click the parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
 - **Take off a whole block of a model:** choose **Paint**, then **Fill** or the brush, and cover the block completely. It comes off in one piece, without a cut face or keys.
@@ -156,7 +165,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 | 1 to 6 | Choose a cutting tool |
 | Enter | Cut |
 | Ctrl+click, Ctrl+J | Choose more parts, combine them |
-| [ and ] | Smaller or larger brush |
+| [ and ] | Smaller or bigger part, or brush |
 | Shift while painting | Erase |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+O, Ctrl+S | Open, export |
@@ -175,6 +184,7 @@ Keymaster looks for a new release on GitHub when it starts and while it is open.
 ## Troubleshooting
 
 - **"No key fits here":** the cut face is small. Lower **Largest**, lower **Thinnest wall** under **More key settings**, or move the cut.
+- **Pointing at a part colors nothing:** Keymaster is still finding the parts, or the spot belongs to the body. A model of a million triangles can take half a minute on a slow computer. Choose **Right where I click**, or place a **Plane** cut.
 - **A cut goes through more than you wanted:** choose **One spot only**.
 - **A cut made too many parts:** Ctrl+click the ones that belong together and press **Combine into one**.
 - **"Keymaster could not start":** update your graphics driver.

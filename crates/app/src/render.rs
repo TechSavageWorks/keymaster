@@ -45,6 +45,7 @@ struct ItemData {
     color: [f32; 4],
     paint: [f32; 4],
     look: [f32; 4],
+    until: [f32; 4],
 }
 
 #[repr(C)]
@@ -90,6 +91,8 @@ pub struct Item<'a> {
     /// How strongly the whole mesh takes the highlight color, 0 to 1.
     pub glow: f32,
     pub kind: ItemKind,
+    /// Color painted triangles only up to this plane: its normal, toward the color, and distance.
+    pub until: Option<(DVec3, f64)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -383,11 +386,12 @@ impl Renderer {
             mid: [v.mid.0.x as f32, v.mid.0.y as f32, v.mid.0.z as f32, v.mid.1 as f32],
         }));
         let mut raw = vec![0u8; self.stride as usize * (items.len() + 1)];
-        let data = std::iter::once(ItemData { move_by: [0.0; 4], color: v.sky[0], paint: v.sky[1], look: [0.0; 4] })
+        let data = std::iter::once(ItemData { move_by: [0.0; 4], color: v.sky[0], paint: v.sky[1], look: [0.0; 4], until: [0.0; 4] })
             .chain(items.iter().map(|i| ItemData {
                 move_by: ext(i.offset),
                 color: i.color,
                 paint: i.paint,
+                until: i.until.map_or([0.0, 0.0, 0.0, -1.0], |(n, d)| [n.x as f32, n.y as f32, n.z as f32, d as f32]),
                 look: match i.kind {
                     ItemKind::Part => [i.glow, 0.0, 1.0, 1.0 - v.sky[0][1]],
                     // A key shares its skin with the part it belongs to; this puts it in front.

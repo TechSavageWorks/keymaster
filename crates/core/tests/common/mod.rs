@@ -1,7 +1,8 @@
 //! Made-up shapes with the features real sculpts have.
 #![allow(dead_code)]
-use keymaster_core::glam::DVec3;
+use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::mesh::{box_mesh, TriMesh};
+use keymaster_core::solid;
 
 pub fn cube(s: f64) -> TriMesh {
     box_mesh(DVec3::splat(-s / 2.0), DVec3::splat(s / 2.0))
@@ -125,4 +126,41 @@ pub fn robot_block(name: &str) -> DVec3 {
     let i = ROBOT.iter().position(|n| *n == name).unwrap();
     let m = robot();
     m.v[i * 8..i * 8 + 8].iter().sum::<DVec3>() / 8.0
+}
+
+/// A squat robot in one piece, the way models for printing are often shared: blocks merged
+/// into a single shell, legs spread, thighs sunk into wide boots and up under a skirt.
+pub fn trooper() -> TriMesh {
+    let v = DVec3::new;
+    let b = |c: [f64; 3], s: [f64; 3], turn: f64| {
+        let (c, s) = (DVec3::from(c), DVec3::from(s) / 2.0);
+        box_mesh(-s, s).transformed(&(DAffine3::from_translation(c) * DAffine3::from_rotation_y(turn.to_radians())))
+    };
+    // A box that gets wider toward the bottom.
+    let boot = |x: f64, turn: f64| {
+        let mut m = box_mesh(v(-6., -7., 0.), v(6., 7., 34.));
+        m.v.iter_mut().filter(|p| p.z < 1.0).for_each(|p| *p *= DVec3::new(1.6, 1.7, 1.0));
+        m.transformed(&(DAffine3::from_translation(v(x, 0., 0.)) * DAffine3::from_rotation_y(f64::to_radians(turn))))
+    };
+    let mut list = vec![
+        b([0., 0., 98.], [38., 24., 28.], 0.),  // chest
+        b([0., 0., 80.], [22., 16., 14.], 0.),  // waist
+        b([0., 0., 72.], [34., 20., 9.], 0.),   // skirt
+        b([0., 0., 114.], [14., 14., 8.], 0.),  // neck
+        ball(v(0., 0., 130.), 15., 24),         // helmet
+    ];
+    for k in [-1.0, 1.0] {
+        list.extend([
+            b([k * 12.0, 0., 50.], [9., 10., 50.], -k * 14.0), // thigh
+            boot(k * 20.0, -k * 9.0),
+            tube(&[(v(k * 21., -2., 14.), 6.), (v(k * 34., -2., 14.), 6.)], 40), // wheel
+            b([k * 26.5, 0., 102.], [17., 16., 17.], 0.), // shoulder
+            b([k * 29., 0., 90.], [7., 7., 14.], -k * 8.0), // elbow
+            b([k * 31., 0., 74.], [13., 13., 26.], -k * 8.0), // forearm
+            b([k * 33., 0., 58.], [7., 8., 14.], -k * 8.0), // hand
+            tube(&[(v(k * 15., 0., 130.), 5.), (v(k * 18., 0., 130.), 5.)], 32), // ear
+            b([k * 17., 0., 140.], [2.5, 2.5, 30.], 0.), // antenna
+        ]);
+    }
+    solid::combine(&list.remove(0), &list, &[]).unwrap()
 }

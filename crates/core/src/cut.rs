@@ -25,6 +25,13 @@ pub struct Ring {
     edges: Vec<u32>,
 }
 
+impl Ring {
+    /// A triangle the ring runs over.
+    pub fn triangle(&self) -> usize {
+        self.tris[0] as usize
+    }
+}
+
 /// One cut face shared by two of the resulting pieces.
 #[derive(Clone, Debug)]
 pub struct CutFace {
@@ -165,6 +172,14 @@ pub fn nearest_ring(rings: &[Ring], p: DVec3) -> Option<usize> {
 /// The rings to cut for a flat cut at one spot: the whole cross section nearest to `p`.
 pub fn rings_at(m: &TriMesh, rings: &[Ring], o: DVec3, n: DVec3, p: DVec3) -> Vec<usize> {
     nearest_ring(rings, p).map_or(vec![], |r| section(rings, &Frame::new(o, n), r, tolerance(&m.bounds())))
+}
+
+/// The same for several spots on one plane, such as a neck and the cord behind it.
+pub fn rings_near(m: &TriMesh, rings: &[Ring], o: DVec3, n: DVec3, spots: &[DVec3]) -> Vec<usize> {
+    let mut on: Vec<usize> = spots.iter().flat_map(|p| rings_at(m, rings, o, n, *p)).collect();
+    on.sort_unstable();
+    on.dedup();
+    on
 }
 
 /// Ring `from` and all rings of a flat cut it touches, overlaps or lies in, and so on: the

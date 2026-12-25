@@ -308,7 +308,7 @@ impl Surface {
     }
 
     /// Length round the outside of everything a plane crosses at `p`.
-    fn girth(&self, p: DVec3, n: DVec3) -> Option<f64> {
+    pub fn girth(&self, p: DVec3, n: DVec3) -> Option<f64> {
         let rings = plane_rings(self, p, n);
         let f = Frame::new(p, n);
         let on: Vec<&Ring> = section(&rings, &f, nearest_ring(&rings, p)?, tolerance(&self.m.bounds()))
@@ -318,11 +318,15 @@ impl Surface {
         if let [r] = on[..] {
             return Some(r.length);
         }
-        let flat: Vec<Vec<DVec2>> = on.iter().map(|r| r.p.iter().map(|q| f.to_2d(*q)).collect()).collect();
+        // A few hundred points say as much about a ring here as ten thousand.
+        let flat: Vec<Vec<DVec2>> =
+            on.iter().map(|r| r.p.iter().step_by(r.p.len() / 200 + 1).map(|q| f.to_2d(*q)).collect()).collect();
         // Stretches of one ring that run inside another don't show from outside.
         let mut sum = 0.0;
         for (i, l) in flat.iter().enumerate() {
             let piece = on[i].length / 160.0;
+            let thin: f64 = (0..l.len()).map(|k| l[k].distance(l[(k + 1) % l.len()])).sum();
+            let scale = if thin > 0.0 { on[i].length / thin } else { 1.0 };
             for k in 0..l.len() {
                 let (a, b) = (l[k], l[(k + 1) % l.len()]);
                 let len = a.distance(b);
@@ -330,7 +334,7 @@ impl Surface {
                 for j in 0..parts as usize {
                     let q = a.lerp(b, (j as f64 + 0.5) / parts);
                     if !flat.iter().enumerate().any(|(o, l)| o != i && cap::inside(q, l)) {
-                        sum += len / parts;
+                        sum += len / parts * scale;
                     }
                 }
             }

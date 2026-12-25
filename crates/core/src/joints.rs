@@ -37,6 +37,8 @@ pub struct Settings {
     /// Width of a key; `None` fits it to each face, no larger than `largest`.
     pub size: Option<f64>,
     pub largest: f64,
+    /// Narrowest key worth making: thinner ones snap or don't print.
+    pub smallest: f64,
     /// Length as a multiple of the width.
     pub length_ratio: f64,
     /// Gap on every side.
@@ -59,6 +61,7 @@ impl Default for Settings {
             count: None,
             size: None,
             largest: 10.0,
+            smallest: 1.0,
             length_ratio: 1.2,
             gap: 0.15,
             taper: 10.0,
@@ -69,6 +72,19 @@ impl Default for Settings {
         }
     }
 }
+
+/// What suits one way of printing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Material {
+    pub gap: f64,
+    pub wall: f64,
+    pub smallest: f64,
+}
+
+/// Resin holds fine detail, so gaps and keys can be small.
+pub const RESIN: Material = Material { gap: 0.1, wall: 1.0, smallest: 1.5 };
+/// For the usual 0.4 mm nozzle: walls three lines wide, and pegs that don't snap between layers.
+pub const FILAMENT: Material = Material { gap: 0.2, wall: 1.2, smallest: 2.0 };
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Joint {
@@ -82,7 +98,6 @@ pub struct Joint {
     pub problem: Option<&'static str>,
 }
 
-const SMALLEST: f64 = 1.0;
 const ROOT: f64 = 0.6;
 
 /// Outline of a key, `grow` wider on every side. The number of points depends only on the shape.
@@ -282,7 +297,7 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
             let top = s.largest.min(widest * 1.1 / unit.max(0.5) * 0.75);
             let mut w = top;
             let mut l = Vec::new();
-            while w >= SMALLEST {
+            while w >= s.smallest {
                 l.push(w);
                 w *= 0.85;
             }
@@ -391,7 +406,7 @@ pub fn at_spot(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], face: usize, at: D
         let length = length_for(s, w);
         let problem = room.check(s, at, w, length, &near);
         let fixed = s.kind == Kind::Magnet || s.size.is_some();
-        if problem.is_none() || fixed || w * 0.85 < SMALLEST {
+        if problem.is_none() || fixed || w * 0.85 < s.smallest {
             return Joint { face, at, angle, width: w, length, problem };
         }
         w *= 0.85;

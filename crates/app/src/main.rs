@@ -4,6 +4,7 @@
 mod app;
 mod camera;
 mod model;
+mod natural;
 mod panels;
 mod render;
 mod script;

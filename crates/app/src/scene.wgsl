@@ -16,6 +16,8 @@ struct Item {
     paint: vec4<f32>,
     // Emphasis, step toward the eye, hatched when cut, darkness behind.
     look: vec4<f32>,
+    // Painted triangles are colored only beyond this plane.
+    until: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var<uniform> item: Item;
@@ -47,7 +49,7 @@ fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     let back = normalize(cross(frame.right.xyz, frame.up.xyz));
     let key = normalize(frame.right.xyz * -0.45 + frame.up.xyz * 0.65 + back * 0.75);
     let fill = normalize(frame.right.xyz * 0.8 + frame.up.xyz * -0.1 + back * 0.5);
-    var c = mix(item.color.rgb, item.paint.rgb, i.paint * item.paint.a);
+    var c = mix(item.color.rgb, item.paint.rgb, i.paint * item.paint.a * step(item.until.w, dot(i.world, item.until.xyz)));
     if (!front) { c = mix(c, vec3(0.55, 0.16, 0.12), 0.6); }
     let sky = 0.5 + 0.5 * n.z;
     let wrap = max(dot(n, key) * 0.8 + 0.2, 0.0);

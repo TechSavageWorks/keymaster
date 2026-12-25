@@ -1,0 +1,114 @@
+mod common;
+use common::*;
+use keymaster_core::cut::*;
+use keymaster_core::glam::DVec3;
+use keymaster_core::io::{parse, write_3mf_apart};
+use keymaster_core::joints::{self, Settings, FILAMENT, RESIN};
+use keymaster_core::mesh::Aabb;
+use keymaster_core::parts::Natural;
+use keymaster_core::repair::repair;
+use keymaster_core::select::Surface;
+use keymaster_core::TriMesh;
+
+fn natural(m: TriMesh) -> (Surface, Natural) {
+    let s = Surface::new(repair(m).0);
+    let n = Natural::new(&s);
+    (s, n)
+}
+
+/// What clicking on the model from the front takes off, smallest first.
+fn click(s: &Surface, n: &Natural, x: f64, z: f64) -> Vec<usize> {
+    let h = s.pick(DVec3::new(x, -500.0, z), DVec3::Y).expect("the click hits the model");
+    n.at(h.p, s.m.normal(h.tri))
+}
+
+#[test]
+fn a_click_takes_the_whole_part() {
+    let (s, n) = natural(trooper());
+    let cut = |x: f64, z: f64, i: usize| &n.all()[click(&s, &n, x, z)[i]];
+    let all = |x: f64, z: f64| click(&s, &n, x, z).len();
+    assert_eq!(all(0.0, 98.0), 0, "the chest is the body");
+    let head = cut(0.0, 130.0, 0);
+    assert!((100.0..122.0).contains(&head.at().z) && head.n.z > 0.99, "the head comes off at the neck, level");
+    let arm = cut(31.0, 74.0, 0);
+    assert!((80.0..95.0).contains(&arm.at().z), "the forearm comes off below the shoulder: {}", arm.at());
+    assert!(all(31.0, 74.0) > 1, "and the shoulder with it, one step up");
+    // Left and right match.
+    for k in n.all().iter().filter(|k| k.at().x.abs() > 3.0) {
+        let other = n.all().iter().any(|o| (o.at() * DVec3::new(-1.0, 1.0, 1.0)).distance(k.at()) < 2.0);
+        assert!(other, "nothing like {} on the other side", k.at());
+    }
+}
+
+#[test]
+fn smooth_shapes_come_apart_at_the_neck() {
+    let mut m = ball(DVec3::ZERO, 30.0, 40);
+    m.append(&tube(&[(DVec3::Z * 20.0, 8.0), (DVec3::Z * 50.0, 8.0)], 32));
+    m.append(&ball(DVec3::Z * 60.0, 18.0, 40));
+    let (s, n) = natural(m);
+    let on = click(&s, &n, 0.0, 65.0);
+    assert!(!on.is_empty(), "the head is found");
+    let k = &n.all()[on[0]];
+    assert!((28.0..46.0).contains(&k.at().z) && k.n.z > 0.97, "{} {}", k.at(), k.n);
+    assert!(click(&s, &n, 0.0, 0.0).is_empty(), "the body stays");
+}
+
+/// Nothing to take off a plain ball or box.
+#[test]
+fn plain_shapes_have_no_parts() {
+    for m in [ball(DVec3::ZERO, 30.0, 40), cube(40.0)] {
+        assert!(natural(m).1.all().is_empty());
+    }
+}
+
+/// Takes models apart at every part found, one after the other, for resin and for filament.
+#[test]
+fn every_part_can_be_printed() {
+    for kind in [RESIN, FILAMENT] {
+        let k = Settings { gap: kind.gap, wall: kind.wall, smallest: kind.smallest, ..Settings::default() };
+        for (name, m) in [("robot", robot()), ("trooper", trooper()), ("figure", figure())] {
+            let (s, n) = natural(m);
+            assert!(n.all().len() > 5, "{name}: {} parts", n.all().len());
+            let mut pieces = vec![s];
+            let mut keys = 0;
+            for c in n.all() {
+                let at = pieces.iter().position(|p| p.tree.winding(&p.m, c.at()) > 0).expect("the place is still there");
+                let s = pieces.swap_remove(at);
+                let f = plane_field(&s.m, c.at(), c.n);
+                let on = rings_near(&s.m, &rings(&s.m, &s.nb, &f), c.at(), c.n, &c.spots);
+                let p = cut_shells(&s.m, &s.nb, s.shells(), &f, Some(&on), true, Reach::Here).unwrap();
+                near(p.parts.iter().map(|m| m.volume()).sum(), s.m.volume(), s.m.volume() * 1e-6, "volume kept");
+                let j = joints::place(&s.m, &s.tree, &p.faces, &k);
+                for j in j.iter().filter(|j| j.problem.is_none()) {
+                    assert!(j.width >= kind.smallest - 1e-9, "{name}: a key of {} mm", j.width);
+                    keys += 1;
+                }
+                for m in joints::build(&p, &j, &k).parts {
+                    assert_solid(&m, name);
+                    let b = m.bounds().size();
+                    assert!(b.min_element() > 0.3, "{name}: a crumb of {b} at {}", c.at());
+                    pieces.push(Surface::new(m));
+                }
+            }
+            assert!(keys >= n.all().len() / 4, "{name}: only {keys} keys");
+        }
+    }
+}
+
+#[test]
+fn files_for_the_slicer_have_the_parts_side_by_side() {
+    let list: Vec<TriMesh> = (0..7).map(|i| ball(DVec3::new(i as f64, 3.0, 40.0), 4.0 + i as f64, 12)).collect();
+    let named: Vec<(String, &TriMesh)> = list.iter().enumerate().map(|(i, m)| (format!("part {i}"), m)).collect();
+    let mut w = std::io::Cursor::new(Vec::new());
+    write_3mf_apart(&mut w, &named).unwrap();
+    let got = parse(&w.into_inner(), "3mf", "x").unwrap();
+    let boxes: Vec<Aabb> = got.iter().map(|l| l.mesh.bounds()).collect();
+    assert_eq!(boxes.len(), 7);
+    for (i, a) in boxes.iter().enumerate() {
+        near(a.min.z, 0.0, 1e-3, "on the floor");
+        for b in &boxes[..i] {
+            let gap = (a.min - b.max).max(b.min - a.max).truncate().max_element();
+            assert!(gap > 4.9, "{gap} mm between two parts");
+        }
+    }
+}

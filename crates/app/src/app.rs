@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Tool {
+    Part,
     Plane,
-    Limb,
     Slice,
     Paint,
     Outline,
@@ -30,7 +30,7 @@ pub enum Tool {
 impl Tool {
     /// Tools that end in a flat cut placed with the plane handles.
     pub fn planar(self) -> bool {
-        matches!(self, Tool::Plane | Tool::Limb | Tool::Slice)
+        matches!(self, Tool::Plane | Tool::Part | Tool::Slice)
     }
     pub fn painting(self) -> bool {
         matches!(self, Tool::Paint | Tool::Outline)
@@ -49,6 +49,10 @@ pub enum BrushKind {
 #[serde(default)]
 pub struct Prefs {
     pub theme: u8,
+    /// The Part tool takes whole parts rather than cutting right at the click.
+    pub whole: bool,
+    /// Printing with resin rather than filament.
+    pub resin: bool,
     pub kind: u8,
     pub shape: u8,
     pub count: usize,
@@ -82,6 +86,8 @@ impl Default for Prefs {
         let k = Settings::default();
         Prefs {
             theme: 0,
+            whole: true,
+            resin: true,
             kind: 0,
             shape: 0,
             count: 0,
@@ -89,9 +95,9 @@ impl Default for Prefs {
             largest: k.largest,
             size: 5.0,
             length: k.length_ratio,
-            gap: k.gap,
+            gap: joints::RESIN.gap,
             taper: k.taper,
-            wall: k.wall,
+            wall: joints::RESIN.wall,
             magnet_width: k.magnet_width,
             magnet_height: k.magnet_height,
             brush: BrushKind::Surface,
@@ -124,6 +130,14 @@ pub const SHAPES: [(Shape, &str); 6] = [
 ];
 
 impl Prefs {
+    pub fn material(&self) -> joints::Material {
+        if self.resin { joints::RESIN } else { joints::FILAMENT }
+    }
+    /// Gaps and walls that suit the way of printing.
+    pub fn suit(&mut self, resin: bool) {
+        self.resin = resin;
+        (self.gap, self.wall) = (self.material().gap, self.material().wall);
+    }
     pub fn settings(&self, swap: bool) -> Settings {
         Settings {
             kind: KINDS[self.kind as usize % KINDS.len()].0,
@@ -131,6 +145,7 @@ impl Prefs {
             count: (self.count > 0).then_some(self.count),
             size: (!self.auto_size).then_some(self.size),
             largest: self.largest,
+            smallest: self.material().smallest,
             length_ratio: self.length,
             gap: self.gap,
             taper: self.taper,
@@ -224,7 +239,9 @@ pub struct App {
     pub swap: bool,
     /// The cut plane, once placed.
     pub plane: Option<(DVec3, DVec3)>,
-    pub only: Option<DVec3>,
+    /// Cut only at these spots on it. Empty cuts everything the plane crosses.
+    pub only: Vec<DVec3>,
+    pub natural: crate::natural::Parts,
     pub paint: Option<Paint>,
     /// Cuts for the printer tool, along each axis.
     pub grid: [usize; 3],
@@ -250,6 +267,8 @@ pub struct App {
     pub drag: crate::viewport::Drag,
     pub hover: Option<Pos2>,
     pub scale: f64,
+    /// Stands in for the mouse in scripts.
+    pub pointer: Option<Pos2>,
     /// Automated screenshots: steps from the command line.
     pub script: Option<crate::script::Script>,
 }
@@ -274,10 +293,11 @@ impl App {
             also: vec![],
             renaming: None,
             saved: true,
-            tool: Tool::Plane,
+            tool: Tool::Part,
             swap: false,
             plane: None,
-            only: None,
+            only: vec![],
+            natural: Default::default(),
             paint: None,
             grid: [0; 3],
             spread: 0.0,
@@ -299,6 +319,7 @@ impl App {
             drag: crate::viewport::Drag::None,
             hover: None,
             scale: 100.0,
+            pointer: None,
             script: None,
             ctx,
         };
@@ -359,7 +380,7 @@ impl App {
 
     pub fn poll(&mut self) {
         while let Ok(d) = self.jobs.1.try_recv() {
-            if !matches!(d, Done::Update(_)) {
+            if !matches!(d, Done::Update(_) | Done::Parts(..)) {
                 self.busy = None;
             }
             match d {
@@ -427,6 +448,7 @@ impl App {
                 }
                 Done::Failed(e) => self.say(e, true),
                 Done::Update(s) => self.update = *s,
+                Done::Parts(s, f) => self.parts_found(s, f),
             }
         }
         while let Ok((t, r)) = self.previewer.results.try_recv() {
@@ -567,7 +589,7 @@ impl App {
         self.selected = id;
         self.also.clear();
         self.paint = None;
-        self.only = None;
+        self.only.clear();
         self.ready = None;
         self.placing_key = false;
         self.scale = 100.0;
@@ -623,6 +645,7 @@ impl App {
             .iter()
             .flat_map(|p| p.keys.iter().map(|k| Arc::as_ptr(k) as usize).chain([Arc::as_ptr(&p.surf) as usize]))
             .collect();
+        self.trim_parts(&live);
         self.gpu.retain(|k, _| live.contains(k));
     }
 
@@ -636,8 +659,9 @@ impl App {
         if !(t.painting() && was.painting()) {
             self.ready = None;
         }
+        self.natural.choice = None;
         if t == Tool::Plane && self.plane.is_none() {
-            self.only = None;
+            self.only.clear();
             self.center_plane(None);
         }
         self.preview();
@@ -649,7 +673,7 @@ impl App {
             let b = p.bounds;
             // A hair off center, away from the symmetry line many models have an edge on.
             self.plane = Some((b.center() + b.size() * 0.0007, n.unwrap_or(DVec3::Z)));
-            self.only = None;
+            self.only.clear();
         }
     }
 
@@ -658,7 +682,7 @@ impl App {
         self.ticket += 1;
         let settings = self.prefs.settings(self.swap);
         let spec = match self.tool {
-            t if t.planar() => self.plane.map(|(o, n)| Spec::Plane { o, n, only: self.only }),
+            t if t.planar() => self.plane.map(|(o, n)| Spec::Plane { o, n, only: self.only.clone() }),
             t if t.painting() => self.paint.as_ref().filter(|p| p.any()).map(|p| Spec::Painted {
                 mask: Arc::new(p.mask.clone()),
                 smooth: self.prefs.smooth as usize,
@@ -821,7 +845,7 @@ impl App {
             _ => {
                 let (label, ext) = match format {
                     Format::Stl => ("STL", "stl"),
-                    Format::ThreeMf => ("3MF", "3mf"),
+                    Format::ThreeMf | Format::Together => ("3MF", "3mf"),
                     Format::Zip => ("ZIP of STL files", "zip"),
                 };
                 d.add_filter(label, &[ext]).set_file_name(format!("{name}.{ext}")).save_file()
@@ -1074,7 +1098,7 @@ impl App {
         match found {
             Some((at, (o, n))) => {
                 self.plane = Some((o, n));
-                self.only = Some(at);
+                self.only = vec![at];
                 self.preview();
             }
             None => self.say("No way around the model was found there. Try a narrower spot.", true),
@@ -1102,6 +1126,11 @@ impl eframe::App for App {
         if self.script.is_none() {
             eframe::set_value(s, "prefs", &self.prefs);
         }
+    }
+
+    /// Scripts leave the person's settings alone.
+    fn persist_egui_memory(&self) -> bool {
+        self.script.is_none()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
