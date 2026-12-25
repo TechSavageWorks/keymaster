@@ -293,6 +293,57 @@ impl Slab {
         }
         s
     }
+    /// Longest way across, in squares.
+    fn long(&self) -> f64 {
+        let w = self.half * 2 + 1;
+        let on: Vec<DVec2> =
+            (0..self.on.len()).filter(|&i| self.on[i]).map(|i| DVec2::new((i as i32 % w) as f64, (i as i32 / w) as f64)).collect();
+        (0..12)
+            .map(|k| {
+                let d = DVec2::from_angle(std::f64::consts::PI * k as f64 / 12.0);
+                let (lo, hi) = on.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.dot(d)), hi.max(p.dot(d))));
+                hi - lo + 1.0
+            })
+            .fold(0.0, f64::max)
+    }
+    /// Whether two things that only touch are cut together here, such as a waist and the hand
+    /// resting on it. Shaving the outline down then leaves two pieces.
+    fn double(&self) -> bool {
+        let w = (self.half * 2 + 1) as usize;
+        let mut on = self.on.clone();
+        let least = (self.count as f64 * 0.03).max(6.0) as usize;
+        for _ in 0..(self.count as f64).sqrt() as usize / 5 {
+            let was = on.clone();
+            for i in (0..on.len()).filter(|&i| was[i]) {
+                let (x, y) = (i % w, i / w);
+                on[i] = x > 0 && y > 0 && x + 1 < w && y + 1 < w && was[i - 1] && was[i + 1] && was[i - w] && was[i + w];
+            }
+            let mut left = on.clone();
+            let mut big = 0;
+            for i in 0..left.len() {
+                if !left[i] {
+                    continue;
+                }
+                left[i] = false;
+                let (mut stack, mut n) = (vec![i], 0);
+                while let Some(i) = stack.pop() {
+                    n += 1;
+                    // The outline never reaches the border after one round.
+                    for q in [i - 1, i + 1, i - w, i + w] {
+                        if left[q] {
+                            left[q] = false;
+                            stack.push(q);
+                        }
+                    }
+                }
+                big += (n >= least) as usize;
+            }
+            if big > 1 {
+                return true;
+            }
+        }
+        false
+    }
     fn spot(&self, x: i32, y: i32) -> usize {
         ((y + self.half) * (self.half * 2 + 1) + x + self.half) as usize
     }
@@ -332,7 +383,9 @@ impl Natural {
         let settle = |at: DVec3, n: DVec3, g: Step| -> Option<Neck> {
             let (n, part, count, also) = part(&cells, &island, at, n)?;
             // The corner of a box also gets larger further in. A part has some length.
-            if (count as f64) < g.area.powf(1.5) * STUB {
+            // Nor is a slice along something thin one.
+            let slab = Slab::new(&cells, at, n);
+            if (count as f64) < g.area.powf(1.5) * STUB * (slab.long() / g.area.sqrt() / 1.3).max(1.0) || slab.double() {
                 return None;
             }
             let share = count as f64 / total;
@@ -402,7 +455,7 @@ impl Natural {
             let clash = |f: &Neck| {
                 let (both, only, other) = f.cells.compare(&k.cells);
                 // The weaker they are, the further apart two have to be.
-                let slice = SLICE * (3.0 / f.clear.min(k.clear)).clamp(1.0, 2.0) * (f.width.min(k.width) / cells.h).powi(3);
+                let slice = SLICE * (3.0 / f.clear.min(k.clear)).clamp(1.0, 1.4) * (f.width.min(k.width) / cells.h).powi(3);
                 // Two at one spot, facing different ways.
                 let spot = f.at().distance(k.at()) < f.width.min(k.width) * 1.2 && f.n.dot(k.n).abs() < 0.9;
                 if both == 0.0 { false } else if spot { true } else { only.min(other) > slice * 0.1 || only + other < slice }
