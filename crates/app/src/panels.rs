@@ -709,7 +709,7 @@ impl App {
                     } else if p.settings.kind == Kind::None {
                         (format!("Not cut yet. Press Cut to make {n} parts, without keys."), pal.muted)
                     } else if bare == faces {
-                        ("No key fits here. Try a smaller Largest size or a thinner wall, or cut without keys.".into(), pal.bad)
+                        ("No key fits here. Try another shape or a thinner wall, or cut it and glue it flat.".into(), pal.bad)
                     } else if bare > 0 {
                         (format!("{n} parts, {good} {}. {bare} of {faces} cut faces are too small for one.", if good == 1 { "key" } else { "keys" }), pal.muted)
                     } else {
