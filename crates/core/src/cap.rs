@@ -3,7 +3,7 @@
 
 use crate::bvh::Bvh;
 use crate::mesh::{TriMesh, NONE};
-use glam::{DVec2, DVec3};
+use glam::{DMat3, DVec2, DVec3};
 use rayon::prelude::*;
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 use std::collections::{HashMap, VecDeque};
@@ -110,6 +110,325 @@ pub fn fill(loops: &[Vec<DVec3>], f: &Frame, membrane: bool) -> Filled {
     fan(loops)
 }
 
+/// How steeply a plain face leaves the seam where that lies off its plane: half a right angle, so
+/// neither part gets a thin lip there.
+const FLANK: f64 = 1.0;
+
+/// The face for a seam that doesn't lie in a plane, inside the model: the plain one, unless the
+/// smooth one stays in better.
+pub fn fitted(loops: &[Vec<DVec3>], f: &Frame, m: &TriMesh, tree: &Bvh, side: Side) -> (Frame, Filled) {
+    let simple = plain(loops, f).map(|(g, mut p)| (hold_inside(&mut p, loops, m, tree, side, true), (g, p)));
+    match simple {
+        Some((out, p)) if out <= 0.0 => p,
+        _ => {
+            let mut smooth = fill(loops, f, true);
+            let other = hold_inside(&mut smooth, loops, m, tree, side, false);
+            simple.filter(|s| s.0 <= other).map_or((*f, smooth), |s| s.1)
+        }
+    }
+}
+
+/// The simplest face for a seam that doesn't lie in a plane: flat all over the middle, in the plane
+/// most of the seam lies in, with straight flanks up or down to the rest of it. A dent in the seam
+/// stays a small dent in the face. Comes with the frame of that plane. `None` when the seam covers
+/// itself seen from the front.
+fn plain(loops: &[Vec<DVec3>], f: &Frame) -> Option<(Frame, Filled)> {
+    let own = steady(&loops[0], f);
+    [own, *f].into_iter().find_map(|f| plain_in(loops, &f).map(|r| (f, r)))
+}
+
+/// The plane most of a line lies in. A stretch far from it has no more say than one close by.
+fn steady(l: &[DVec3], f: &Frame) -> Frame {
+    let n = l.len();
+    let parts: Vec<(DVec3, f64)> = (0..n).map(|i| ((l[i] + l[(i + 1) % n]) / 2.0, l[i].distance(l[(i + 1) % n]))).collect();
+    let whole: f64 = parts.iter().map(|p| p.1).sum();
+    let mut at = *f;
+    for _ in 0..40 {
+        // Heights over the last plane, each weighed by how close it was.
+        let (mut m, mut r) = (DMat3::ZERO, DVec3::ZERO);
+        for (p, long) in &parts {
+            let (q, h) = (at.to_2d(*p), at.height(*p));
+            let w = long / h.abs().max(whole * 1e-4);
+            let x = DVec3::new(q.x, q.y, 1.0);
+            m += DMat3::from_cols(x * x.x, x * x.y, x * x.z) * w;
+            r += x * h * w;
+        }
+        if m.determinant().abs() < 1e-300 {
+            break;
+        }
+        let c = m.inverse() * r;
+        if !c.is_finite() {
+            break;
+        }
+        let turned = Frame::new(at.at(DVec2::ZERO, c.z), (at.n - at.u * c.x - at.v * c.y).normalize());
+        let still = c.x.abs() + c.y.abs() < 1e-6;
+        at = turned;
+        if still {
+            break;
+        }
+    }
+    // Seen from too far aside, the seam would cover itself.
+    if at.n.dot(f.n) > 0.6 { at } else { *f }
+}
+
+fn plain_in(loops: &[Vec<DVec3>], f: &Frame) -> Option<Filled> {
+    let flat: Vec<Vec<DVec2>> = apart(loops.iter().map(|l| l.iter().map(|p| f.to_2d(*p)).collect()).collect())?;
+    let (mut lo, mut hi) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
+    flat[0].iter().for_each(|p| (lo, hi) = (lo.min(*p), hi.max(*p)));
+    let step = (hi - lo).max_element() / 45.0;
+    // The seam as spots close to each other.
+    let mut rim: Vec<(DVec2, f64)> = Vec::new();
+    for l in loops {
+        for i in 0..l.len() {
+            let (a, b) = (l[i], l[(i + 1) % l.len()]);
+            let k = (a.distance(b) / (step * 0.5)).ceil().max(1.0) as usize;
+            rim.extend((0..k).map(|j| a.lerp(b, j as f64 / k as f64)).map(|p| (f.to_2d(p), f.height(p))));
+        }
+    }
+    let sheet = Sheet::new(&rim);
+    rim.iter_mut().for_each(|r| r.1 -= sheet.at(r.0));
+    rim.retain(|r| r.1.abs() > step * 1e-3);
+    // Over that sheet, which is the plane where the seam doesn't ask for a bend.
+    let height = |p: DVec2| {
+        let (low, high) = rim.iter().fold((f64::NEG_INFINITY, f64::INFINITY), |(l, h), (q, z)| {
+            let d = p.distance(*q) * FLANK;
+            (l.max(z - d), h.min(z + d))
+        });
+        if low > high { (low + high) / 2.0 } else { 0.0f64.clamp(low, high) }
+    };
+    let mut pts: Vec<DVec2> = Vec::new();
+    let (nx, ny) = (((hi.x - lo.x) / step) as i32 + 1, ((hi.y - lo.y) / (step * 0.866)) as i32 + 1);
+    for j in 0..=ny {
+        pts.extend((0..=nx).map(|i| lo + DVec2::new((i as f64 + 0.5 * (j & 1) as f64) * step, j as f64 * step * 0.866)));
+    }
+    pts.retain(|p| clearance(*p, &flat) > step * 0.55);
+    let mut h: Vec<f64> = pts.par_iter().map(|p| height(*p)).collect();
+    // Corners where a flank meets the plane, so that edge is a clean line.
+    let on = |h: f64| h.abs() < step * 1e-3;
+    let t = span(&flat, &pts, 0.0)?;
+    let fixed: usize = loops.iter().map(|l| l.len()).sum();
+    let mut edges: Vec<(usize, usize)> = t.iter().flat_map(|t| (0..3).map(|k| (t[k].min(t[(k + 1) % 3]) as usize, t[k].max(t[(k + 1) % 3]) as usize))).filter(|e| e.0 >= fixed).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let mut more: Vec<DVec2> = edges
+        .par_iter()
+        .filter(|(a, b)| on(h[a - fixed]) != on(h[b - fixed]))
+        .map(|&(a, b)| {
+            let (mut a, mut b) = (pts[a - fixed], pts[b - fixed]);
+            if !on(height(a)) {
+                std::mem::swap(&mut a, &mut b);
+            }
+            for _ in 0..16 {
+                let c = (a + b) / 2.0;
+                if on(height(c)) { a = c } else { b = c }
+            }
+            a
+        })
+        .collect();
+    // They take the place of what lies right beside them.
+    let mut kept: Vec<DVec2> = Vec::new();
+    more.retain(|p| {
+        let new = kept.iter().all(|q| q.distance(*p) > step * 0.35);
+        if new {
+            kept.push(*p);
+        }
+        new
+    });
+    pts.retain(|p| more.iter().all(|q| q.distance(*p) > step * 0.45));
+    pts.extend(&more);
+    h = pts.par_iter().map(|p| height(*p)).collect();
+    let t = (0..2).find_map(|k| span(&flat, &pts, k as f64 * 1e-7))?;
+    let r = Filled { t, extra: pts.iter().zip(&h).map(|(p, h)| f.at(*p, *h + sheet.at(*p))).collect(), rough: false };
+    seals(loops, &r.t).then_some(r)
+}
+
+/// A plane, or a sheet bent in one direction where the seam as a whole is bent like that, as it is
+/// round the back of a helmet.
+struct Sheet {
+    along: DVec2,
+    from: f64,
+    step: f64,
+    /// Heights at even steps. None for a plane.
+    h: Vec<f64>,
+}
+
+impl Sheet {
+    const STEPS: usize = 32;
+
+    fn new(rim: &[(DVec2, f64)]) -> Self {
+        /// Directions tried, and what a bend must leave of the way from the seam to the plane.
+        const WAYS: usize = 24;
+        const WORTH: f64 = 0.45;
+        let off = |s: &Sheet| rim.iter().map(|(p, z)| (z - s.at(*p)).abs()).sum::<f64>();
+        let flat = Sheet { along: DVec2::X, from: 0.0, step: 1.0, h: Vec::new() };
+        let size = rim.iter().map(|r| r.0.length()).fold(0.0, f64::max);
+        let least = off(&flat);
+        if least < size * 0.03 * rim.len() as f64 {
+            return flat;
+        }
+        let best = (0..WAYS)
+            .into_par_iter()
+            .map(|k| {
+                let s = Self::bent(rim, DVec2::from_angle(std::f64::consts::PI * k as f64 / WAYS as f64));
+                (off(&s), s)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        best.filter(|b| b.0 < least * WORTH).map_or(flat, |b| b.1)
+    }
+
+    fn bent(rim: &[(DVec2, f64)], along: DVec2) -> Self {
+        let (lo, hi) = rim.iter().map(|r| r.0.dot(along)).fold((f64::INFINITY, f64::NEG_INFINITY), |b, x| (b.0.min(x), b.1.max(x)));
+        let step = ((hi - lo) / (Self::STEPS - 1) as f64).max(1e-9);
+        // The seam passes every step at least twice. Halfway between its sides is fairest.
+        let mut at: Vec<Vec<f64>> = vec![Vec::new(); Self::STEPS];
+        for (p, z) in rim {
+            at[((p.dot(along) - lo) / step).round() as usize].push(*z);
+        }
+        let mut h: Vec<f64> = vec![f64::NAN; Self::STEPS];
+        for (h, l) in h.iter_mut().zip(&mut at).filter(|x| !x.1.is_empty()) {
+            l.sort_by(f64::total_cmp);
+            *h = (l[l.len() / 4] + l[l.len() / 2] + l[l.len() * 3 / 4]) / 3.0;
+        }
+        for i in 1..h.len() {
+            if h[i].is_nan() {
+                h[i] = h[i - 1];
+            }
+        }
+        for _ in 0..12 {
+            let was = h.clone();
+            (1..h.len() - 1).for_each(|i| h[i] = (was[i - 1] + 2.0 * was[i] + was[i + 1]) / 4.0);
+        }
+        Sheet { along, from: lo, step, h }
+    }
+
+    fn at(&self, p: DVec2) -> f64 {
+        if self.h.is_empty() {
+            return 0.0;
+        }
+        let x = ((p.dot(self.along) - self.from) / self.step).clamp(0.0, (self.h.len() - 1) as f64);
+        let i = (x as usize).min(self.h.len() - 2);
+        self.h[i] + (self.h[i + 1] - self.h[i]) * (x - i as f64)
+    }
+}
+
+/// Loops that lie on themselves in places, as where a seam runs straight down a step, eased apart
+/// just there. It only serves to tell what lies next to what. `None` when that takes too much.
+fn apart(mut loops: Vec<Vec<DVec2>>) -> Option<Vec<Vec<DVec2>>> {
+    let size = {
+        let (lo, hi) = loops[0].iter().fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |b, p| (b.0.min(*p), b.1.max(*p)));
+        (hi - lo).max_element()
+    };
+    // A seam along the edges of triangles has many points right on top of each other.
+    let gap = loops.iter().map(|l| (0..l.len()).map(|i| l[i].distance(l[(i + 1) % l.len()])).sum::<f64>() / l.len() as f64 / 4.0).fold(size * 6e-4, f64::min);
+    let close = gap / 3.0;
+    loops.iter_mut().for_each(|l| *l = spaced(l, gap));
+    let mut wide = 0usize;
+    for round in 0..160 {
+        let segs: Vec<(usize, usize, DVec2, DVec2)> =
+            loops.iter().enumerate().flat_map(|(l, p)| (0..p.len()).map(move |i| (l, i, p[i], p[(i + 1) % p.len()]))).collect();
+        let mut order: Vec<usize> = (0..segs.len()).collect();
+        let left = |s: usize| segs[s].2.x.min(segs[s].3.x);
+        order.sort_by(|a, b| left(*a).total_cmp(&left(*b)));
+        let bad: Vec<(usize, usize)> = (0..order.len())
+            .into_par_iter()
+            .flat_map_iter(|i| {
+                let a = &segs[order[i]];
+                let (order, segs, loops) = (&order, &segs, &loops);
+                let end = a.2.x.max(a.3.x) + close;
+                order[i + 1..].iter().take_while(move |&&s| segs[s].2.x.min(segs[s].3.x) <= end).filter_map(move |&s| {
+                    let b = &segs[s];
+                    if a.2.y.min(a.3.y) > b.2.y.max(b.3.y) + close || b.2.y.min(b.3.y) > a.2.y.max(a.3.y) + close {
+                        return None;
+                    }
+                    let n = loops[a.0].len();
+                    let next = a.0 == b.0 && ((a.1 + 1) % n == b.1 || (b.1 + 1) % n == a.1);
+                    let hit = if next {
+                        // Two in a row: too short, or straight back.
+                        let (p, q) = if (a.1 + 1) % n == b.1 { (a, b) } else { (b, a) };
+                        let (d, e) = (p.3 - p.2, q.3 - q.2);
+                        d.length() < close || e.length() < close || d.normalize().dot(e.normalize()) < -0.9995
+                    } else {
+                        let cross = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
+                        let over = cross(a.2, a.3, b.2) * cross(a.2, a.3, b.3) < 0.0 && cross(b.2, b.3, a.2) * cross(b.2, b.3, a.3) < 0.0;
+                        over || seg_dist(a.2, b.2, b.3) < close || seg_dist(a.3, b.2, b.3) < close || seg_dist(b.2, a.2, a.3) < close || seg_dist(b.3, a.2, a.3) < close
+                    };
+                    hit.then_some((order[i], s))
+                })
+            })
+            .collect();
+        if bad.is_empty() {
+            return Some(loops);
+        }
+        // Wider and wider round what doesn't come apart.
+        wide = wide.max(round / 6);
+        let mut ease: Vec<Vec<bool>> = loops.iter().map(|l| vec![false; l.len()]).collect();
+        for s in bad.iter().flat_map(|b| [b.0, b.1]) {
+            let (l, i) = (segs[s].0, segs[s].1);
+            let n = loops[l].len();
+            for k in 0..(2 * wide + 2).min(n) {
+                ease[l][(i + n - wide.min(n - 1) + k) % n] = true;
+            }
+        }
+        if ease.iter().flatten().filter(|e| **e).count() * 2 > segs.len() && segs.len() > 60 {
+            return None;
+        }
+        for _ in 0..4 {
+            for (l, e) in loops.iter_mut().zip(&ease) {
+                let n = l.len();
+                let was = l.clone();
+                (0..n).filter(|&i| e[i]).for_each(|i| l[i] = was[i] * 0.4 + (was[(i + 1) % n] + was[(i + n - 1) % n]) * 0.3);
+            }
+        }
+    }
+    None
+}
+
+/// The points of a loop moved along it until each is at least `gap` from the last.
+fn spaced(l: &[DVec2], gap: f64) -> Vec<DVec2> {
+    let n = l.len();
+    let long = |i: usize| l[i % n].distance(l[(i + 1) % n]);
+    // Starting behind the longest stretch, which has room to spare.
+    let first = (0..n).max_by(|a, b| long(*a).total_cmp(&long(*b))).unwrap() + 1;
+    let mut at = vec![0.0; n + 1];
+    (0..n).for_each(|i| at[i + 1] = at[i] + long(first + i));
+    // Runs that are too close spread out round their middle.
+    let mut runs: Vec<(f64, usize)> = Vec::new();
+    for (i, s) in at[..n].iter().enumerate() {
+        runs.push((s - i as f64 * gap, 1));
+        while let [.., a, b] = runs[..] {
+            if a.0 <= b.0 {
+                break;
+            }
+            runs.truncate(runs.len() - 2);
+            let count = a.1 + b.1;
+            runs.push(((a.0 * a.1 as f64 + b.0 * b.1 as f64) / count as f64, count));
+        }
+    }
+    let mut seg = 0;
+    runs.iter()
+        .flat_map(|r| std::iter::repeat_n(r.0, r.1))
+        .enumerate()
+        .map(|(i, s)| {
+            let s = s + i as f64 * gap;
+            if s < 0.0 {
+                // Back into the longest stretch.
+                let (a, b) = (l[first % n], l[(first + n - 1) % n]);
+                return a + (b - a) * (-s / a.distance(b)).min(0.5);
+            }
+            while seg + 1 < n && at[seg + 1] < s {
+                seg += 1;
+            }
+            let part = (s - at[seg]) / (at[seg + 1] - at[seg]).max(1e-300);
+            l[(first + seg) % n].lerp(l[(first + seg + 1) % n], part.clamp(0.0, 1.0))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .cycle()
+        .skip(n - first % n)
+        .take(n)
+        .collect()
+}
+
 /// A loop with only its slowest waves left. One wave is an ellipse.
 fn rounded(l: &[DVec3], flat: &[DVec2], waves: usize) -> Vec<DVec2> {
     let n = l.len();
@@ -136,6 +455,35 @@ fn rounded(l: &[DVec3], flat: &[DVec2], waves: usize) -> Vec<DVec2> {
 /// Triangulates the loops as they lie in `flat`. With `free`, that is only a stand-in for where
 /// they are, so the points between them find their own place in space.
 fn try_fill(loops: &[Vec<DVec3>], flat: &[Vec<DVec2>], f: &Frame, membrane: bool, free: bool, jitter: f64) -> Option<Filled> {
+    let mut extra2 = Vec::new();
+    if membrane {
+        let (mut lo, mut hi) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
+        let mut len = 0.0;
+        for i in 0..flat[0].len() {
+            lo = lo.min(flat[0][i]);
+            hi = hi.max(flat[0][i]);
+            len += flat[0][i].distance(flat[0][(i + 1) % flat[0].len()]);
+        }
+        let step = (len / flat[0].len() as f64).max((hi - lo).max_element() / 36.0);
+        let (nx, ny) = (((hi.x - lo.x) / step) as i32 + 1, ((hi.y - lo.y) / (step * 0.866)) as i32 + 1);
+        for j in 0..=ny {
+            for i in 0..=nx {
+                let p = lo
+                    + DVec2::new((i as f64 + 0.5 * (j & 1) as f64) * step, j as f64 * step * 0.866);
+                if clearance(p, flat) > step * 0.55 {
+                    extra2.push(p);
+                }
+            }
+        }
+    }
+    let t = span(flat, &extra2, jitter)?;
+    let extra = if free { stretch(loops, extra2.len(), &t) } else { relax(loops, f, &extra2, &t) };
+    let r = Filled { t, extra, rough: false };
+    seals(loops, &r.t).then_some(r)
+}
+
+/// Triangles between the loops and over the points inside them. `None` when loops touch or cross.
+fn span(flat: &[Vec<DVec2>], inner: &[DVec2], jitter: f64) -> Option<Vec<[u32; 3]>> {
     let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
     let mut ids = HashMap::new();
     let mut n = 0u32;
@@ -168,31 +516,12 @@ fn try_fill(loops: &[Vec<DVec3>], flat: &[Vec<DVec2>], f: &Frame, membrane: bool
         }
     }
 
-    let mut extra2 = Vec::new();
-    if membrane {
-        let (mut lo, mut hi) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
-        let mut len = 0.0;
-        for i in 0..flat[0].len() {
-            lo = lo.min(flat[0][i]);
-            hi = hi.max(flat[0][i]);
-            len += flat[0][i].distance(flat[0][(i + 1) % flat[0].len()]);
+    for p in inner {
+        let h = cdt.insert(Point2::new(p.x, p.y)).ok()?;
+        if ids.insert(h, n).is_some() {
+            return None;
         }
-        let step = (len / flat[0].len() as f64).max((hi - lo).max_element() / 36.0);
-        let (nx, ny) = (((hi.x - lo.x) / step) as i32 + 1, ((hi.y - lo.y) / (step * 0.866)) as i32 + 1);
-        for j in 0..=ny {
-            for i in 0..=nx {
-                let p = lo
-                    + DVec2::new((i as f64 + 0.5 * (j & 1) as f64) * step, j as f64 * step * 0.866);
-                if clearance(p, flat) > step * 0.55 {
-                    let h = cdt.insert(Point2::new(p.x, p.y)).ok()?;
-                    if ids.insert(h, n).is_some() {
-                        return None;
-                    }
-                    n += 1;
-                    extra2.push(p);
-                }
-            }
-        }
+        n += 1;
     }
 
     // Walk in from outside; crossing a loop edge toggles between outside and inside.
@@ -226,10 +555,7 @@ fn try_fill(loops: &[Vec<DVec3>], flat: &[Vec<DVec2>], f: &Frame, membrane: bool
             }
         }
     }
-
-    let extra = if free { stretch(loops, extra2.len(), &t) } else { relax(loops, f, &extra2, &t) };
-    let r = Filled { t, extra, rough: false };
-    seals(loops, &r.t).then_some(r)
+    Some(t)
 }
 
 /// Solves for interior heights so the membrane hangs smoothly from the seam.
@@ -297,7 +623,9 @@ pub type Side<'a> = &'a (dyn Fn(usize) -> i8 + Sync);
 /// angle on either side: the further from the seam, the deeper it lies. Where the face would come
 /// out of the surface or run along just under it, it hangs lower, like a shallow cup. With `side`
 /// it also stays between the surfaces of both pieces, round folds that reach deep into the model.
-pub fn hold_inside(f: &mut Filled, loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh, side: Side) {
+/// A `plain` face keeps its shape wherever it is inside already. Returns how much of the face still
+/// comes out of the model.
+fn hold_inside(f: &mut Filled, loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh, side: Side, plain: bool) -> f64 {
     /// Depth for every step away from the seam: near it, which is the sine of the thinnest edge,
     /// and further in, where a steep face would only make a deep bowl.
     const SLOPE: (f64, f64) = (0.8, 0.35);
@@ -310,7 +638,7 @@ pub fn hold_inside(f: &mut Filled, loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh
     /// Furthest a corner goes to get past a fold, as a share of the way round the face.
     const FURTHEST: f64 = 0.12;
     if f.extra.is_empty() || f.rough {
-        return;
+        return if f.rough { f64::INFINITY } else { 0.0 };
     }
     let mut p: Vec<DVec3> = loops.iter().flatten().copied().collect();
     let fixed = p.len();
@@ -362,14 +690,29 @@ pub fn hold_inside(f: &mut Filled, loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh
                 nb[t[k] as usize - fixed].extend([t[(k + 1) % 3], t[(k + 2) % 3]]);
             }
         }
+        // A plain face gives way only where it has to, and right beside that.
+        let mut gives = vec![!plain; p.len()];
+        if plain {
+            for (i, d) in pushes(p, n, sided).into_iter().enumerate().filter(|(_, d)| *d != DVec3::ZERO) {
+                gives[fixed + i] = true;
+                p[fixed + i] += d * 0.7;
+            }
+            for _ in 0..2 {
+                let was = gives.clone();
+                nb.iter().enumerate().filter(|(_, nb)| nb.iter().any(|&k| was[k as usize])).for_each(|(i, _)| gives[fixed + i] = true);
+            }
+        }
         for round in 0..rounds {
-            for (i, nb) in nb.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
+            for (i, nb) in nb.iter().enumerate().filter(|(i, n)| gives[fixed + i] && !n.is_empty()) {
                 p[fixed + i] = nb.iter().map(|&k| p[k as usize]).sum::<DVec3>() / nb.len() as f64;
             }
             // Between two walls there may be no room for all of it, so it settles halfway.
             let part = if round + 1 < rounds { 0.7 } else { 0.5 };
             let by = pushes(p, n, sided);
-            by.into_iter().enumerate().for_each(|(i, d)| p[fixed + i] += d * part);
+            for (i, d) in by.into_iter().enumerate().filter(|(_, d)| *d != DVec3::ZERO) {
+                gives[fixed + i] = true;
+                p[fixed + i] += d * part;
+            }
         }
     };
     if pushes(&p, &n, true).iter().any(|d| *d != DVec3::ZERO) {
@@ -397,6 +740,7 @@ pub fn hold_inside(f: &mut Filled, loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh
         (f.t, p, left) = (t, q, now);
     }
     f.extra = p.split_off(fixed);
+    left
 }
 
 /// How far along `n` a spot has to go to lie inside the model with the surface of one piece

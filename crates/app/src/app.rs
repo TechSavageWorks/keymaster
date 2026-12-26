@@ -627,6 +627,7 @@ impl App {
             Ready { plan, pieces, keys }
         }));
         self.mark_missed();
+        self.repaint_mask();
     }
 
     fn key_meshes(&self, plan: &Plan) -> Vec<GpuMesh> {
@@ -1152,7 +1153,12 @@ impl App {
         let g = self.gpu.entry(key).or_insert_with(|| self.render.upload(&p.surf.m, Some(&p.surf.nb)));
         // What is lit up belongs to the surface in hand, which may just have been divided.
         let over: &[usize] = if self.folds.tris.last().is_some_and(|t| *t < p.mask.len()) { &self.folds.tris } else { &[] };
-        self.render.paint_all(g, &p.mask, if p.marked { &p.missed.0 } else { &[] }, over);
+        // Colored as far as the cut really goes, once that is known.
+        let edge: &[_] = match &self.ready {
+            Some(Ok(r)) if self.answered == self.ticket && Arc::ptr_eq(&r.plan.surf, &p.surf) && matches!(self.drag, crate::viewport::Drag::None) => &r.plan.edge,
+            _ => &[],
+        };
+        self.render.paint_all(g, &p.mask, edge, if p.marked { &p.missed.0 } else { &[] }, over);
     }
 
     /// One touch of the brush. `eye` and `dir` are a ray in the part's own space.

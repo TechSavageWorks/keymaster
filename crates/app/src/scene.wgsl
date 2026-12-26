@@ -72,7 +72,7 @@ fn framed(p: vec2<f32>) -> bool {
 // Whether paint shows here, as far as the plane a part is cut at goes.
 fn reached(i: MeshOut) -> bool {
     let none = dot(item.until.xyz, item.until.xyz) < 0.5;
-    if (none || i.paint < 4.5) { return !(none && item.until.w > 0.0); }
+    if (none || i.paint < 4.5 || i.paint > 5.5) { return !(none && item.until.w > 0.0); }
     return dot(i.world, item.until.xyz) >= item.until.w;
 }
 
@@ -84,8 +84,8 @@ fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     let key = normalize(frame.right.xyz * -0.45 + frame.up.xyz * 0.65 + back * 0.75);
     let fill = normalize(frame.right.xyz * 0.8 + frame.up.xyz * -0.1 + back * 0.5);
     // 1 is painted, 2 a missed spot, 3 what a click would paint, 4 what it would erase, 5 painted
-    // up to the cut.
-    let on = (i.paint > 0.5 && i.paint < 1.5) || i.paint > 3.5;
+    // up to the cut. From 6 to 8 the cut runs across the triangle, where it is 7.
+    let on = (i.paint > 0.5 && i.paint < 1.5) || (i.paint > 3.5 && i.paint < 5.5) || i.paint > 7.0;
     // Missed spots stand out from the paint round them.
     let missed = i.paint > 1.5 && i.paint < 2.5;
     let tint = select(item.paint.rgb, vec3(0.90, 0.10, 0.12), missed);

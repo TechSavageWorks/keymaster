@@ -381,9 +381,11 @@ impl Surface {
     /// The surface with vertices added in the middle of what has none of its own: a strip or a
     /// single large triangle with every corner on the edge of the painted area. A value per vertex
     /// can't say which side those are on. Returns `None` where there are none; `painted` follows.
-    pub fn held(&self, painted: &mut Vec<bool>) -> Option<Surface> {
-        /// Narrower ones may go with their surroundings, against the size of the model.
-        const NARROW: f64 = 0.002;
+    /// Comes with the triangle each of the new ones was part of.
+    pub fn held(&self, painted: &mut Vec<bool>, exact: bool) -> Option<(Surface, Vec<u32>)> {
+        /// Narrower ones may go with their surroundings, against the size of the model. The second
+        /// is for a seam that has to be exact.
+        const NARROW: (f64, f64) = (0.002, 0.0002);
         let m = &self.m;
         let seam = |t: usize, k: usize| self.nb[t][k] != NONE && painted[self.nb[t][k] as usize] != painted[t];
         let mut on: HashSet<u32> = HashSet::new();
@@ -392,7 +394,7 @@ impl Surface {
                 on.extend([m.t[t][k], m.t[t][(k + 1) % 3]]);
             }
         }
-        let narrow = m.bounds().size().length() * NARROW;
+        let narrow = m.bounds().size().length() * if exact { NARROW.1 } else { NARROW.0 };
         let wide = |t: usize| {
             let long = (0..3).map(|k| m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize])).fold(0.0, f64::max);
             m.t[t].iter().all(|k| on.contains(k)) && m.cross(t).length() > narrow * long
@@ -418,7 +420,7 @@ impl Surface {
             return None;
         }
         let mut out = Vec::with_capacity(m.t.len() + mids.len() * 2 + hearts.len() * 2);
-        let mut paint = Vec::with_capacity(out.capacity());
+        let mut from = Vec::with_capacity(out.capacity());
         for (i, t) in m.t.iter().enumerate() {
             match hearts.get(&i) {
                 Some(&c) => out.extend((0..3).map(|k| [t[k], t[(k + 1) % 3], c])),
@@ -430,15 +432,16 @@ impl Surface {
                     split(t, e, &v, &mut out);
                 }
             }
-            paint.resize(out.len(), painted[i]);
+            from.resize(out.len(), i as u32);
         }
-        *painted = paint;
-        Some(Surface { held: m.v.len(), ..Surface::new(TriMesh { v, t: out }) })
+        *painted = from.iter().map(|&t| painted[t as usize]).collect();
+        Some((Surface { held: m.v.len(), ..Surface::new(TriMesh { v, t: out }) }, from))
     }
 
     /// Turns a painted area into a value per vertex whose zero line is the seam: how far a vertex
-    /// is from the edge of the area, negative outside. More `rounds` give a smoother line. Where
-    /// the edge runs along a crease it stays there.
+    /// is from the edge of the area, negative outside. With one of the `rounds` or none that line is
+    /// the edge of the paint itself; more give a smoother one. Where the edge runs along a crease
+    /// it stays there.
     pub fn seam_field(&self, painted: &[bool], rounds: usize) -> Vec<f64> {
         self.seam_moved(painted, rounds, 0.0)
     }
@@ -447,10 +450,12 @@ impl Surface {
     /// zero, into the area.
     pub fn seam_moved(&self, painted: &[bool], rounds: usize, by: f64) -> Vec<f64> {
         /// Furthest smoothing moves the seam at the usual setting, against the size of the model.
-        const ASTRAY: f64 = 0.005;
+        const ASTRAY: f64 = 0.004;
         let m = &self.m;
         let mut lines: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut creased: HashMap<u32, usize> = HashMap::new();
+        // What faces each stretch: the corners across it on both sides.
+        let mut faced: Vec<[u32; 4]> = Vec::new();
         for t in (0..m.t.len()).filter(|&t| painted[t]) {
             for k in 0..3 {
                 let o = self.nb[t][k];
@@ -461,11 +466,13 @@ impl Surface {
                     if m.normal(t).dot(m.normal(o as usize)) < CREASED {
                         [a, b].into_iter().for_each(|v| *creased.entry(v).or_default() += 1);
                     }
+                    let over = m.t[o as usize].into_iter().find(|v| *v != a && *v != b).unwrap_or(a);
+                    faced.push([a, b, m.t[t][(k + 2) % 3], over]);
                 }
             }
         }
         let asked = rounds;
-        let rounds = rounds.max(1) * finer(m, &lines);
+        let rounds = if asked > 1 { rounds * finer(m, &lines) } else { 0 };
         // How many triangles away smoothing can still be felt.
         let felt = rounds.min((rounds as f64).sqrt().ceil() as usize * 3) + 2;
         let far = m.bounds().size().length();
@@ -516,8 +523,45 @@ impl Surface {
         near.iter().for_each(|(&v, n)| f[v as usize] = if n.0 == 0.0 { 0.0 } else { n.0 * f[v as usize].signum() });
         // A corner of the edge is smoothed too; a stretch along a crease is where it should be,
         // unless it runs up and down the small triangles of a sculpted fold.
+        let most = m.bounds().size().length() * ASTRAY;
+        let more = (asked.saturating_sub(1) as f64 / 13.0).sqrt();
+        let reach = |v: u32| {
+            let edges = self.around(v).iter().flat_map(|&t| {
+                let c = m.t[t as usize].map(|k| m.v[k as usize]);
+                [c[0].distance(c[1]), c[1].distance(c[2]), c[2].distance(c[0])]
+            });
+            let (n, long) = edges.fold((0.0, 0.0), |a, l| (a.0 + 1.0, a.1 + l));
+            (long / n).min(most) * more
+        };
+        // Neither is the edge of a large triangle a tooth.
+        let large: HashSet<u32> = (self.held as u32..m.v.len() as u32)
+            .filter(|&v| near.get(&v).is_some_and(|n| n.0 > reach(v) * 1.5))
+            .flat_map(|v| self.around(v).iter().flat_map(|&t| m.t[t as usize]))
+            .filter(|k| lines.contains_key(k))
+            .collect();
         let teeth = Teeth::new(m, &lines);
-        band.retain(|v| creased.get(v).is_none_or(|n| *n < 2 || teeth.at(*v)));
+        // On shapes made of flat panels a line between two far corners is meant to be straight, and
+        // so is one that ends in the edge of a panel.
+        let paneled = |v: u32| {
+            let turns: Vec<f64> = self
+                .around(v)
+                .iter()
+                .flat_map(|&t| (0..3).map(move |k| (t, k)))
+                .filter(|&(t, k)| m.t[t as usize][k] == v && self.nb[t as usize][k] != NONE)
+                .map(|(t, k)| m.normal(t as usize).dot(m.normal(self.nb[t as usize][k] as usize)))
+                .collect();
+            let sharp = turns.iter().filter(|d| **d < CREASED).count();
+            let hard = sharp + turns.iter().filter(|d| **d > 0.9998).count();
+            let far = lines.get(&v).is_some_and(|l| l.iter().any(|&o| m.v[v as usize].distance(m.v[o as usize]) > teeth.small));
+            hard * 2 >= turns.len() && (far || sharp > 0)
+        };
+        let fixed = |v: &u32| {
+            let along = |n: &usize| *n >= 2 && !teeth.at(*v);
+            lines.contains_key(v) && (large.contains(v) || creased.get(v).is_some_and(along) || paneled(*v))
+        };
+        band.retain(|v| !fixed(v));
+        // The seam only stays there while what is beside it stays on its side.
+        let beside: HashSet<u32> = faced.iter().filter(|e| fixed(&e[0]) || fixed(&e[1])).flat_map(|e| [e[2], e[3]]).collect();
         // Weights that keep a straight line straight however the triangles lie.
         let weights: Vec<Vec<(u32, f64)>> = band
             .par_iter()
@@ -558,17 +602,10 @@ impl Surface {
         }
         // Smoothing takes the teeth off the edge. It must not carry the seam away from the paint,
         // which on coarse triangles would leave whole ones behind.
-        let most = m.bounds().size().length() * ASTRAY;
-        let more = (asked.max(1) as f64 / 14.0).sqrt();
         for (&v, was) in band.iter().zip(start) {
-            let edges = self.around(v).iter().flat_map(|&t| {
-                let c = m.t[t as usize].map(|k| m.v[k as usize]);
-                [c[0].distance(c[1]), c[1].distance(c[2]), c[2].distance(c[0])]
-            });
-            let (n, long) = edges.fold((0.0, 0.0), |a, l| (a.0 + 1.0, a.1 + l));
-            let reach = (long / n).min(most) * more;
+            let reach = reach(v);
             f[v as usize] = f[v as usize].clamp(was - reach, was + reach);
-            if v as usize >= self.held {
+            if v as usize >= self.held || was != 0.0 && beside.contains(&v) {
                 let least = was.abs() * 0.3;
                 f[v as usize] = if was > 0.0 { f[v as usize].max(least) } else { f[v as usize].min(-least) };
             }
