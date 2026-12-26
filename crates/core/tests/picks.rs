@@ -99,6 +99,17 @@ fn a_flat_patch_is_no_part() {
     assert!(m.at(DVec3::X * 30.0).is_none());
 }
 
+/// A faint fold across a head doesn't make the face a part before the head is.
+#[test]
+fn a_face_brings_its_head() {
+    let (neck, head, face) = (tube(&[(DVec3::X * 14.0, 6.0), (DVec3::X * 40.0, 6.0)], 32), ball(DVec3::X * 46.0, 13.0, 48), ball(DVec3::X * 53.0, 12.5, 48));
+    let m = Model::new(fine(solid::combine(&ball(DVec3::ZERO, 22.0, 48), &[neck, head, face], &[]).unwrap(), 1.6));
+    let tip = DVec3::X * 65.5;
+    m.takes(tip, &[DVec3::new(43.0, 0.0, 12.6)], &[DVec3::X * -22.0]);
+    let (list, first) = m.at(tip).unwrap();
+    assert!(first > 0 && m.picks.all()[list[first - 1]].neck.is_none(), "the face is still one step smaller");
+}
+
 /// Loose blocks go with the one they hang on.
 #[test]
 fn blocks_beyond_a_block_come_along() {

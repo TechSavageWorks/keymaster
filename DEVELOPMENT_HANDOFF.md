@@ -12,7 +12,7 @@
 - On the owner's robot model the wrists (4.5 and 5.2 mm wide) get a key in resin. In filament they stay bare, since the smallest peg there needs more wall than they have.
 - The thickness limits agree with seven well-made models the owner sent: walls of 0.8 mm and up in two filament robots, about 0.45 mm in a resin figure, gaps of 0.10 to 0.12 mm around resin keys, and keys one to three times as long as wide.
 - Automatic cuts of 99 areas on eight public sculpts: all closed, 98 with a key. Three curved faces still come out of the model, by up to 0.8 mm. Key gaps measured on four of them: 0.15 to 0.21 mm where 0.15 was set, the most at corners.
-- First clicks of the Part tool: 271 different picks on 21 models, sculpted and blocky, judged by eye from pictures. About 9 of 10 were parts a person would want. The rest were mostly strips of a robe, halves of a forehead and eye sockets. Several of these models were also used while building it.
+- First clicks of the Part tool: 259 different picks on 21 models, sculpted and blocky, judged by eye from pictures. About 9 of 10 were parts a person would want. The rest were mostly strips of a robe and eye sockets. Several of these models were also used while building it.
 - Each of 109 areas a first click takes on 11 models, cut off with keys: 108 closed. The last was a flat panel, which is no longer offered. Whole shells come off without a cut face or key and still overlap what they sat in.
 - `tests/picks.rs`: what a click takes on made-up shapes, all of it cut off and closed. `tests/select.rs`: moved seams, areas, growing, gaps and painted cuts.
 - Geometry tests: planes, limbs, curved seams, every key kind and shape, repair, file formats, damaged files, 60 random cuts.

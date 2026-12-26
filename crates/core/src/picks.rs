@@ -166,7 +166,14 @@ impl Picks {
         let of = |i: usize| list.iter().position(|&l| l == i);
         let first = self.first[patch].and_then(|i| of(i as usize));
         let joint = || (!necks.is_empty()).then(|| necks[self.natural.first(&necks)]).and_then(|k| list.iter().position(|&l| self.all[l].neck == Some(k)));
-        let first = first.or_else(joint)?;
+        // Behind a faint fold there is often only half of something: the face of a head. A joint
+        // that takes the whole of it is the better guess.
+        let whole = |f: usize| {
+            let a = &self.all[list[f]];
+            let faint = a.neck.is_none() && a.fold < CREASE && a.out.is_finite();
+            (f + 1..list.len()).find(|&i| faint && self.all[list[i]].neck.is_some()).filter(|&i| self.all[list[i]].share < MOST).unwrap_or(f)
+        };
+        let first = first.map(whole).or_else(joint)?;
         Some((list, first))
     }
 
