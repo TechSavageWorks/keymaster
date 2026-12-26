@@ -222,3 +222,75 @@ fn a_seam_can_be_moved() {
         was = arm;
     }
 }
+
+/// A block with a step cut out of one corner, in small triangles everywhere but the step.
+fn stepped() -> TriMesh {
+    let block = box_mesh(DVec3::ZERO, DVec3::new(40.0, 30.0, 60.0));
+    let step = box_mesh(DVec3::new(30.0, -1.0, 26.0), DVec3::new(41.0, 9.0, 34.0));
+    solid::combine(&block, &[], &[step]).unwrap()
+}
+
+/// At the lowest setting a click takes the one flat side it hits, whole and nothing round the
+/// corner, however its triangles lie.
+#[test]
+fn the_smallest_area_is_one_flat_side() {
+    // The floor of the step, its back wall and a large side.
+    let sides = [(DVec3::new(36.0, 4.0, 26.0), DVec3::Z), (DVec3::new(30.0, 4.0, 30.0), DVec3::X), (DVec3::new(0.0, 15.0, 30.0), -DVec3::X)];
+    for (s, sides) in [(Surface::new(stepped()), &sides[..]), (fine(stepped(), 1.5), &sides[..2])] {
+        for &(p, n) in sides {
+            let on = fill(&s, 0.0, p);
+            let flat = |t: usize| s.m.normal(t).dot(n) > 0.99 && (s.m.centroid(t) - p).dot(n).abs() < 1e-3;
+            assert!((0..on.len()).all(|t| on[t] == flat(t)), "the side at {p}, {} triangles", s.m.t.len());
+        }
+    }
+}
+
+/// Slivers of a fine round shape next to a large wall belong to the round one.
+#[test]
+fn an_area_has_no_teeth_beside_a_large_wall() {
+    let dome = ball(DVec3::ZERO, 20.0, 96);
+    let fin = box_mesh(DVec3::new(-4.0, -30.0, 0.0), DVec3::new(4.0, 30.0, 32.0));
+    let s = Surface::new(solid::combine(&dome, &[fin], &[]).unwrap());
+    let on = fill(&s, 0.2, DVec3::new(4.0, 0.0, 28.0));
+    let round = |t: usize| s.m.normal(t).dot(s.m.centroid(t).normalize()) > 0.99 && s.m.centroid(t).x.abs() > 4.0 + 1e-6;
+    assert!(on.iter().any(|x| *x));
+    assert_eq!((0..on.len()).filter(|&t| on[t] && round(t)).count(), 0, "teeth");
+}
+
+/// Without smoothing the cut runs along the edge of the paint, and on flat panels it does so with
+/// smoothing too.
+#[test]
+fn the_seam_follows_the_paint() {
+    let s = fine(stepped(), 1.5);
+    let on: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t).z > if s.m.centroid(t).x > 29.9 && s.m.centroid(t).y < 9.1 { 26.1 } else { 30.0 }).collect();
+    let mut edge = Vec::new();
+    for t in 0..on.len() {
+        for k in (0..3).filter(|&k| on[t] && !on[s.nb[t][k] as usize]) {
+            edge.push([s.m.v[s.m.t[t][k] as usize], s.m.v[s.m.t[t][(k + 1) % 3] as usize]]);
+        }
+    }
+    let off = |p: DVec3| {
+        let to = |[a, b]: &[DVec3; 2]| p.distance(a.lerp(*b, ((p - *a).dot(*b - *a) / a.distance_squared(*b)).clamp(0.0, 1.0)));
+        edge.iter().map(to).fold(f64::INFINITY, f64::min)
+    };
+    let furthest = |rounds: usize| {
+        let r = keymaster_core::cut::rings(&s.m, &s.nb, &s.seam_field(&on, rounds));
+        r.iter().flat_map(|r| &r.p).map(|p| off(*p)).fold(0.0, f64::max)
+    };
+    assert!(furthest(1) < 0.01, "{} mm off", furthest(1));
+    assert!(furthest(29) < 1.5, "{} mm off", furthest(29));
+}
+
+/// A seam that is flat but for one step gets a flat face, not a warped one: hardly larger than it
+/// has to be, on both parts.
+#[test]
+fn a_stepped_seam_gets_a_plain_face() {
+    let s = fine(stepped(), 1.5);
+    let on: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t)).map(|c| c.z > 30.0 && !(c.x > 38.0 && c.y > 20.0 && c.z < 34.0)).collect();
+    let faces = assert_clean(&s, &on, "stepped");
+    assert_eq!(faces.len(), 1);
+    let f = &faces[0].skin;
+    let area = |t: usize| f.cross(t).length() / 2.0;
+    let (all, level): (f64, f64) = (0..f.t.len()).fold((0.0, 0.0), |a, t| (a.0 + area(t), a.1 + if f.normal(t).z.abs() > 0.99 { area(t) } else { 0.0 }));
+    assert!(level > all * 0.75, "{level:.0} of {all:.0} mm2 are flat");
+}

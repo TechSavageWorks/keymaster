@@ -113,6 +113,26 @@ impl App {
             .map(|(_, id, o)| (id, o, d))
     }
 
+    /// The place on a model under a screen point, as it is shown.
+    fn spot(&self, rect: Rect, p: Pos2) -> Option<DVec3> {
+        let (o, d) = self.cam.ray(rect, p);
+        let o = self.into_view(o, d)?;
+        let whole = self.part_at(rect, p).and_then(|(id, o, d)| {
+            let p = self.parts.iter().find(|p| p.id == id)?;
+            p.surf.pick(o, d).map(|h| h.p + self.part_offset(p))
+        });
+        // The pieces of a planned cut have no tree to look things up in.
+        let apart = self.ready.iter().flatten().filter(|_| self.pulled()).flat_map(|r| {
+            let home = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
+            r.plan.pieces.parts.iter().enumerate().filter_map(move |(i, m)| {
+                let by = home + self.piece_offset(r, i);
+                let hits = (0..m.t.len()).filter_map(|t| keymaster_core::bvh::ray_tri(m, t, o - by, d)).filter(|h| h.t > 0.0);
+                hits.min_by(|a, b| a.t.total_cmp(&b.t)).map(|h| h.p + by)
+            })
+        });
+        whole.into_iter().chain(apart).min_by(|a, b| a.distance_squared(o).total_cmp(&b.distance_squared(o)))
+    }
+
     /// The ray in the current part's space.
     fn own_ray(&self, rect: Rect, p: Pos2) -> Option<(DVec3, DVec3)> {
         let part = self.current()?;
@@ -311,6 +331,7 @@ impl App {
             scale: ppp,
             sky: pal.sky.map(rgba),
             see_through: self.see_through,
+            wire: self.wire,
             cut: self.section.map(|s| s.plane()),
             mid: (all.center(), all.size().length() + self.spread_mm() * 2.0),
             aim: ([accent, rgba(pal.erase)], match self.drag {
@@ -401,6 +422,11 @@ impl App {
         for (i, p) in self.key_dots(rect).into_iter().enumerate() {
             let hot = self.drag == Drag::Key(i) || self.hover.is_some_and(|h| h.distance(p) < 10.0);
             paint.circle(p, if hot { 7.0 } else { 5.0 }, pal.text, Stroke::new(2.0, pal.bg));
+        }
+        if let Some(c) = self.pivot.filter(|_| self.drag == Drag::Orbit).and_then(|p| self.cam.project(rect, p)) {
+            paint.circle_stroke(c, 8.0, Stroke::new(4.0, pal.bg.gamma_multiply(0.7)));
+            paint.circle_stroke(c, 8.0, Stroke::new(2.0, pal.accent));
+            paint.circle(c, 2.5, pal.accent, Stroke::new(1.0, pal.bg));
         }
         if let Drag::Frame { erase, .. } = self.drag {
             let col = if erase { pal.erase } else { pal.accent };
@@ -629,10 +655,20 @@ impl App {
         }
         if resp.drag_started() && self.drag == Drag::None {
             self.drag = self.start_drag(ui, rect, origin, mods);
+            if self.drag == Drag::Orbit {
+                // Beside the model it goes on turning round the last spot.
+                self.pivot = self.spot(rect, origin).or(self.pivot);
+                if let Some(p) = self.pivot {
+                    self.cam.attend(p);
+                }
+            }
         }
         match self.drag {
             Drag::None => {}
-            Drag::Orbit => self.cam.orbit(delta),
+            Drag::Orbit => match self.pivot {
+                Some(p) => self.cam.orbit_round(p, delta),
+                None => self.cam.orbit(delta),
+            },
             Drag::Pan => self.cam.pan(delta, rect),
             Drag::Paint { erase } => {
                 if delta != Vec2::ZERO {

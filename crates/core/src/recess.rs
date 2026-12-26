@@ -80,8 +80,9 @@ fn capped(part: &TriMesh, on: &HashSet<Key>, tris: &HashSet<[Key; 3]>) -> Vec<bo
         .collect()
 }
 
-/// For every edge of the rim: the angle inside the part, in degrees.
-fn edges(part: &TriMesh, cap: &[bool]) -> HashMap<(Key, Key), f64> {
+/// For every edge of the rim: the angle inside the part, in degrees. It counts how the face lies
+/// `over` this far, so a small step up or down to the seam doesn't make the edge a sharp one.
+fn edges(part: &TriMesh, cap: &[bool], skin: (&TriMesh, &Bvh), way: DVec3, over: f64) -> HashMap<(Key, Key), f64> {
     let nb = part.neighbors();
     let mut out = HashMap::new();
     for t in (0..part.t.len()).filter(|&t| cap[t]) {
@@ -92,7 +93,17 @@ fn edges(part: &TriMesh, cap: &[bool]) -> HashMap<(Key, Key), f64> {
             }
             let (a, b) = (part.v[part.t[t][k] as usize], part.v[part.t[t][(k + 1) % 3] as usize]);
             let along = (b - a).normalize_or_zero();
-            let (n, o) = (part.normal(t), part.normal(u as usize));
+            let (mut n, o) = (part.normal(t), part.normal(u as usize));
+            let mid = (a + b) / 2.0;
+            let aside = way.cross(along).normalize_or_zero();
+            let from = mid + if aside.dot(n.cross(along)) < 0.0 { -aside } else { aside } * over;
+            let there = [way, -way].iter().filter_map(|w| skin.1.ray(skin.0, from, *w, 0.0, over * 2.0)).min_by(|a, b| a.t.total_cmp(&b.t));
+            if let Some(h) = there {
+                let flat = (h.p - mid).cross(along).normalize_or_zero();
+                if flat != DVec3::ZERO {
+                    n = if flat.dot(n) < 0.0 { -flat } else { flat };
+                }
+            }
             let inside = std::f64::consts::PI - n.cross(o).dot(along).atan2(n.dot(o));
             out.insert((key(a), key(b)), inside.to_degrees());
         }
@@ -124,9 +135,12 @@ fn one(f: &CutFace, pa: &TriMesh, pb: &TriMesh, m: &TriMesh, tree: &Bvh, r: &Rec
     }
 
     // The side with the sharper edges goes into the other.
-    let (ea, eb) = (edges(pa, &ca), edges(pb, &cb));
     let length: Vec<f64> = (0..n).map(|i| at(i).distance(at(i + 1))).collect();
     let whole: f64 = length.iter().sum();
+    // Small faces get a shallower one.
+    let r = &Recess { depth: r.depth.min(whole * SMALL), ..*r };
+    let own = Bvh::new(s);
+    let [ea, eb] = [(pa, &ca), (pb, &cb)].map(|(p, c)| edges(p, c, (s, &own), f.frame.n, r.depth));
     let side = |e: &HashMap<(Key, Key), f64>, back: bool| -> Option<Vec<f64>> {
         (0..n)
             .map(|i| {
@@ -143,9 +157,6 @@ fn one(f: &CutFace, pa: &TriMesh, pb: &TriMesh, m: &TriMesh, tree: &Bvh, r: &Rec
         return None;
     }
     let (way, plug) = if a_goes { (f.frame.n, &ea) } else { (-f.frame.n, &eb) };
-
-    // Small faces get a shallower one.
-    let r = &Recess { depth: r.depth.min(whole * SMALL), ..*r };
 
     // Toward the middle, across the direction it goes in. The line is smoothed a little for it.
     let step = whole / n as f64;
@@ -229,8 +240,7 @@ fn one(f: &CutFace, pa: &TriMesh, pb: &TriMesh, m: &TriMesh, tree: &Bvh, r: &Rec
     // A new face from there, in the frame of the old one.
     let low: Vec<DVec3> = (0..n).map(|i| if deep[i] > 0.0 { foot(i, deep[i]) } else { at(i) }).collect();
     let low = [low];
-    let mut floor = cap::fill(&low, &f.frame, true);
-    cap::hold_inside(&mut floor, &low, m, tree, &|_| 0);
+    let (_, floor) = cap::fitted(&low, &f.frame, m, tree, &|_| 0);
     if floor.rough {
         return None;
     }

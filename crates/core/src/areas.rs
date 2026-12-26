@@ -19,15 +19,30 @@ use std::sync::Arc;
 const PATCHES: f64 = 14_000.0;
 /// How far directions are evened out first, in patches, so the grain of a scan is not a fold.
 const EVEN: f64 = 0.35;
+/// Up to what share of a patch a triangle still counts as grain in full.
+const GRAIN: f64 = 0.11;
 /// How much way a full turn inward is worth, in patches, when looking for the nearest patch.
 const FOLD_WAY: f64 = 1.5;
 /// Folds slighter than this, in radians, count as smooth; sharper than `DEEP` they are all alike.
 const SLIGHT: f64 = 0.12;
 const DEEP: f64 = 1.3;
+/// Where the surface bends more than this between two triangles, in radians, inward or outward, a
+/// patch ends, so an area never takes a bite out of what lies round the corner.
+const CREASE: f64 = 0.5;
+/// Directions are evened out only between triangles that look about the same way, so a crease
+/// stays a crease: in full up to the first angle's cosine, and not at all past the second's.
+const ALIKE: (f64, f64) = (0.94, 0.7);
+/// The smallest details end where the surface bends this much, in radians, at level 0; `FINEST`
+/// is the level from which bends no longer count.
+const BENDS: (f64, f64) = (0.35, 1.8);
+const FINEST: f64 = 0.1;
 /// What a border counts for that has no fold at all.
 const PLAIN: f64 = 0.12;
 /// How much more firmly large areas stand than small ones of the same shape.
 const BY_SIZE: f64 = 0.2;
+/// How much more firmly an area has to stand apart than it holds together, as a logarithm. Less
+/// is chance: a smooth surface has no areas.
+const SURE: f64 = 0.15;
 /// How firmly a closed shell stands apart from the others.
 const ALONE: f64 = 3.0;
 /// The smallest and largest share of the model a brush offers as one area.
@@ -58,17 +73,20 @@ struct Node {
     held: f64,
 }
 
-/// How long a border is, and that times how far the surface folds inward along it.
+/// How long a border is, and that times how far the surface folds inward along it, and bends
+/// either way.
 #[derive(Clone, Copy, Default)]
 struct Border {
     long: f64,
     fold: f64,
+    bend: f64,
 }
 
 impl Border {
     fn add(&mut self, o: Border) {
         self.long += o.long;
         self.fold += o.fold;
+        self.bend += o.bend;
     }
 
     /// How firmly it keeps two areas apart: by its fold, and by how narrow the place is where they
@@ -107,8 +125,15 @@ impl Areas {
         let mut way: Vec<DVec3> = (0..count).into_par_iter().map(|t| m.normal(t)).collect();
         let edge = (all / count.max(1) as f64).sqrt() * 1.5;
         let rounds = if edge < size * 0.5 { (size * EVEN / edge).powi(2).ceil().min(40.0) as usize } else { 0 };
+        // A triangle about as large as a patch is no grain, and next to it a sliver would only take
+        // over its direction.
+        let grain: Vec<f64> = area.iter().map(|a| a * (2.0 - a / (size * size * GRAIN)).clamp(0.0, 1.0)).collect();
+        // The same without evening out what is a crease.
+        let mut keen = way.clone();
         for _ in 0..rounds {
-            way = (0..count).into_par_iter().map(|t| beside(t).fold(way[t] * area[t], |n, o| n + way[o] * area[o]).normalize_or(way[t])).collect();
+            let alike = |a: DVec3, b: DVec3| ((a.dot(b) - ALIKE.1) / (ALIKE.0 - ALIKE.1)).clamp(0.0, 1.0);
+            keen = (0..count).into_par_iter().map(|t| beside(t).fold(keen[t] * area[t], |n, o| n + keen[o] * grain[o] * alike(keen[t], keen[o])).normalize_or(keen[t])).collect();
+            way = (0..count).into_par_iter().map(|t| beside(t).fold(way[t] * area[t], |n, o| n + way[o] * grain[o]).normalize_or(way[t])).collect();
         }
         // How far the surface turns between two neighbors, less than zero where it folds inward.
         let turn = |a: usize, b: usize| {
@@ -120,6 +145,8 @@ impl Areas {
             let t = turn(a, b);
             (mid[a].distance(mid[b]) + size * FOLD_WAY * if t < 0.0 { -t } else { t * 0.4 }, (-t).max(0.0))
         };
+
+        let same = |a: usize, b: usize| keen[a].dot(keen[b]) > CREASE.cos();
 
         // Starts one patch apart, then every triangle goes with the nearest.
         let reach = size * 0.9;
@@ -139,7 +166,7 @@ impl Areas {
                 if d > far[t as usize] {
                     continue;
                 }
-                for o in beside(t as usize) {
+                for o in beside(t as usize).filter(|o| same(t as usize, *o)) {
                     let to = d + step(t as usize, o).0;
                     if to <= reach && to < far[o] {
                         far[o] = to;
@@ -161,7 +188,7 @@ impl Areas {
             if d > far[t] {
                 continue;
             }
-            for o in beside(t) {
+            for o in beside(t).filter(|o| same(t, *o)) {
                 let (by, fold) = step(t, o);
                 if d + by < far[o] {
                     far[o] = d + by;
@@ -182,7 +209,7 @@ impl Areas {
                     let long = m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize]);
                     // All the way from one middle to the other, so a groove counts too.
                     let fold = (folded[t] + folded[o] + (-turn(t, o)).max(0.0) - SLIGHT).clamp(0.0, DEEP);
-                    next[patch[t] as usize].entry(patch[o]).or_default().add(Border { long, fold: long * fold });
+                    next[patch[t] as usize].entry(patch[o]).or_default().add(Border { long, fold: long * fold, bend: long * keen[t].angle_between(keen[o]) });
                 }
             }
         }
@@ -327,7 +354,7 @@ impl Areas {
                     let inward = (b - a).dot(s.m.centroid(o) - s.m.centroid(t)) < 0.0;
                     let fold = if inward { (a.dot(b).clamp(-1.0, 1.0).acos() - SLIGHT).clamp(0.0, DEEP) } else { 0.0 };
                     // Seen from one side only, and the first time from both.
-                    there.entry((patch[t], patch[o])).or_default().add(Border { long: long * 2.0, fold: long * 2.0 * fold });
+                    there.entry((patch[t], patch[o])).or_default().add(Border { long: long * 2.0, fold: long * 2.0 * fold, bend: long * 2.0 * a.angle_between(b) });
                 }
             }
         }
@@ -344,11 +371,17 @@ impl Areas {
         let weight = 0.7 + 0.9 * level.clamp(0.0, 1.0);
         let mut below = vec![0.0; self.nodes.len()];
         let mut whole = vec![false; self.nodes.len()];
+        // What doesn't stand apart at all.
+        let mut crumb = vec![false; self.nodes.len()];
         for (i, n) in self.nodes.iter().enumerate() {
             let share = n.area / self.all;
             let round = if n.up == NONE { ALONE * n.held } else { self.nodes[n.up as usize].held };
-            let stands = (round / n.held.max(0.01)).max(1.0).ln();
+            // Any area could be halved where nothing folds, so it is held no less firmly than that.
+            let plain = PLAIN * 0.5f64.sqrt() * (share / 2.0).powf(BY_SIZE);
+            let stands = (round / n.held.max(plain)).max(1.0).ln();
+            let stands = (stands - SURE).max(0.0);
             let own = if (SMALLEST..=LARGEST).contains(&share) { stands * share.powf(weight) } else { 0.0 };
+            crumb[i] = own <= 0.0 && share <= LARGEST;
             whole[i] = share < SMALLEST || (own >= below[i] && share <= LARGEST);
             if n.up != NONE {
                 below[n.up as usize] += f64::max(own, below[i]);
@@ -366,7 +399,61 @@ impl Areas {
                 NONE
             };
         }
-        (0..self.count as usize).map(|p| if to[p] == NONE { p as u32 } else { to[p] }).collect()
+        let mut out: Vec<u32> = (0..self.count as usize).map(|p| if to[p] == NONE { p as u32 } else { to[p] }).collect();
+        self.sweep(&mut out, &crumb);
+        if level < FINEST {
+            self.by_bends(&mut out, BENDS.0 + (BENDS.1 - BENDS.0) * level.max(0.0) / FINEST);
+        }
+        out
+    }
+
+    /// What is too small for an area or doesn't stand apart, and is only on its own because it was
+    /// joined late, goes with the area beside it that it runs on into without a bend.
+    fn sweep(&self, division: &mut [u32], crumb: &[bool]) {
+        let small = |a: u32| crumb[a as usize];
+        let mut beside: HashMap<u32, HashMap<u32, f64>> = HashMap::new();
+        for (a, b, e) in self.borders.iter().filter(|(_, _, e)| e.bend <= SLIGHT * e.long && e.fold <= 0.0) {
+            for (a, b) in [(*a, *b), (*b, *a)].map(|(a, b)| (division[a as usize], division[b as usize])).into_iter().filter(|(a, b)| a != b && small(*a)) {
+                *beside.entry(a).or_default().entry(b).or_default() += e.long;
+            }
+        }
+        // From one to the next until there is a real area.
+        let mut goes: HashMap<u32, u32> = HashMap::new();
+        loop {
+            let next: Vec<(u32, u32)> = beside
+                .iter()
+                .filter(|(a, _)| !goes.contains_key(a))
+                .filter_map(|(a, n)| {
+                    let known = n.iter().filter_map(|(b, l)| if small(*b) { goes.get(b).map(|g| (*g, *l)) } else { Some((*b, *l)) });
+                    known.max_by(|x, y| x.1.total_cmp(&y.1).then(y.0.cmp(&x.0))).map(|b| (*a, b.0))
+                })
+                .collect();
+            if next.is_empty() {
+                break;
+            }
+            goes.extend(next);
+        }
+        division.iter_mut().for_each(|d| *d = goes.get(d).copied().unwrap_or(*d));
+    }
+
+    /// Divides areas further where the surface bends more than `most`, down to single flat pieces.
+    fn by_bends(&self, division: &mut [u32], most: f64) {
+        let mut up: Vec<u32> = (0..self.count).collect();
+        fn root(up: &mut [u32], mut i: u32) -> u32 {
+            while up[i as usize] != i {
+                up[i as usize] = up[up[i as usize] as usize];
+                i = up[i as usize];
+            }
+            i
+        }
+        for (a, b, e) in &self.borders {
+            if division[*a as usize] == division[*b as usize] && e.bend <= most * e.long {
+                let (a, b) = (root(&mut up, *a), root(&mut up, *b));
+                up[a.max(b) as usize] = a.min(b);
+            }
+        }
+        // Named after one of their patches, so names stay apart from those of joined areas.
+        (0..self.count).for_each(|p| division[p as usize] = root(&mut up, p));
     }
 }
 

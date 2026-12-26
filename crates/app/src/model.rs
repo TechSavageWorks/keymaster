@@ -11,6 +11,7 @@ use keymaster_core::seat::seat;
 use keymaster_core::select::Surface;
 use keymaster_core::solid::Seam;
 use keymaster_core::{io, solid};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -114,6 +115,41 @@ pub struct Plan {
     pub layer: Option<f64>,
     /// Only the largest painted area is cut off. The others are just patches.
     pub stray: bool,
+    /// Where the cut doesn't run along the edge of the paint itself.
+    pub edge: Edge,
+}
+
+/// Triangles a painted cut takes otherwise than painted, with how far inside each corner is, from
+/// -1 to 1. The seam crosses where that is zero.
+pub type Edge = Vec<(usize, [f32; 3])>;
+
+/// Compares a cut with the paint, from the triangles it runs over outward.
+fn edge(s: &Surface, mask: &[bool], field: &[f64], crossed: Vec<usize>) -> Edge {
+    let at = |t: usize| s.m.t[t].map(|k| field[k as usize]);
+    let least = s.m.bounds().size().length() * 1e-9;
+    let mut seen: HashSet<usize> = crossed.into_iter().collect();
+    let mut todo: Vec<usize> = seen.iter().copied().collect();
+    todo.sort_unstable();
+    let mut out = Vec::new();
+    while let Some(t) = todo.pop() {
+        let f = at(t);
+        let most = f.iter().fold(0.0, |a: f64, x| a.max(x.abs()));
+        // On the edge of the paint a corner is zero up to rounding.
+        let sides = f.map(|x| if x.abs() < (most * 1e-6).max(least) { 0.0 } else { x.signum() });
+        let (inside, outside) = (sides.contains(&1.0), sides.contains(&-1.0));
+        if inside && outside {
+            out.push((t, f.map(|x| (x / most) as f32)));
+        } else if !inside && !outside {
+            // Every corner lies on the seam, so it is as painted.
+            continue;
+        } else if inside != mask[t] {
+            out.push((t, [if inside { 1.0 } else { -1.0 }; 3]));
+        } else {
+            continue;
+        }
+        todo.extend(s.nb[t].iter().map(|n| *n as usize).filter(|n| *n < mask.len() && seen.insert(*n)));
+    }
+    out
 }
 
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
@@ -144,11 +180,22 @@ fn dabbed(p: &Pieces) -> bool {
 fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
     if let Spec::Painted { mask, smooth, flat, shift } = spec {
         let mut mask = mask.to_vec();
-        if let Some(finer) = s.held(&mut mask) {
-            let spec = Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
-            return plan_all(&Arc::new(finer), &spec, k).map(|p| Plan { surf: s.clone(), ..p });
+        let own = mask.clone();
+        let (on, from) = s.held(&mut mask, *smooth < 2).map_or((s.clone(), None), |(on, from)| (Arc::new(on), Some(from)));
+        let spec = Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
+        let (p, field, mut crossed) = plan_on(&on, &spec, k)?;
+        if let Some(from) = from {
+            crossed.iter_mut().for_each(|t| *t = from[*t] as usize);
         }
+        // What only peels off a skin isn't cut, so the paint stays as it is.
+        let edge = if p.peel.is_none() { edge(s, &own, &field, crossed) } else { vec![] };
+        return Ok(Plan { surf: s.clone(), edge, ..p });
     }
+    plan_on(s, spec, k).map(|p| p.0)
+}
+
+/// The plan, the field it cuts along and the triangles it runs over.
+fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<(Plan, Vec<f64>, Vec<usize>), String> {
     // A plane through one spot of a seam.
     let through = |r: &cut::Ring, o: DVec3, n: DVec3| (cut::plane_field(&s.m, o, n), Some((o, n, vec![r.p[0]])));
     let run = |field: Vec<f64>, only: Option<(DVec3, DVec3, Vec<DVec3>)>, flat: bool| {
@@ -159,13 +206,14 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
             (None, Spec::Painted { .. }) => cut::Reach::Painted,
             _ => cut::Reach::Everywhere,
         };
-        let shown: Vec<Vec<DVec3>> = match &chosen {
-            Some(c) => c.iter().map(|&i| rings[i].p.clone()).collect(),
-            None => rings.iter().map(|r| r.p.clone()).collect(),
+        let pieces = cut::cut_shells(&s.m, &s.nb, s.shells(), &field, chosen.as_deref(), flat, reach)?;
+        let shown = match chosen {
+            Some(c) => c.iter().map(|&i| rings[i].clone()).collect(),
+            None => rings,
         };
-        cut::cut_shells(&s.m, &s.nb, s.shells(), &field, chosen.as_deref(), flat, reach).map(|p| (p, shown))
+        Ok((pieces, shown, field))
     };
-    let along = |f: Vec<f64>| cut::cut_painted(s, &f).map(|(p, r)| (p, r.into_iter().map(|r| r.p).collect::<Vec<_>>()));
+    let along = |f: Vec<f64>| cut::cut_painted(s, &f).map(|(p, r)| (p, r, f));
     let done = match spec {
         Spec::Plane { o, n, only } => run(cut::plane_field(&s.m, *o, *n), (!only.is_empty()).then(|| (*o, *n, only.clone())), true),
         Spec::Painted { mask, smooth, flat, shift } => {
@@ -178,16 +226,17 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
                     let (f, only) = through(r, c, -keymaster_core::cap::loop_normal(&r.p).normalize_or(DVec3::Z));
                     run(f, only, true)
                 }
-                // A seam that is all but flat gets a flat face, which fits and glues best.
+                // A seam that is all but flat gets a flat face, which fits and glues best, unless it
+                // has to stay right on the edge of the paint.
                 Some(r) => {
-                    let level = (seams(&rings).len() == 1).then(|| keymaster_core::parts::level(s, &r.p, mask)).flatten();
+                    let level = (*smooth > 1 && seams(&rings).len() == 1).then(|| keymaster_core::parts::level(s, &r.p, mask)).flatten();
                     let flat = level.and_then(|(o, n)| {
                         let (f, only) = through(r, o, n);
                         run(f, only, true).ok()
                     });
                     let long = |l: &[DVec3]| (0..l.len()).map(|i| l[i].distance(l[(i + 1) % l.len()])).sum::<f64>();
-                    let same = |p: &(Pieces, Vec<Vec<DVec3>>)| {
-                        let [a, b] = [p.1.iter().map(|l| long(l)).sum::<f64>(), long(&r.p)];
+                    let same = |p: &(Pieces, Vec<cut::Ring>, Vec<f64>)| {
+                        let [a, b] = [p.1.iter().map(|l| long(&l.p)).sum::<f64>(), long(&r.p)];
                         p.0.parts.len() == 2 && a < b * 1.25 && a > b * 0.75
                     };
                     match flat.filter(same) {
@@ -199,7 +248,7 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
             }
         }
     };
-    let (mut pieces, rings) = done.map_err(|e| match (e, spec) {
+    let (mut pieces, rings, field) = done.map_err(|e| match (e, spec) {
         (cut::CutError::Misses, Spec::Painted { mask, .. }) if mask.contains(&true) => PATCH.into(),
         (cut::CutError::Misses, Spec::Painted { .. }) => "Paint the area you want to cut off.".into(),
         (cut::CutError::StillJoined, Spec::Painted { .. }) => "The paint doesn't go all the way round yet. Turn the model and paint the sides you missed, or take the whole part.".into(),
@@ -227,7 +276,9 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
     }
     // Nobody wants keys on a skin.
     let joints = if peel.is_some() { vec![] } else { joints::place(&s.m, &s.tree, &pieces.faces, k) };
-    Ok(Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings, peel, layer, stray: false })
+    let crossed = rings.iter().flat_map(|r| r.crossed()).collect();
+    let rings = rings.into_iter().map(|r| r.p).collect();
+    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings, peel, layer, stray: false, edge: vec![] }, field, crossed))
 }
 
 /// The seams among the lines round a painted area. Crumbs where the brush just missed a triangle
@@ -315,7 +366,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings) 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![], peel: None, layer: None, stray: false };
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![], peel: None, layer: None, stray: false, edge: vec![] };
                     let (got, w) = finish(&p, &pl);
                     warnings.extend(w);
                     next.extend(got);
@@ -631,6 +682,38 @@ mod tests {
         let again = cut(owner, if z > 40.0 { 20.0 } else { 60.0 });
         assert!(again.iter().map(|p| p.keys.len()).sum::<usize>() > n, "old and new keys are all kept");
         assert!(again.iter().all(|p| p.mesh().health().closed() && p.mesh().volume() > 0.0));
+    }
+
+    /// What is shown as painted is what comes off, also where smoothing moves the cut.
+    #[test]
+    fn the_paint_shows_where_the_cut_runs() {
+        let block = Surface::new(box_mesh(DVec3::ZERO, DVec3::new(20.0, 20.0, 40.0)));
+        let s = Arc::new(Surface::new(block.refine(|_, _| 1.0, &mut vec![false; block.m.t.len()]).unwrap()));
+        let ragged = |c: DVec3| c.z > 20.0 + (c.x * 3.0).sin() + (c.y * 3.0).cos();
+        let mask: Vec<bool> = (0..s.m.t.len()).map(|t| ragged(s.m.centroid(t))).collect();
+        for smooth in [1, 14, 29] {
+            let spec = Spec::Painted { mask: Arc::new(mask.clone()), smooth, flat: false, shift: 0.0 };
+            let p = plan(&s, &spec, &Settings { kind: keymaster_core::joints::Kind::None, ..Settings::default() }).unwrap();
+            // How much of the outside is shown in blue.
+            let area = |m: &TriMesh, t: usize| m.cross(t).length() / 2.0;
+            let mut shown: Vec<f64> = mask.iter().map(|m| *m as u8 as f64).collect();
+            for (t, f) in &p.edge {
+                let mut c = s.m.t[*t].map(|k| s.m.v[k as usize]).into_iter().zip(*f).collect::<Vec<_>>();
+                let cut = |a: (DVec3, f32), b: (DVec3, f32)| (a.0.lerp(b.0, (a.1 / (a.1 - b.1)) as f64), 0.0);
+                c = (0..3).flat_map(|k| {
+                    let (a, b) = (c[k], c[(k + 1) % 3]);
+                    [(a.1 >= 0.0).then_some(a), ((a.1 >= 0.0) != (b.1 >= 0.0)).then(|| cut(a, b))]
+                }).flatten().collect();
+                let inside: f64 = (2..c.len()).map(|k| (c[k - 1].0 - c[0].0).cross(c[k].0 - c[0].0).length() / 2.0).sum();
+                shown[*t] = inside / area(&s.m, *t);
+            }
+            let shown: f64 = shown.iter().enumerate().map(|(t, x)| x * area(&s.m, t)).sum();
+            let i = p.pieces.positive.iter().position(|x| *x).unwrap();
+            let off = &p.pieces.parts[i];
+            let face: f64 = p.pieces.faces.iter().map(|f| (0..f.skin.t.len()).map(|t| area(&f.skin, t)).sum::<f64>()).sum();
+            let real = (0..off.t.len()).map(|t| area(off, t)).sum::<f64>() - face;
+            assert!((shown - real).abs() < real * 0.005, "smooth {smooth}: {shown:.1} mm2 shown, {real:.1} come off");
+        }
     }
 
     #[test]

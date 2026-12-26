@@ -321,6 +321,10 @@ pub struct App {
     /// a part that was just clicked never looks cut already.
     pub peek: bool,
     pub see_through: bool,
+    /// The edges of the triangles are drawn over the parts.
+    pub wire: bool,
+    /// What the view turns round: where the mouse last took hold of a model.
+    pub pivot: Option<DVec3>,
     pub section: Option<Section>,
     pub thin: crate::thinview::ThinView,
 
@@ -413,6 +417,8 @@ impl App {
             spread: 0.0,
             peek: false,
             see_through: false,
+            wire: false,
+            pivot: None,
             section: None,
             thin: Default::default(),
             previewer: Previewer::new(move || wake.request_repaint()),
@@ -510,6 +516,7 @@ impl App {
                         self.fit_keys_to_model();
                         self.select(Some(first));
                         self.cam.frame(bounds(&self.parts), true);
+                        self.pivot = None;
                         self.saved = true;
                     }
                 }
@@ -627,6 +634,7 @@ impl App {
             Ready { plan, pieces, keys }
         }));
         self.mark_missed();
+        self.repaint_mask();
     }
 
     fn key_meshes(&self, plan: &Plan) -> Vec<GpuMesh> {
@@ -927,9 +935,16 @@ impl App {
             return;
         }
         let Some(Ok(r)) = self.ready.take() else { return };
+        // Nobody should have to look for a key that isn't there.
+        let bare = r.plan.settings.kind != Kind::None && r.plan.joints.iter().all(|j| j.problem.is_some());
+        let what = match r.plan.pieces.faces.len() {
+            _ if !bare => "",
+            0 => "Cut. The parts are separate blocks that only touch, so there is no key between them.",
+            _ => "Cut without a key: where the parts meet is too narrow for one. Glue them there.",
+        };
         self.work("Cutting and adding keys", move || {
             let (parts, warnings) = model::finish(&part, &r.plan);
-            Done::Replaced { id, parts, warnings, what: "", was_cut: true }
+            Done::Replaced { id, parts, warnings, what, was_cut: true }
         });
     }
 
@@ -1152,7 +1167,12 @@ impl App {
         let g = self.gpu.entry(key).or_insert_with(|| self.render.upload(&p.surf.m, Some(&p.surf.nb)));
         // What is lit up belongs to the surface in hand, which may just have been divided.
         let over: &[usize] = if self.folds.tris.last().is_some_and(|t| *t < p.mask.len()) { &self.folds.tris } else { &[] };
-        self.render.paint_all(g, &p.mask, if p.marked { &p.missed.0 } else { &[] }, over);
+        // Colored as far as the cut really goes, once that is known.
+        let edge: &[_] = match &self.ready {
+            Some(Ok(r)) if self.answered == self.ticket && Arc::ptr_eq(&r.plan.surf, &p.surf) && matches!(self.drag, crate::viewport::Drag::None) => &r.plan.edge,
+            _ => &[],
+        };
+        self.render.paint_all(g, &p.mask, edge, if p.marked { &p.missed.0 } else { &[] }, over);
     }
 
     /// One touch of the brush. `eye` and `dir` are a ray in the part's own space.

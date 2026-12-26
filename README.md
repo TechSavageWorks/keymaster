@@ -45,6 +45,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Paint:** mark the area to cut off. **Fill** reads how the model folds and takes a whole helmet, boot or arm with one touch, and **Area size** sets how much. Stripes on the model show what a click will paint before you click. Or use a brush on the surface, a brush right through the model, a **Box** or a **Lasso**.
 - **Touch it up:** switch between **Paint** and **Erase**, or hold Shift for a moment; what would be erased shows in pink stripes. **Grow** and **Shrink** the painted area step by step, and **Fill gaps** paints the slivers you missed.
 - **Seams where you want them:** cuts follow the fold around a part, and **Move seam** shifts them a little either way. **Smooth** evens them out.
+- **Plain cut faces:** every cut gets the simplest face its outline allows, flat or gently bent, so both parts are clean to print and glue. What is blue is what comes off.
 - **Edges that don't break:** where a cut would leave a thin, sharp edge, **Sturdy edges** gives it a small wall and lets the part into a matching recess.
 - **One selection for every tool:** take a part with **Part**, Shift+click to add another, then switch to **Paint** and keep going.
 - **Outline:** click points around an area. The line can follow creases and folds, and around something that stands on a flat face the cut comes out flat and flush.
@@ -52,6 +53,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Made of many blocks? No problem:** a cut goes through every overlapping piece at that spot, and the rest stays with what it is attached to.
 - **No peeled-off skins:** when only the surface is painted, Keymaster says so and offers the whole part instead.
 - **Put parts back together:** choose the parts that belong together and press **Combine into one**. The cut and its keys close again.
+- **Wireframe:** see the triangles over the model, together with any tool.
 - **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves the parts away from each other. Nothing is cut until you press **Cut**.
 - **See through:** turns the parts to glass so the keys inside them show, before and after the cut.
 - **Section:** opens the model along X, Y or Z to look at a cross section. It starts at a key, and a slider moves it. Only the view changes, never the model.
@@ -167,11 +169,11 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 | Keys | What they do |
 | --- | --- |
-| Drag, or right-drag | Turn the view |
+| Drag, or right-drag | Turn the view around the spot under the pointer |
 | Middle-drag, or Shift + right-drag | Move the view |
 | Wheel | Zoom to the pointer |
 | F | Show everything |
-| X, C, T | See through, Section, Thin spots |
+| X, W, C, T | See through, Wireframe, Section, Thin spots |
 | 1 to 6 | Choose a cutting tool |
 | Enter | Cut |
 | Ctrl+click, Ctrl+J | Choose more parts, combine them |
@@ -196,7 +198,7 @@ Keymaster looks for a new release on GitHub when it starts and while it is open.
 
 ## Troubleshooting
 
-- **"No key fits here":** the cut face is small. Lower **Largest**, lower **Thinnest wall** under **More key settings**, or move the cut.
+- **"Too narrow for a key":** the parts meet in a small or narrow face. Lower **Largest**, lower **Thinnest wall** under **More key settings**, move the cut, or glue the part on without a key.
 - **Pointing at a part colors nothing:** Keymaster is still finding the parts, or the spot belongs to the body. A model of a million triangles can take half a minute on a slow computer. Choose **Right where I click**, or place a **Plane** cut.
 - **A cut goes through more than you wanted:** choose **One spot only**.
 - **A cut made too many parts:** Ctrl+click the ones that belong together and press **Combine into one**.

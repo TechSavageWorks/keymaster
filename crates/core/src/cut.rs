@@ -30,6 +30,10 @@ impl Ring {
     pub fn triangle(&self) -> usize {
         self.tris[0] as usize
     }
+    /// All of them.
+    pub fn crossed(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tris.iter().map(|t| *t as usize)
+    }
 }
 
 /// One cut face shared by two of the resulting pieces.
@@ -502,16 +506,16 @@ fn cut_within(
         let ids: Vec<u32> = group.iter().flat_map(|&r| ring_verts[r].iter().copied()).collect();
         let c = outer.iter().sum::<DVec3>() / outer.len() as f64;
         let frame = Frame::new(c, cap::loop_normal(&loops[0]));
-        let mut filled = cap::fill(&loops, &frame, !flat);
-        if let Some(tree) = tree.filter(|_| !flat) {
-            // The face looks away from the positive piece.
-            let side = |t: usize| match m.t[t].map(|k| f[k as usize] >= 0.0) {
-                [true, true, true] => 1,
-                [false, false, false] => -1,
-                _ => 0,
-            };
-            cap::hold_inside(&mut filled, &loops, m, tree, &side);
-        }
+        let side = |t: usize| match m.t[t].map(|k| f[k as usize] >= 0.0) {
+            [true, true, true] => 1,
+            [false, false, false] => -1,
+            _ => 0,
+        };
+        // The face looks away from the positive piece.
+        let (frame, filled) = match tree.filter(|_| !flat) {
+            Some(tree) => cap::fitted(&loops, &frame, m, tree, &side),
+            None => (frame, cap::fill(&loops, &frame, !flat)),
+        };
         if filled.rough {
             out.warnings.push("One cut face folds over itself. Try moving the cut a little.".into());
         }

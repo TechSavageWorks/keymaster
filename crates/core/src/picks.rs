@@ -110,6 +110,17 @@ impl Picks {
                 if share > MOST {
                     continue;
                 }
+                // Half a chest with a whole arm on it is no part. The arm comes off at its own joint.
+                let own = m.iter().map(|&p| size[p as usize]).sum::<f64>() / total;
+                let mut brought = on.clone();
+                m.iter().for_each(|&p| brought[p as usize] = false);
+                let carries = |(k, on): (usize, &Vec<f64>)| {
+                    let limb = all[k].share;
+                    limb > own && on.iter().zip(&brought).filter(|(_, b)| **b).map(|(a, _)| a).sum::<f64>() > limb * total * SAME
+                };
+                if share > own * 2.0 && necks.iter().enumerate().any(carries) {
+                    continue;
+                }
                 // Of two so different in size, neither can stand for the other.
                 let close = |a: &Pick| a.share.min(share) > a.share.max(share) * SAME;
                 let best = all.iter().enumerate().filter(|(_, a)| close(a)).map(|(i, a)| (same(a, &on, share), i)).max_by(|a, b| a.0.total_cmp(&b.0));

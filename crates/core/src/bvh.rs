@@ -282,7 +282,8 @@ fn box_dist2(b: &Aabb, p: DVec3) -> f64 {
     (b.min - p).max(p - b.max).max(DVec3::ZERO).length_squared()
 }
 
-fn ray_tri(m: &TriMesh, i: usize, o: DVec3, d: DVec3) -> Option<Hit> {
+/// Where a ray hits one triangle.
+pub fn ray_tri(m: &TriMesh, i: usize, o: DVec3, d: DVec3) -> Option<Hit> {
     let [a, b, c] = m.tri(i);
     let (e1, e2) = (b - a, c - a);
     let p = d.cross(e2);

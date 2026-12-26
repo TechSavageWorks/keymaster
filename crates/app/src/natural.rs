@@ -258,7 +258,7 @@ impl App {
             if Some(k) != want.map(|w| w.0) {
                 let n = self.parts.iter().find(|p| Arc::as_ptr(&p.surf) as usize == k).map(|p| p.mesh().t.len());
                 if let (Some(g), Some(n)) = (self.gpu.get(&k), n) {
-                    self.render.paint_all(g, &vec![false; n], &[], &[]);
+                    self.render.paint_all(g, &vec![false; n], &[], &[], &[]);
                 }
                 if self.paint.as_ref().is_some_and(|p| Arc::as_ptr(&p.surf) as usize == k) {
                     self.repaint_mask();

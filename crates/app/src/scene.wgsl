@@ -3,7 +3,7 @@ struct Frame {
     eye: vec4<f32>,
     right: vec4<f32>,
     up: vec4<f32>,
-    // Width, height, pixels per point, unused.
+    // Width, height, pixels per point, 1 to draw the edges of the triangles.
     view: vec4<f32>,
     // Cross section: what lies beyond this plane is hidden. Normal and distance.
     cut: vec4<f32>,
@@ -36,17 +36,32 @@ struct MeshOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) paint: f32,
+    // Which corner of its triangle: how far from the side across from each.
+    @location(3) corner: vec3<f32>,
 }
 
 @vertex
-fn mesh_vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) paint: f32) -> MeshOut {
+fn mesh_vs(@builtin(vertex_index) i: u32, @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) paint: f32) -> MeshOut {
     var o: MeshOut;
+    let k = i % 3u;
+    o.corner = vec3(f32(k == 0u), f32(k == 1u), f32(k == 2u));
     o.world = p + item.move_by.xyz;
     o.clip = frame.clip * vec4(o.world, 1.0);
     o.clip.z -= item.look.y * o.clip.w;
     o.normal = n;
     o.paint = paint;
     return o;
+}
+
+// How much of a pixel the edges of its triangle cover. Where triangles get as small as the lines
+// they fade to a light tone, so a dense sculpt stays readable.
+fn wire(i: MeshOut) -> f32 {
+    if (frame.view.w < 0.5) { return 0.0; }
+    let step = fwidth(i.corner);
+    let near = min(min(i.corner.x / step.x, i.corner.y / step.y), i.corner.z / step.z);
+    let small = max(max(step.x, step.y), step.z) * frame.view.z;
+    let line = 1.0 - smoothstep(0.35 * frame.view.z, 0.35 * frame.view.z + 1.0, near);
+    return line * mix(0.85, 0.12, smoothstep(0.08, 0.35, small));
 }
 
 fn hidden(p: vec3<f32>) -> bool { return dot(p, frame.cut.xyz) > frame.cut.w; }
@@ -72,7 +87,7 @@ fn framed(p: vec2<f32>) -> bool {
 // Whether paint shows here, as far as the plane a part is cut at goes.
 fn reached(i: MeshOut) -> bool {
     let none = dot(item.until.xyz, item.until.xyz) < 0.5;
-    if (none || i.paint < 4.5) { return !(none && item.until.w > 0.0); }
+    if (none || i.paint < 4.5 || i.paint > 5.5) { return !(none && item.until.w > 0.0); }
     return dot(i.world, item.until.xyz) >= item.until.w;
 }
 
@@ -84,8 +99,8 @@ fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     let key = normalize(frame.right.xyz * -0.45 + frame.up.xyz * 0.65 + back * 0.75);
     let fill = normalize(frame.right.xyz * 0.8 + frame.up.xyz * -0.1 + back * 0.5);
     // 1 is painted, 2 a missed spot, 3 what a click would paint, 4 what it would erase, 5 painted
-    // up to the cut.
-    let on = (i.paint > 0.5 && i.paint < 1.5) || i.paint > 3.5;
+    // up to the cut. From 6 to 8 the cut runs across the triangle, where it is 7.
+    let on = (i.paint > 0.5 && i.paint < 1.5) || (i.paint > 3.5 && i.paint < 5.5) || i.paint > 7.0;
     // Missed spots stand out from the paint round them.
     let missed = i.paint > 1.5 && i.paint < 2.5;
     let tint = select(item.paint.rgb, vec3(0.90, 0.10, 0.12), missed);
@@ -106,7 +121,8 @@ fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     // A soft darkening toward the silhouette makes folds readable.
     let rim = 1.0 - max(dot(n, v), 0.0);
     lit *= 1.0 - 0.28 * rim * rim * rim;
-    return mix(lit, frame.aim.rgb, item.look.x);
+    lit = mix(lit, frame.aim.rgb, item.look.x);
+    return mix(lit, lit * 0.12, wire(i));
 }
 
 @fragment
@@ -120,7 +136,7 @@ fn mesh_fs(i: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<
 fn glass_fs(i: MeshOut) -> @location(0) vec4<f32> {
     if (hidden(i.world)) { discard; }
     let facing = abs(dot(normalize(i.normal), normalize(frame.eye.xyz - i.world)));
-    let a = mix(0.80, 0.34, smoothstep(0.0, 0.8, facing));
+    let a = max(mix(0.80, 0.34, smoothstep(0.0, 0.8, facing)), wire(i) * 0.7);
     return vec4(shade(i, true) * a * (1.15 + 0.65 * item.look.w), a);
 }
 
@@ -195,8 +211,13 @@ fn line_vs(
 @fragment
 fn line_fs(i: LineOut) -> @location(0) vec4<f32> { return i.color; }
 
+// Behind something: pale dashes, so it never reads as the line in front.
 @fragment
-fn ghost_fs(i: LineOut) -> @location(0) vec4<f32> { return i.color * 0.28; }
+fn ghost_fs(i: LineOut) -> @location(0) vec4<f32> {
+    let at = floor(i.clip.xy / (4.5 * frame.view.z));
+    if ((i32(at.x) + i32(at.y)) % 2 != 0) { discard; }
+    return i.color * 0.45;
+}
 
 // Behind everything: a quiet vertical gradient. Item colors are top and bottom.
 struct SkyOut { @builtin(position) clip: vec4<f32>, @location(0) t: f32 }

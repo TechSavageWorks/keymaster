@@ -131,6 +131,8 @@ pub struct View {
     pub scale: f32,
     pub sky: [[f32; 4]; 2],
     pub see_through: bool,
+    /// Shows the edges of the triangles.
+    pub wire: bool,
     /// Hides everything beyond a plane, given by its normal and distance.
     pub cut: Option<(DVec3, f64)>,
     /// Middle and half size of everything shown.
@@ -344,10 +346,11 @@ impl Renderer {
         }
     }
 
-    /// Colors all triangles.
-    pub fn paint_all(&self, g: &GpuMesh, on: &[bool], marked: &[usize], over: &[usize]) {
+    /// Colors all triangles, those in `edge` only as far as they are inside.
+    pub fn paint_all(&self, g: &GpuMesh, on: &[bool], edge: &[(usize, [f32; 3])], marked: &[usize], over: &[usize]) {
         let mut data: Vec<f32> = on.iter().flat_map(|&o| [o as u8 as f32; 3]).collect();
         // Told apart in the shader.
+        edge.iter().for_each(|(t, f)| data[t * 3..t * 3 + 3].copy_from_slice(&f.map(|f| 7.0 + f)));
         marked.iter().for_each(|&t| data[t * 3..t * 3 + 3].fill(2.0));
         over.iter().for_each(|&t| data[t * 3..t * 3 + 3].fill(if on[t] { 4.0 } else { 3.0 }));
         self.rs.queue.write_buffer(&g.paint, 0, bytemuck::cast_slice(&data));
@@ -424,7 +427,7 @@ impl Renderer {
             eye: ext(v.eye),
             right: ext(v.right),
             up: ext(v.up),
-            view: [v.size[0] as f32, v.size[1] as f32, v.scale, 0.0],
+            view: [v.size[0] as f32, v.size[1] as f32, v.scale, v.wire as u8 as f32],
             cut: v.cut.map_or([0.0, 0.0, 0.0, 1.0], |(n, d)| [n.x as f32, n.y as f32, n.z as f32, d as f32]),
             mid: [v.mid.0.x as f32, v.mid.0.y as f32, v.mid.0.z as f32, v.mid.1 as f32],
         }));
@@ -520,15 +523,15 @@ impl Renderer {
                     p.draw(0..4, 0..1);
                 }
             }
-            p.set_bind_group(1, &group, &[0]);
-            // Seams also show faintly through the model.
-            for (l, pipe) in [(&lines, &self.line), (&seams, &self.ghost_line), (&seams, &self.line)] {
+            let draw = |p: &mut wgpu::RenderPass, l: &Option<(wgpu::Buffer, u32)>, pipe: &wgpu::RenderPipeline| {
                 if let Some((b, n)) = l {
+                    p.set_bind_group(1, &group, &[0]);
                     p.set_vertex_buffer(0, b.slice(..));
                     p.set_pipeline(pipe);
                     p.draw(0..4, 0..*n);
                 }
-            }
+            };
+            draw(&mut p, &lines, &self.line);
             if v.see_through {
                 for pipe in [&self.skin, &self.glass] {
                     p.set_pipeline(pipe);
@@ -541,6 +544,9 @@ impl Renderer {
                     mesh(&mut p, k, i);
                 }
             }
+            // Once the skin is known, seams on the far side can look different, also through glass.
+            draw(&mut p, &seams, &self.ghost_line);
+            draw(&mut p, &seams, &self.line);
         }
         q.submit([enc.finish()]);
         t.id
