@@ -44,6 +44,7 @@ fill-gaps
 painted
 box 500 150 700 300
 painted
+shift 1
 clear
 tool printer
 bed 100 100 100

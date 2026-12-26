@@ -1,0 +1,300 @@
+//! What one click takes: the joints `parts` found, and the areas `areas` read from the folds,
+//! together in one list from small to large.
+//!
+//! A joint is a flat cut at a narrow place, so it is best where there is one. An area needs no
+//! narrow place: a shield, a shell, hair or a leg up to the hip only have a fold around them.
+//! Where both mean the same part, the joint wins, for its flat cut.
+
+use crate::areas::Areas;
+use crate::mesh::NONE;
+use crate::parts::Natural;
+use crate::select::Surface;
+use crate::shells::tolerance;
+use glam::DVec3;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// How finely the areas offered are divided, from small to large.
+const LEVELS: [f64; 5] = [0.15, 0.35, 0.55, 0.8, 1.0];
+/// Which of them a click takes first.
+const USUAL: usize = 2;
+/// From this much overlap two picks count as one part.
+const SAME: f64 = 0.72;
+/// Less alike than this, a joint only stands for an area whose border folds less than `CREASE`,
+/// in radians.
+const ALIKE: f64 = 0.9;
+const CREASE: f64 = 0.6;
+/// Largest share of the surface that comes off as an area. More is the body itself.
+const MOST: f64 = 0.3;
+const LEAST: f64 = 0.0015;
+/// How clearly an area has to be a part of its own: how many times larger its surface is than its
+/// opening, times how far the surface folds round it. A flat patch has 1 for the first, a half
+/// ball 2.
+const CLEAR: f64 = 0.8;
+/// Flatter than this is a panel.
+const FLAT: f64 = 1.3;
+
+/// One thing a click can take.
+pub struct Pick {
+    /// The joint it comes off at, by its place in `Natural::all`, or an area to cut round.
+    pub neck: Option<usize>,
+    /// Share of the surface.
+    pub share: f64,
+    /// Surface against opening.
+    pub out: f64,
+    /// How far the surface folds inward along its border, in radians on average.
+    pub fold: f64,
+    /// Patches it is made of, whole.
+    on: Vec<bool>,
+}
+
+pub struct Picks {
+    pub natural: Arc<Natural>,
+    /// What the areas were read from.
+    areas: Areas,
+    /// Smallest first.
+    all: Vec<Pick>,
+    /// What a click on each patch takes first, if that is an area or a joint that means the same.
+    first: Vec<Option<u32>>,
+}
+
+impl Picks {
+    /// `joints` is what `Natural::triangles` gives for this surface.
+    pub fn new(s: &Surface, natural: Arc<Natural>, joints: &[Vec<u32>]) -> Picks {
+        let areas = s.areas();
+        let size = areas.sizes(s);
+        let total: f64 = size.iter().sum::<f64>().max(1e-300);
+        // How much of every patch each joint takes off.
+        let necks: Vec<Vec<f64>> = joints
+            .iter()
+            .map(|l| {
+                let mut on = vec![0.0; size.len()];
+                l.iter().for_each(|&t| on[areas.patch[t as usize] as usize] += s.m.cross(t as usize).length() / 2.0);
+                on
+            })
+            .collect();
+        let mut all: Vec<Pick> = necks
+            .iter()
+            .enumerate()
+            .map(|(i, on)| Pick { neck: Some(i), share: on.iter().sum::<f64>() / total, out: f64::INFINITY, fold: 0.0, on: on.iter().zip(&size).map(|(o, s)| *o > s * 0.5).collect() })
+            .collect();
+        let same = |a: &Pick, on: &[bool], share: f64| {
+            let both = match a.neck {
+                Some(i) => necks[i].iter().zip(on).filter(|(_, on)| **on).map(|(a, _)| a).sum::<f64>(),
+                None => a.on.iter().zip(on).zip(&size).filter(|((a, b), _)| **a && **b).map(|(_, s)| s).sum::<f64>(),
+            } / total;
+            both / (a.share + share - both).max(1e-12)
+        };
+        let mut next = areas.beside_each();
+        for (a, b) in touching(s, size.len()) {
+            next[a as usize].push(b);
+            next[b as usize].push(a);
+        }
+        let edges = borders(s, size.len());
+        let mut first = vec![None; size.len()];
+        let mut larger: Vec<(usize, Vec<Option<u32>>)> = Vec::new();
+        for (l, level) in LEVELS.into_iter().enumerate() {
+            let of = areas.divide(level);
+            let mut members: HashMap<u32, Vec<u32>> = HashMap::new();
+            of.iter().enumerate().for_each(|(p, a)| members.entry(*a).or_default().push(p as u32));
+            let mut members: Vec<(u32, Vec<u32>)> = members.into_iter().collect();
+            members.sort_unstable_by_key(|m| m.0);
+            let mut is = vec![None; size.len()];
+            for (_, m) in members {
+                if m.iter().map(|&p| size[p as usize]).sum::<f64>() < total * LEAST {
+                    continue;
+                }
+                let on = with_ends(&next, &size, &m);
+                let share = on.iter().zip(&size).filter(|(on, _)| **on).map(|(_, s)| s).sum::<f64>() / total;
+                if share > MOST {
+                    continue;
+                }
+                // Of two so different in size, neither can stand for the other.
+                let close = |a: &Pick| a.share.min(share) > a.share.max(share) * SAME;
+                let best = all.iter().enumerate().filter(|(_, a)| close(a)).map(|(i, a)| (same(a, &on, share), i)).max_by(|a, b| a.0.total_cmp(&b.0));
+                let fold = areas.fold_round(&on);
+                let i = match best {
+                    // Not quite the same, and the fold says which is right.
+                    Some((by, i)) if by > SAME && (by > ALIKE || all[i].neck.is_none() || fold < CREASE) => i,
+                    _ => {
+                        // A whole shell has no opening.
+                        let open = opening(s, &edges, &on);
+                        let out = if open > 0.0 { share * total / open } else { f64::INFINITY };
+                        if open > 0.0 && (out * fold < CLEAR || out < FLAT) {
+                            continue;
+                        }
+                        all.push(Pick { neck: None, share, out, fold, on });
+                        all.len() - 1
+                    }
+                };
+                m.iter().for_each(|&p| is[p as usize] = Some(i as u32));
+            }
+            if l >= USUAL {
+                larger.push((l, is));
+            }
+        }
+        for (_, is) in &larger {
+            for (f, i) in first.iter_mut().zip(is) {
+                *f = f.or(*i);
+            }
+        }
+        // Smallest first, and what a click takes along with it.
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by(|&a, &b| all[a].share.total_cmp(&all[b].share));
+        let mut to = vec![0u32; all.len()];
+        order.iter().enumerate().for_each(|(new, &old)| to[old] = new as u32);
+        first.iter_mut().flatten().for_each(|i| *i = to[*i as usize]);
+        let mut sorted: Vec<(u32, Pick)> = to.into_iter().zip(all).collect();
+        sorted.sort_by_key(|p| p.0);
+        Picks { natural, areas: areas.on(vec![]), all: sorted.into_iter().map(|p| p.1).collect(), first }
+    }
+
+    pub fn all(&self) -> &[Pick] {
+        &self.all
+    }
+
+    /// What a click on a spot can take, smallest first, and which of them it takes. `n` points
+    /// out of the model at `p`, on triangle `t`.
+    pub fn at(&self, s: &Surface, p: DVec3, n: DVec3, t: usize) -> Option<(Vec<usize>, usize)> {
+        let patch = s.areas().patch[t] as usize;
+        let necks = self.natural.at(p, n);
+        let list: Vec<usize> = (0..self.all.len()).filter(|&i| self.all[i].neck.map_or(self.all[i].on[patch], |k| necks.contains(&k))).collect();
+        if list.is_empty() {
+            return None;
+        }
+        let of = |i: usize| list.iter().position(|&l| l == i);
+        let first = self.first[patch].and_then(|i| of(i as usize));
+        let joint = || (!necks.is_empty()).then(|| necks[self.natural.first(&necks)]).and_then(|k| list.iter().position(|&l| self.all[l].neck == Some(k)));
+        let first = first.or_else(joint)?;
+        Some((list, first))
+    }
+
+    /// Whether these are the picks of a surface, however its triangles were divided since.
+    pub fn fits(&self, s: &Surface) -> bool {
+        s.areas_known() && s.areas().same(&self.areas)
+    }
+
+    /// The triangles of an area.
+    pub fn triangles(&self, s: &Surface, i: usize) -> Vec<bool> {
+        s.areas().patch.iter().map(|&p| self.all[i].on[p as usize]).collect()
+    }
+}
+
+/// The patches of an area, and what is left hanging on it: the hand below a forearm, the glass in
+/// a visor. All but the largest of what a cut round the area leaves goes along.
+fn with_ends(next: &[Vec<u32>], size: &[f64], area: &[u32]) -> Vec<bool> {
+    let mut on = vec![false; size.len()];
+    area.iter().for_each(|&p| on[p as usize] = true);
+    let mut seen = on.clone();
+    let mut left: Vec<(f64, Vec<u32>)> = Vec::new();
+    for &a in area {
+        for &p in &next[a as usize] {
+            if std::mem::replace(&mut seen[p as usize], true) {
+                continue;
+            }
+            let (mut piece, mut i, mut own) = (vec![p], 0, 0.0);
+            while i < piece.len() {
+                let q = piece[i] as usize;
+                own += size[q];
+                for &o in &next[q] {
+                    if !std::mem::replace(&mut seen[o as usize], true) {
+                        piece.push(o);
+                    }
+                }
+                i += 1;
+            }
+            left.push((own, piece));
+        }
+    }
+    let most = left.iter().enumerate().max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).map(|m| m.0);
+    for (i, (_, piece)) in left.into_iter().enumerate() {
+        if Some(i) != most {
+            piece.into_iter().for_each(|p| on[p as usize] = true);
+        }
+    }
+    on
+}
+
+/// The edges round every patch: the patch across, and both ends.
+fn borders(s: &Surface, count: usize) -> Vec<Vec<(u32, u32, u32)>> {
+    let patch = &s.areas().patch;
+    let mut out = vec![Vec::new(); count];
+    for t in 0..s.m.t.len() {
+        for k in 0..3 {
+            let o = s.nb[t][k];
+            if o != NONE && patch[o as usize] != patch[t] {
+                out[patch[t] as usize].push((patch[o as usize], s.m.t[t][k], s.m.t[t][(k + 1) % 3]));
+            }
+        }
+    }
+    out
+}
+
+/// About how much surface it would take to close the openings of an area.
+fn opening(s: &Surface, edges: &[Vec<(u32, u32, u32)>], on: &[bool]) -> f64 {
+    let mut up: HashMap<u32, u32> = HashMap::new();
+    fn root(up: &mut HashMap<u32, u32>, mut v: u32) -> u32 {
+        while let Some(&o) = up.get(&v).filter(|o| **o != v) {
+            v = o;
+        }
+        up.entry(v).or_insert(v);
+        v
+    }
+    let edges: Vec<(u32, u32)> = edges.iter().zip(on).filter(|e| *e.1).flat_map(|e| e.0).filter(|e| !on[e.0 as usize]).map(|e| (e.1, e.2)).collect();
+    for (a, b) in &edges {
+        let (a, b) = (root(&mut up, *a), root(&mut up, *b));
+        up.insert(a, b);
+    }
+    let mut rings: HashMap<u32, (DVec3, DVec3)> = HashMap::new();
+    for (a, b) in &edges {
+        let (p, q) = (s.m.v[*a as usize], s.m.v[*b as usize]);
+        let r = rings.entry(root(&mut up, *a)).or_insert((p, DVec3::ZERO));
+        r.1 += (p - r.0).cross(q - r.0) / 2.0;
+    }
+    rings.values().map(|r| r.1.length()).sum()
+}
+
+/// Patches of different shells that touch or are sunk into each other.
+fn touching(s: &Surface, count: usize) -> Vec<(u32, u32)> {
+    /// Spots looked at on each patch.
+    const SPOTS: usize = 3;
+    let shells = s.shells();
+    if shells.count < 2 {
+        return vec![];
+    }
+    let patch = &s.areas().patch;
+    let mut of: Vec<Vec<u32>> = vec![Vec::new(); count];
+    patch.iter().enumerate().for_each(|(t, p)| of[*p as usize].push(t as u32));
+    let tol = tolerance(&s.m.bounds());
+    let mut out: Vec<(u32, u32)> = of
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(p, tris)| {
+            let step = tris.len().div_ceil(SPOTS).max(1);
+            tris.iter().step_by(step).flat_map(move |&t| {
+                let t = t as usize;
+                let (n, own) = (s.m.normal(t), shells.label[t]);
+                let at = s.m.centroid(t) + n * tol;
+                // How often each shell is left on the way out, and where its surface is nearest.
+                let mut met: HashMap<u32, (i32, f64, usize)> = HashMap::new();
+                for d in [n, -n] {
+                    for (far, o) in s.tree.through(&s.m, at, d) {
+                        let shell = shells.label[o];
+                        if shell != own {
+                            let m = met.entry(shell).or_insert((0, f64::INFINITY, o));
+                            m.0 += if d != n { 0 } else if s.m.cross(o).dot(d) > 0.0 { 1 } else { -1 };
+                            if far < m.1 {
+                                (m.1, m.2) = (far, o);
+                            }
+                        }
+                    }
+                }
+                met.into_values().filter(|m| m.0 > 0).map(move |m| (p as u32, patch[m.2])).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}

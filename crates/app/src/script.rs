@@ -133,6 +133,13 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             a.prefs.behind = n(5) > 0.0;
             a.paint_frame(a.view, vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], false);
         }
+        // Moves the seam of what is painted, mm.
+        "shift" => {
+            if let Some(p) = &mut a.paint {
+                p.shift = n(1);
+            }
+            a.preview();
+        }
         "preview" => a.preview(),
         "point" => a.outline_click(v(1), v(4), false),
         "close" => a.outline_click(DVec3::ZERO, DVec3::X, true),
@@ -191,9 +198,9 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             s.note(if whole { "  still whole" } else { "  Err(no planned cut, or shown apart)" });
         }
         // Like pressing the mouse there, in points.
-        "click" => {
+        "click" | "shift-click" => {
             a.pointer = Some(eframe::egui::pos2(n(1) as f32, n(2) as f32));
-            a.press = true;
+            a.press = Some(w[0] == "shift-click");
         }
         // The nozzle, for filament.
         "nozzle" => {

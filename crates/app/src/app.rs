@@ -9,6 +9,7 @@ use keymaster_core::bvh::closest_on_tri;
 use keymaster_core::glam::{DAffine3, DVec2, DVec3};
 use keymaster_core::joints::{self, Kind, Settings, Shape};
 use keymaster_core::mesh::{Aabb, TriMesh};
+use keymaster_core::picks::Picks;
 use keymaster_core::select::Surface;
 use keymaster_core::{fit, joints::Joint};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
+
+/// Something to add to the paint.
+pub enum Taken {
+    /// What a flat cut takes off at these spots.
+    Cut(DVec3, DVec3, Vec<DVec3>),
+    /// One of the picks, by its place in the list.
+    Area(Arc<Picks>, usize),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Tool {
@@ -201,6 +210,8 @@ pub struct Paint {
     pub surf: Arc<Surface>,
     pub mask: Vec<bool>,
     pub undo: Vec<(Arc<Surface>, Vec<bool>)>,
+    /// How far the seam is moved outward from the edge of the paint, mm.
+    pub shift: f64,
     /// Corners clicked with the outline tool.
     pub stops: Vec<u32>,
     pub line: Vec<u32>,
@@ -219,7 +230,7 @@ pub struct Paint {
 
 impl Paint {
     fn new(s: &Arc<Surface>) -> Paint {
-        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, looking: false, missed: Default::default(), marked: false }
+        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], shift: 0.0, stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, looking: false, missed: Default::default(), marked: false }
     }
     pub fn any(&self) -> bool {
         self.mask.iter().any(|m| *m)
@@ -329,7 +340,8 @@ pub struct App {
     pub scale: f64,
     /// Stands in for the mouse in scripts.
     pub pointer: Option<Pos2>,
-    pub press: bool,
+    /// A click there, and whether Shift is held.
+    pub press: Option<bool>,
     /// Automated screenshots: steps from the command line.
     pub script: Option<crate::script::Script>,
 }
@@ -410,7 +422,7 @@ impl App {
             hover: None,
             scale: 100.0,
             pointer: None,
-            press: false,
+            press: None,
             script: None,
             ctx,
         };
@@ -775,7 +787,7 @@ impl App {
         if let (true, true, Some((o, n))) = (t.painting(), was.picking(), self.plane) {
             let only = std::mem::take(&mut self.only);
             self.plane = None;
-            self.add_to_paint(vec![(o, n, only)], None);
+            self.add_to_paint(vec![Taken::Cut(o, n, only)], None);
         }
         if t == Tool::Plane && self.plane.is_none() {
             self.only.clear();
@@ -805,6 +817,7 @@ impl App {
                 mask: Arc::new(p.mask.clone()),
                 smooth: self.prefs.smooth as usize,
                 flat: self.prefs.flat,
+                shift: p.shift,
             }),
             _ => None,
         };
@@ -1189,6 +1202,8 @@ impl App {
         self.begin_paint();
         if let Some(p) = &mut self.paint {
             p.mask.iter_mut().for_each(|m| *m = f(*m));
+            // On swapped sides the same place is the other way.
+            p.shift = if !p.any() { 0.0 } else if f(false) { -p.shift } else { p.shift };
             p.stops.clear();
             p.line.clear();
         }
@@ -1250,15 +1265,27 @@ impl App {
             self.begin_paint();
             if let Some(p) = &mut self.paint {
                 p.mask.fill(false);
+                p.shift = 0.0;
             }
             self.look_over(false);
             self.repaint_mask();
         }
     }
 
-    /// Turns flat cuts into painted area. Alone they replace what is painted. With a spot, the
+    /// Paints exactly these triangles.
+    pub fn select_all(&mut self, mask: Vec<bool>) {
+        self.begin_paint();
+        let Some(p) = self.paint.as_mut().filter(|p| p.mask.len() == mask.len()) else { return };
+        p.mask = mask;
+        p.shift = 0.0;
+        self.look_over(false);
+        self.repaint_mask();
+        self.preview();
+    }
+
+    /// Turns flat cuts and areas into painted area. Alone they replace what is painted. With a spot, the
     /// last one is added, or taken out where that spot is painted already.
-    pub fn add_to_paint(&mut self, cuts: Vec<(DVec3, DVec3, Vec<DVec3>)>, toggle: Option<DVec3>) {
+    pub fn add_to_paint(&mut self, cuts: Vec<Taken>, toggle: Option<DVec3>) {
         let fresh = toggle.is_none() || cuts.len() > 1;
         self.change_paint("Selecting", move |s, mut mask| {
             if fresh {
@@ -1266,14 +1293,20 @@ impl App {
             }
             let last = cuts.len() - 1;
             let mut finer: Option<Surface> = None;
-            for (i, (o, n, only)) in cuts.into_iter().enumerate() {
+            for (i, cut) in cuts.into_iter().enumerate() {
                 let on = finer.as_ref().unwrap_or(s);
-                let Ok((m, was, taken)) = on.cut_area(o, n, &only, &mask) else { continue };
-                let next = Surface::new(m);
-                let spot = toggle.filter(|_| i == last).and_then(|p| next.tree.nearest(&next.m, p));
+                let (next, was, taken) = match cut {
+                    Taken::Cut(o, n, only) => {
+                        let Ok((m, was, taken)) = on.cut_area(o, n, &only, &mask) else { continue };
+                        (Some(on.divided_into(m)), was, taken)
+                    }
+                    Taken::Area(picks, i) => (None, std::mem::take(&mut mask), picks.triangles(on, i)),
+                };
+                let now = next.as_ref().unwrap_or(on);
+                let spot = toggle.filter(|_| i == last).and_then(|p| now.tree.nearest(&now.m, p));
                 let erase = spot.is_some_and(|h| was[h.tri]);
                 mask = was.iter().zip(&taken).map(|(w, t)| if *t { !erase } else { *w }).collect();
-                finer = Some(next);
+                finer = next.or(finer);
             }
             (finer.map(|s| s.m), mask)
         });

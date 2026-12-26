@@ -371,6 +371,12 @@ impl Surface {
     /// is from the edge of the area, negative outside. More `rounds` give a smoother line. Where
     /// the edge runs along a crease it stays there.
     pub fn seam_field(&self, painted: &[bool], rounds: usize) -> Vec<f64> {
+        self.seam_moved(painted, rounds, 0.0)
+    }
+
+    /// The same with the seam moved over the surface by so many millimeters, outward or, below
+    /// zero, into the area.
+    pub fn seam_moved(&self, painted: &[bool], rounds: usize, by: f64) -> Vec<f64> {
         let m = &self.m;
         let mut lines: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut creased: HashMap<u32, usize> = HashMap::new();
@@ -398,8 +404,13 @@ impl Surface {
         let mut band: Vec<u32> = lines.keys().copied().collect();
         band.sort_unstable();
         let mut from = 0;
-        for _ in 0..rounds + 2 {
+        for round in 0.. {
             let end = band.len();
+            // Far enough to smooth the seam, and past the place it is moved to.
+            let within = band[from..].iter().any(|v| near.get(v).is_some_and(|n| n.0 < by.abs() * 1.5));
+            if from == end || round >= rounds + 2 && !within {
+                break;
+            }
             let mut next: Vec<u32> = Vec::new();
             for &v in &band[from..end] {
                 for &t in self.around(v) {
@@ -469,6 +480,9 @@ impl Surface {
         }
         let mut all: Vec<u32> = near.keys().copied().collect();
         all.sort_unstable();
+        if by != 0.0 {
+            all.iter().for_each(|&v| f[v as usize] += by);
+        }
         self.drop_crumbs(&mut f, &all);
         f
     }

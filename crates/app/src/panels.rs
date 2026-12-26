@@ -428,7 +428,7 @@ impl App {
         if !self.prefs.whole {
             return hint(ui, "Click a narrow spot such as a wrist. Keymaster cuts the straightest way across it.");
         }
-        hint(ui, "Point at an arm, a head or a tail to see what comes off, then click. Shift+click adds another part. Switch to Paint to touch up the edge.");
+        hint(ui, "Point at an arm, a helmet or a tail to see what comes off, then click. Shift+click adds another part. Switch to Paint to touch up the edge.");
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 8.0) / 2.0;
             for (bigger, i, l, tip) in [(false, icon::MINUS, "Smaller part", "Just the hand, not the whole arm  ( [ )"), (true, icon::PLUS, "Bigger part", "The whole arm, not just the hand  ( ] )")] {
@@ -438,6 +438,9 @@ impl App {
                 }
             }
         });
+        if self.paint_shown() {
+            self.face_settings(ui);
+        }
     }
 
     fn plane_settings(&mut self, ui: &mut Ui) {
@@ -569,12 +572,26 @@ impl App {
                 }
             });
         });
+        self.face_settings(ui);
+    }
+
+    /// The face of a painted cut, and where its seam runs.
+    fn face_settings(&mut self, ui: &mut Ui) {
+        let painted = self.paint.as_ref().is_some_and(|p| p.any());
         heading(ui, "Cut face");
         let mut again = segmented(ui, "face", &mut self.prefs.flat, &[(false, "Follow the seam"), (true, "Flat")]);
         if !self.prefs.flat {
             ui.horizontal(|ui| {
                 ui.label("Smooth");
                 let r = slider(ui, &mut self.prefs.smooth, 1.0..=60.0, "");
+                again |= r.drag_stopped() || (r.changed() && !r.dragged());
+            });
+        }
+        let far = self.current().map_or(1.0, |p| (p.bounds.size().max_element() * 0.06).max(1.0));
+        if let Some(p) = self.paint.as_mut().filter(|_| painted) {
+            ui.horizontal(|ui| {
+                ui.label("Move seam").on_hover_text("To the right to cut off more, to the left to cut off less");
+                let r = slider(ui, &mut p.shift, -far..=far, " mm");
                 again |= r.drag_stopped() || (r.changed() && !r.dragged());
             });
         }
@@ -718,6 +735,8 @@ impl App {
     fn go(&mut self, ui: &mut Ui) {
         let pal = theme::of(ui);
         let missed = self.paint.as_ref().map_or(0, |p| p.missed.1);
+        // The cut worked before its seam was moved.
+        let moved = self.blocked() && self.paint.as_ref().is_some_and(|p| p.shift != 0.0);
         let (text, col) = if let Some(b) = self.busy {
             (format!("{b}…"), pal.muted)
         } else if self.parts.is_empty() {
@@ -731,6 +750,7 @@ impl App {
             ("Checking the cut…".into(), pal.muted)
         } else {
             match &self.ready {
+                _ if moved => ("No clean cut runs there. Move the seam back a little.".into(), pal.bad),
                 _ if missed > 0 && self.blocked() => (format!("{} still unpainted, marked in red. Fill {}, then look again.", if missed == 1 { "One spot is".into() } else { format!("{missed} spots are") }, if missed == 1 { "it" } else { "them" }), pal.bad),
                 Some(Err(e)) => (e.clone(), pal.bad),
                 Some(Ok(r)) => {
@@ -782,7 +802,14 @@ impl App {
         });
         if self.blocked() {
             // The way on where there is nothing worth cutting.
-            if missed > 0 {
+            if moved {
+                if primary(ui, icon::ARROW_U_UP_LEFT, "Put the seam back", true).clicked() {
+                    if let Some(p) = &mut self.paint {
+                        p.shift = 0.0;
+                    }
+                    self.preview();
+                }
+            } else if missed > 0 {
                 if primary(ui, icon::PAINT_BUCKET, &if missed == 1 { "Fill the gap".into() } else { format!("Fill {missed} gaps") }, true).clicked() {
                     self.fill_gaps();
                 }
