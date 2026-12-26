@@ -7,10 +7,10 @@
 //! the finger, then the hand, then the whole arm.
 
 use crate::cap::Frame;
-use crate::cut::{cut_shells, plane_field, plane_rings, rings, rings_near, CutError, Reach, Ring};
+use crate::cut::{cut_shells, plane_field, plane_rings, rings, rings_near, CutError, CutFace, Reach, Ring};
 use crate::mesh::{Aabb, TriMesh};
 use crate::select::Surface;
-use glam::{DVec2, DVec3, UVec3};
+use glam::{DAffine3, DVec2, DVec3, UVec3};
 use rayon::prelude::*;
 use std::collections::{BinaryHeap, VecDeque};
 
@@ -224,6 +224,8 @@ pub struct Neck {
     pub share: f64,
     /// Side of a square as large as the cut, mm.
     pub width: f64,
+    /// What is left when the largest part comes off, for a click on the body itself.
+    pub rest: bool,
     /// The part only gets thinner from here on, with no clear step at the cut.
     tapers: bool,
     cells: Bits,
@@ -261,10 +263,57 @@ impl Neck {
     }
 }
 
+/// A joint found earlier, on the model a piece was cut from. A piece alone says much less about
+/// where its joints are: what was an arm on a body may be the largest thing left.
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub at: DVec3,
+    pub n: DVec3,
+    /// Side of a square as large as the joint, mm.
+    pub width: f64,
+    pub clear: f64,
+    /// Not a joint of the model but the face of a cut. Its key is no part.
+    pub cut: bool,
+}
+
+impl Place {
+    /// The face a cut left.
+    pub fn of_cut(f: &CutFace) -> Place {
+        let area: f64 = (0..f.skin.t.len()).map(|t| f.skin.cross(t).length() / 2.0).sum();
+        let mid = (0..f.skin.t.len()).map(|t| f.skin.tri(t).iter().sum::<DVec3>() * (f.skin.cross(t).length() / 6.0)).sum::<DVec3>() / area.max(1e-12);
+        Place { at: mid, n: f.frame.n, width: area.sqrt(), clear: 0.0, cut: true }
+    }
+
+    pub fn transformed(&self, m: &DAffine3) -> Place {
+        let turn = m.matrix3.inverse().transpose();
+        let size = m.matrix3.determinant().abs().cbrt();
+        Place { at: m.transform_point3(self.at), n: (turn * self.n).normalize_or(self.n), width: self.width * size, ..self.clone() }
+    }
+
+    fn alike(&self, o: &Place) -> bool {
+        self.at.distance(o.at) < self.width.min(o.width) * 0.3 && self.n.dot(o.n).abs() > 0.9
+    }
+}
+
+/// Joins what is known about several pieces.
+pub fn join_places(lists: impl IntoIterator<Item = Vec<Place>>) -> Vec<Place> {
+    let mut all: Vec<Place> = Vec::new();
+    for p in lists.into_iter().flatten() {
+        if !all.iter().any(|o| o.cut == p.cut && o.alike(&p)) {
+            all.push(p);
+        }
+    }
+    all
+}
+
+/// Largest share of a leftover piece that a joint not known before may take off.
+const NEWS: f64 = 0.15;
+
 /// The natural parts of a model.
 pub struct Natural {
     cells: Cells,
     necks: Vec<Neck>,
+    known: Vec<Place>,
 }
 
 /// The connected cross section round a point, as squares the size of a cell.
@@ -391,10 +440,21 @@ impl Slab {
 
 impl Natural {
     pub fn new(s: &Surface) -> Natural {
-        Natural::with(s, CELLS)
+        Natural::with(s, CELLS, &[])
     }
 
-    fn with(s: &Surface, count: f64) -> Natural {
+    /// The same for a piece of a model whose joints are known, cut ones included.
+    pub fn of_piece(s: &Surface, known: &[Place]) -> Natural {
+        Natural::with(s, CELLS, known)
+    }
+
+    /// Every joint known by now, to look for again on the pieces.
+    pub fn places(&self) -> Vec<Place> {
+        let new = self.necks.iter().filter(|k| !k.rest).map(|k| Place { at: k.at(), n: k.n, width: k.width, clear: k.clear, cut: false });
+        join_places([self.known.clone(), new.collect()])
+    }
+
+    fn with(s: &Surface, count: f64, known: &[Place]) -> Natural {
         let cells = Cells::new(&s.m, count);
         let (paths, island) = skeleton(&cells);
         let mut islands = vec![0usize; 1 + island.iter().filter(|i| **i != NOTHING).max().map_or(0, |i| *i as usize)];
@@ -458,7 +518,7 @@ impl Natural {
                 return None;
             }
             let tapers = outer < 0.36 || outer < 0.75 && inner < 2.8;
-            Some(Neck { spots, n, rings, clear: g.clear, share, width, tapers, cells: part })
+            Some(Neck { spots, n, rings, clear: g.clear, share, width, rest: false, tapers, cells: part })
         };
         let finish = |r: &Rough| -> Option<Neck> {
             let Rough { at, n, least, .. } = *r;
@@ -539,10 +599,20 @@ impl Natural {
         // They wait until last, in case what was better falls through.
         let (last, first): (Vec<_>, Vec<_>) = necks.into_iter().zip(worse).partition(|k| k.1);
         let necks = first.into_iter().chain(last).map(|k| k.0);
-        let mut few: Vec<Neck> = Vec::new();
+        // Joints known from the whole model come first.
+        let old: Vec<Option<Neck>> = known.par_iter().filter(|p| !p.cut).map(|p| again(s, &cells, &island, &islands, total, p)).collect();
+        let studied = !old.is_empty();
+        let scars: Vec<&Place> = known.iter().filter(|p| p.cut && !goes_on(&cells, p)).collect();
+        let mut few: Vec<Neck> = old.into_iter().flatten().collect();
         // Cuts where blocks meet.
-        let mut blocks: Vec<bool> = Vec::new();
+        let mut blocks: Vec<bool> = vec![true; few.len()];
         for (k, block) in necks {
+            // A key standing on a cut face is no part, nor is what is left round its hole.
+            let size = k.share * total * cells.h.powi(3);
+            let key = |c: &&Place| c.at.distance(k.at()) < c.width && size < c.width.powi(3) * 0.3;
+            if studied && k.share > NEWS || scars.iter().any(key) {
+                continue;
+            }
             let clash = |f: &Neck| {
                 let (both, only, other) = f.cells.compare(&k.cells);
                 // The weaker they are, the further apart two have to be.
@@ -574,7 +644,14 @@ impl Natural {
             necks.retain(|_| *i.next().unwrap());
         }
         necks.sort_by(|a, b| a.share.total_cmp(&b.share));
-        Natural { cells, necks }
+        // With only one part left on it, the body can be clicked too. The cut is the same.
+        let own = (0..cells.deep.len()).filter(|&i| cells.deep[i] > 0.0 && !necks.iter().any(|k| k.cells.has(i))).count() as f64 / total;
+        if let Some(k) = necks.last().filter(|k| k.share > 0.3 && own > (1.0 - k.share) * 0.6) {
+            let mut rest = Bits::new(cells.deep.len());
+            (0..cells.deep.len()).filter(|&i| cells.deep[i] > 0.0 && !k.cells.has(i)).for_each(|i| rest.add(i));
+            necks.push(Neck { n: -k.n, share: 1.0 - k.share, rest: true, cells: rest, ..k.clone() });
+        }
+        Natural { cells, necks, known: known.to_vec() }
     }
 
     /// Every place found, smallest part first.
@@ -626,6 +703,45 @@ impl Natural {
     }
 }
 
+/// Whether the piece is solid on both sides of a place. Where a cut was made there is nothing on
+/// one side, or only a key.
+fn goes_on(c: &Cells, p: &Place) -> bool {
+    let f = Frame::new(p.at, p.n);
+    let step = p.width / 16.0;
+    [2.0, -2.0].into_iter().all(|up| {
+        let spots = (-12..=12).flat_map(|x| (-12..=12).map(move |y| DVec2::new(x as f64, y as f64) * step));
+        spots.filter(|q| c.depth_at(f.at(*q, up * c.h)) > 0.0).count() as f64 * step * step > p.width.powi(2) * 0.4
+    })
+}
+
+/// A joint known from the whole model, if this piece still goes on past it on both sides. It
+/// takes off the same side as before, however little is left on the other: with the rest of a
+/// figure gone, a leg is larger than the hips it hangs from, and is still a leg.
+fn again(s: &Surface, c: &Cells, island: &[u32], islands: &[usize], total: f64, p: &Place) -> Option<Neck> {
+    let want = (p.width / c.h).powi(2);
+    if !goes_on(c, p) {
+        return None;
+    }
+    // The cells lie differently here, so a place right at an edge may need a nudge.
+    [0.0, 1.0, -1.0, 2.0, -2.0].into_iter().find_map(|by| {
+        let at = p.at + p.n * (c.h * by);
+        let (n, mut cells, mut count, also) = part(c, island, islands, at, p.n)?;
+        if (count as f64) < want.powf(1.5) * EAR * 0.5 {
+            return None;
+        }
+        if n.dot(p.n) < 0.0 {
+            let own = island[c.cell(at)];
+            let mut other = Bits::new(island.len());
+            (0..island.len()).filter(|&i| island[i] == own && !cells.has(i)).for_each(|i| other.add(i));
+            count = islands[own as usize] - count;
+            cells = other;
+        }
+        let spots = std::iter::once(at).chain(also).collect();
+        let k = Neck { spots, n: p.n, rings: vec![], clear: p.clear, share: count as f64 / total, width: p.width, rest: false, tapers: false, cells };
+        clean(s, k, c.h)
+    })
+}
+
 /// Whether the cut also goes through something that only lies against what is cut, such as a
 /// hand on a hip: outlines that touch the largest one but lie beside it.
 fn through_another(s: &Surface, on: &[&Ring], f: &Frame) -> bool {
@@ -663,7 +779,7 @@ fn clean(s: &Surface, mut k: Neck, h: f64) -> Option<Neck> {
         let all = rings(&s.m, &s.nb, &field);
         let on = rings_near(&s.m, &all, k.at(), k.n, &k.spots);
         match cut_shells(&s.m, &s.nb, s.shells(), &field, Some(&on), true, Reach::Here) {
-            Ok(p) if p.parts.len() == 2 && p.parts.iter().all(|m| m.volume() > s.m.volume() * k.share * 0.4) => {
+            Ok(p) if p.parts.len() == 2 && p.parts.iter().all(|m| m.volume() > s.m.volume() * k.share.min(1.0 - k.share) * 0.4) => {
                 k.rings = on.into_iter().map(|i| all[i].p.clone()).collect();
                 return Some(k);
             }

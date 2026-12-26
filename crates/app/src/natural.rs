@@ -46,7 +46,7 @@ impl App {
             return;
         }
         let Some(p) = self.current().filter(|p| !p.pin) else { return };
-        let (s, key) = (p.surf.clone(), Arc::as_ptr(&p.surf) as usize);
+        let (s, key, known) = (p.surf.clone(), Arc::as_ptr(&p.surf) as usize, p.places.clone());
         if self.natural.found.contains_key(&key) {
             return;
         }
@@ -54,7 +54,7 @@ impl App {
         let (tx, ctx) = self.sender();
         std::thread::spawn(move || {
             let look = |s: &Surface| {
-                let parts = Natural::new(s);
+                let parts = Natural::of_piece(s, &known);
                 let triangles = parts.triangles(s);
                 Arc::new(Found { parts, triangles })
             };
@@ -68,7 +68,10 @@ impl App {
     pub fn parts_found(&mut self, s: Arc<Surface>, found: Option<Arc<Found>>) {
         let key = Arc::as_ptr(&s) as usize;
         self.natural.seeking = None;
-        if self.parts.iter().any(|p| Arc::ptr_eq(&p.surf, &s)) {
+        let mut on = self.parts.iter_mut().filter(|p| Arc::ptr_eq(&p.surf, &s)).peekable();
+        if on.peek().is_some() {
+            // Its pieces will need them.
+            on.for_each(|p| p.places = found.as_ref().map_or(vec![], |f| f.parts.places()));
             self.natural.found.insert(key, found);
         }
         if self.current().is_some_and(|p| Arc::ptr_eq(&p.surf, &s)) {
