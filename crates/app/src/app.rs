@@ -295,6 +295,9 @@ pub struct App {
     pub script: Option<crate::script::Script>,
 }
 
+/// Longest edge at the rim of the brush, against its radius.
+const RIM: f64 = 0.12;
+
 impl App {
     pub fn new(cc: &eframe::CreationContext) -> Result<App, String> {
         crate::theme::install(&cc.egui_ctx);
@@ -524,7 +527,7 @@ impl App {
         self.ready = Some(r.map(|plan| {
             // Big models keep showing as they are until the drag ends.
             let still = matches!(self.drag, crate::viewport::Drag::None);
-            let pieces = if still || plan.surf.m.t.len() < 150_000 {
+            let pieces = if plan.peel.is_none() && (still || plan.surf.m.t.len() < 150_000) {
                 plan.pieces.parts.iter().map(|p| self.render.upload(p, None)).collect()
             } else {
                 vec![]
@@ -741,7 +744,7 @@ impl App {
     /// Key settings changed: the cut stays, only the keys are placed again.
     pub fn refresh_keys(&mut self) {
         let k = self.prefs.settings(self.swap);
-        let Some(Ok(mut r)) = self.ready.take() else { return self.preview() };
+        let Some(Ok(mut r)) = self.ready.take_if(|r| !matches!(r, Ok(r) if r.plan.peel.is_some())) else { return self.preview() };
         let p = &mut r.plan;
         if self.keys_by_hand && k.kind != Kind::None && p.settings.kind == k.kind {
             let faces = &p.pieces.faces;
@@ -791,7 +794,7 @@ impl App {
             && self.also.is_empty()
             && match self.tool {
                 Tool::Printer => self.current().is_some_and(|p| !p.pin) && self.grid.iter().sum::<usize>() > 0,
-                _ => !self.checking() && matches!(self.ready, Some(Ok(_))),
+                _ => !self.checking() && matches!(&self.ready, Some(Ok(r)) if r.plan.peel.is_none()),
             }
     }
 
@@ -1009,9 +1012,9 @@ impl App {
         self.trim_gpu();
     }
 
-    fn refine(&mut self, pick: impl Fn(&TriMesh, usize) -> bool, longest: f64) -> bool {
+    fn refine(&mut self, longest: impl Fn(&TriMesh, usize) -> f64) -> bool {
         let Some(p) = self.paint_on() else { return false };
-        let Some(m) = p.surf.clone().refine(pick, longest, &mut p.mask) else { return false };
+        let Some(m) = p.surf.clone().refine(longest, &mut p.mask) else { return false };
         let s = Arc::new(Surface::new(m));
         p.surf = s.clone();
         self.replace_surface(s);
@@ -1036,13 +1039,24 @@ impl App {
         let Some(mut hit) = p.surf.pick(eye, dir) else { return };
         if kind != BrushKind::Fill {
             let at = hit.p;
-            let near = move |m: &TriMesh, i: usize| closest_on_tri(at, m.tri(i)).distance(at) < r * 1.15;
             // Only coarse triangles need splitting; dense sculpts skip the search.
-            let coarse = p.surf.tree.in_sphere(&p.surf.m, at, r).into_iter().any(|t| {
-                let [a, b, c] = p.surf.m.tri(t);
-                a.distance(b).max(b.distance(c)).max(c.distance(a)) > r * 0.4
-            });
-            if coarse && self.refine(near, r * 0.4) {
+            let under = p.surf.tree.in_sphere(&p.surf.m, at, r);
+            let long = move |m: &TriMesh, t: usize| {
+                let [a, b, c] = m.tri(t);
+                a.distance(b).max(b.distance(c)).max(c.distance(a))
+            };
+            // Finer where the brush ends, so its edge comes out round.
+            let limit = move |m: &TriMesh, t: usize| {
+                let near = closest_on_tri(at, m.tri(t)).distance(at);
+                if near >= r * 1.15 {
+                    f64::INFINITY
+                } else if near < r && m.tri(t).iter().any(|p| p.distance(at) > r) {
+                    r * RIM
+                } else {
+                    r * 0.4
+                }
+            };
+            if under.iter().any(|&t| long(&p.surf.m, t) > limit(&p.surf.m, t)) && self.refine(limit) {
                 let Some(h) = self.paint.as_ref().and_then(|p| p.surf.pick(eye, dir)) else { return };
                 hit = h;
             }
@@ -1082,7 +1096,7 @@ impl App {
         if !close {
             let Some(h) = p.surf.pick(eye, dir) else { return };
             let at = h.p;
-            self.refine(move |m, i| closest_on_tri(at, m.tri(i)).distance(at) < fine * 2.0, fine);
+            self.refine(move |m, i| if closest_on_tri(at, m.tri(i)).distance(at) < fine * 2.0 { fine } else { f64::INFINITY });
             let p = self.paint.as_mut().unwrap();
             let Some(h) = p.surf.pick(eye, dir) else { return };
             let c = p.surf.nearest_corner(&h);
@@ -1098,7 +1112,7 @@ impl App {
             let p = self.paint.as_mut().unwrap();
             p.line = route(&p.surf, &p.stops, close, snap);
             let on: std::collections::HashSet<u32> = p.line.iter().copied().collect();
-            if !self.refine(|m, i| m.t[i].iter().any(|k| on.contains(k)), fine) {
+            if !self.refine(|m, i| if m.t[i].iter().any(|k| on.contains(k)) { fine } else { f64::INFINITY }) {
                 break;
             }
         }

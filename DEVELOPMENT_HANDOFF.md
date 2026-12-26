@@ -1,6 +1,6 @@
 # Development handoff
 
-- **Version:** 2.3.0: the thinnest wall that prints (`Material::thinnest`), shown by Thin spots (`thin::thin`, `thinview.rs`) and checked for every planned cut (`thin::layer`); a nozzle size; keys up to 1.5 times as long as wide; joints that were closed loops are offered once something else is cut off (`Was::Loop`). 2.2.4: pieces keep the joints found on the model they were cut from (`Part::places`, `Natural::of_piece`; the `leftover` example checks it). 2.2.3: a clicked part stays in place until it is cut (`App::peek`), and keys are checked by their own outline, so slots fit narrow cuts. 2.2.2 keeps a waiting update from being deleted.
+- **Version:** 2.4.0: `parts::feet` and `stands` find what stands on the model inside a crease; `Natural::first` picks what a click offers first; a drawn seam that is nearly flat gets a flat face on the model's own face (`parts::level`), and `Surface::seam_field` works with distances, so seams stay in creases; painting only a surface (`Plan::peel`) can't be cut. 2.3.0: the thinnest wall that prints (`Material::thinnest`), shown by Thin spots (`thin::thin`, `thinview.rs`) and checked for every planned cut (`thin::layer`); a nozzle size; keys up to 1.5 times as long as wide; joints that were closed loops are offered once something else is cut off (`Was::Loop`). 2.2.4: pieces keep the joints found on the model they were cut from (`Part::places`, `Natural::of_piece`; the `leftover` example checks it). 2.2.3: a clicked part stays in place until it is cut (`App::peek`), and keys are checked by their own outline, so slots fit narrow cuts. 2.2.2 keeps a waiting update from being deleted.
 - **Approved by the owner:** publishing each version once its checks pass, and using the web address as a download page.
 - **Settings:** `%APPDATA%\Keymaster` (eframe's storage). Updates: `%LOCALAPPDATA%\Keymaster\updates`.
 
@@ -21,6 +21,7 @@ Speed on 4 cores with a million-triangle ball: repair 2.6 s, cut 0.3 s, keys 4.6
 
 ## Known limits
 
+- Small parts without a crease around their foot, such as an ear blended into a smooth sculpt, are only found when they have a neck. Wheels sunk into a boot are not found either; take those with Outline.
 - A joint is only offered when one cut takes something off. Feet and a shield that both touch the base close a loop, so the legs are offered after the base is cut off, not before.
 - Thin spots looks for two faces of a wall, so thin wires and sharp edges are not marked. On models made of many overlapping layers it only judges the outside.
 - The Part tool can miss joints without a narrow spot, such as thick hips and knees, and can offer a cut a person wouldn't, such as across a snout. The preview shows it first; **Right where I click** and **Plane** cover the rest.

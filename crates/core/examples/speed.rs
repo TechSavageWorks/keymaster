@@ -12,7 +12,7 @@ fn main() {
         models.push(("ball".to_string(), common::ball(DVec3::ZERO, 50.0, 500)));
         let f = common::figure();
         let s = Surface::new(f);
-        let m = s.refine(|_, _| true, 0.45, &mut vec![false; s.m.t.len()]).unwrap();
+        let m = s.refine(|_, _| 0.45, &mut vec![false; s.m.t.len()]).unwrap();
         models.push(("figure of overlapping shells".to_string(), m));
     }
     for f in files {

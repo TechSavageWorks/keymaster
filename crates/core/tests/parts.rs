@@ -4,7 +4,7 @@ use keymaster_core::cut::*;
 use keymaster_core::glam::DVec3;
 use keymaster_core::io::{parse, write_3mf_apart};
 use keymaster_core::joints::{self, Settings, FILAMENT, RESIN};
-use keymaster_core::mesh::Aabb;
+use keymaster_core::mesh::{box_mesh, Aabb};
 use keymaster_core::parts::{Natural, Place};
 use keymaster_core::repair::repair;
 use keymaster_core::select::Surface;
@@ -160,4 +160,43 @@ fn a_leftover_keeps_its_joints() {
     }
     let size = now.m.volume();
     assert!(left.all().iter().all(|k| k.share * size > 30.0), "a key is no part");
+}
+
+/// A helmet with flat ear discs and thin fins on them, made from separate blocks.
+fn helmet() -> TriMesh {
+    let v = DVec3::new;
+    let mut l = vec![
+        box_mesh(v(-20., -12., 0.), v(20., 12., 30.)),   // chest
+        tube(&[(v(0., 0., 28.), 6.), (v(0., 0., 38.), 6.)], 32),
+        ball(v(0., 0., 52.), 16., 32),
+        box_mesh(v(-15., -14., 38.), v(15., 10., 52.)), // face
+    ];
+    for k in [-1.0, 1.0] {
+        l.push(tube(&[(v(k * 13., 0., 50.), 6.), (v(k * 18.5, 0., 50.), 6.)], 40));
+        l.push(tube(&[(v(k * 18., 0., 50.), 2.5), (v(k * 20., 0., 50.), 2.5)], 24));
+        l.push(box_mesh(v(k * 17. - 1., -1.5, 53.), v(k * 17. + 1., 1.5, 78.)));
+    }
+    joined(&l)
+}
+
+#[test]
+fn ears_come_before_the_head() {
+    let one = keymaster_core::solid::combine(&helmet(), &[], &[]).unwrap();
+    for m in [helmet(), one] {
+        let (s, n) = natural(m);
+        let from = |x: f64, z: f64| {
+            let h = s.pick(DVec3::new(x * 500.0, 0.0, z), DVec3::X * -x).unwrap();
+            let l = n.at(h.p, s.m.normal(h.tri));
+            l[n.first(&l)..].iter().map(|&i| &n.all()[i]).collect::<Vec<_>>()
+        };
+        for x in [-1.0, 1.0] {
+            for z in [47.0, 50.0, 65.0] {
+                let l = from(x, z);
+                assert!(!l.is_empty() && l[0].n.x * x > 0.95 && l[0].share < 0.06, "ear, {x} {z}: {}", l.len());
+                assert!(l.iter().any(|k| k.n.z > 0.95 && k.at().z < 40.0), "then the head");
+            }
+        }
+        let face = click(&s, &n, 0.0, 45.0);
+        assert!(n.all()[face[0]].n.z > 0.95, "the face still takes the whole head");
+    }
 }

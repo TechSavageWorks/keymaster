@@ -4,7 +4,7 @@ use keymaster_core::bvh::Bvh;
 use keymaster_core::cut::*;
 use keymaster_core::glam::{DVec2, DVec3};
 use keymaster_core::joints::{self, Kind, Settings, Shape};
-use keymaster_core::mesh::TriMesh;
+use keymaster_core::mesh::{box_mesh, TriMesh};
 use keymaster_core::repair::{repair, separate};
 use keymaster_core::select::Surface;
 use keymaster_core::solid;
@@ -259,7 +259,7 @@ fn brush_refines_coarse_models_and_cuts() {
     let near_brush = |m: &TriMesh, i: usize| {
         keymaster_core::bvh::closest_on_tri(hit.p, m.tri(i)).distance(hit.p) < 9.0
     };
-    let m = s.refine(near_brush, 1.0, &mut paint).unwrap();
+    let m = s.refine(|m, i| if near_brush(m, i) { 1.0 } else { f64::INFINITY }, &mut paint).unwrap();
     assert_solid(&m, "refined");
     near(m.volume(), 27000.0, 1e-6, "same shape");
     assert_eq!(paint.len(), m.t.len());
@@ -377,4 +377,30 @@ fn a_slot_fits_a_narrow_face_lengthwise() {
     across[0].angle += std::f64::consts::FRAC_PI_2;
     joints::check_all(&m, &Bvh::new(&m), &p.faces, &mut across, &s);
     assert!(across[0].problem.is_some());
+}
+
+/// A post on a block, painted by hand: the seam stays in the crease, and the cut can be flat and
+/// flush with the block, also when the edge was drawn a little above it.
+#[test]
+fn a_drawn_seam_is_clean() {
+    let block = box_mesh(DVec3::new(-20., -20., -10.), DVec3::new(20., 20., 0.));
+    let post = tube(&[(DVec3::Z * -5.0, 6.0), (DVec3::Z * 12.0, 6.0)], 48);
+    let one = solid::combine(&block, &[post], &[]).unwrap();
+    let mut none = vec![false; one.t.len()];
+    let fine = Surface::new(one).refine(|_, _| 0.9, &mut none).unwrap();
+    let s = Surface::new(fine);
+    let seam = |low: &dyn Fn(DVec3) -> f64| {
+        let paint: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t)).map(|c| c.z > low(c)).collect();
+        let r = rings(&s.m, &s.nb, &s.seam_field(&paint, 14));
+        r[0].p.clone()
+    };
+    let crease = seam(&|_| 1e-6);
+    assert!(crease.iter().all(|p| p.z.abs() < 1e-3 && (p.truncate().length() - 6.0).abs() < 0.05), "it stays in the crease");
+    // A ragged edge about half a millimeter up.
+    let rough = seam(&|c| 0.5 + 0.35 * (c.y.atan2(c.x) * 40.0).sin());
+    let mean = rough.iter().map(|p| p.z).sum::<f64>() / rough.len() as f64;
+    let off = rough.iter().map(|p| (p.z - mean).abs()).fold(0.0, f64::max);
+    assert!(off < 0.25, "smoothed: {off}");
+    let (o, n) = keymaster_core::parts::level(&s, &rough).expect("it is nearly flat");
+    assert!(n.z.abs() > 0.9999 && o.z > 0.0 && o.z < 0.05, "flush with the block: {o} {n}");
 }

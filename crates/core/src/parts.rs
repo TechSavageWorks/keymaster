@@ -10,9 +10,9 @@ use crate::cap::Frame;
 use crate::cut::{cut_shells, plane_field, plane_rings, rings, rings_near, CutError, CutFace, Reach, Ring};
 use crate::mesh::{Aabb, TriMesh};
 use crate::select::Surface;
-use glam::{DAffine3, DVec2, DVec3, UVec3};
+use glam::{DAffine3, DMat3, DVec2, DVec3, UVec3};
 use rayon::prelude::*;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Mutex;
 
 const CELLS: f64 = 2.5e6;
@@ -32,6 +32,12 @@ const STUB: f64 = 0.55;
 const EAR: f64 = 0.42;
 /// Least volume between two cuts, against a cube as wide as the smaller.
 const SLICE: f64 = 0.8;
+/// Largest share of the model that is a detail standing on it, and the least volume of one,
+/// against a cube as wide as its foot. Flatter ones are panels and buttons.
+const SMALL: f64 = 0.06;
+const FLAT: f64 = 0.2;
+/// Width of a joint with no room for a key, mm.
+const NARROW: f64 = 3.5;
 
 /// The solid filled with cells.
 struct Cells {
@@ -555,7 +561,7 @@ impl Natural {
                 if !fits(&g, least) {
                     return None;
                 }
-                if let Some((at, n)) = flush(s, at, n, g.area * cells.h * cells.h, cells.h) {
+                if let Some((at, n)) = flush(s, at, n, g.area * cells.h * cells.h, g.area.sqrt() * cells.h * 0.6 + cells.h * 3.0, cells.h) {
                     let g = growth(&cells, at, n);
                     if fits(&g, least) {
                         return settle(at, n, g);
@@ -621,6 +627,15 @@ impl Natural {
         let studied = !old.is_empty();
         let scars: Vec<&Place> = known.iter().filter(|p| p.kind == Was::Cut && !goes_on(&cells, p)).collect();
         let mut few: Vec<Neck> = old.into_iter().flatten().collect();
+        // What stands on the model with a crease round its foot comes off right there.
+        let mut at = feet(s);
+        at.extend(borders(s, &cells).into_iter().filter_map(|b| surfaces(s, &cells, b.at, b.n)));
+        if let Some(axis) = mirror {
+            let turn = |p: DVec3| p - DVec3::AXES[axis] * (2.0 * p[axis]);
+            at.extend(at.clone().into_iter().map(|(p, n)| (turn(p - mid) + mid, turn(n))));
+        }
+        let feet: Vec<Neck> = at.par_iter().filter_map(|(at, n)| stands(s, &cells, &island, &islands, total, *at, *n)).collect();
+        let necks = feet.into_iter().map(|k| (k, true)).chain(necks);
         // Cuts where blocks meet.
         let mut blocks: Vec<bool> = vec![true; few.len()];
         for (k, block) in necks {
@@ -656,8 +671,10 @@ impl Natural {
                 necks.iter().any(|f| f.at().distance(p) < k.width * 0.5 && f.n.dot(n) > 0.9)
             };
             let middle = |k: &Neck| (k.at() - mid)[axis].abs() < k.width * 0.25;
+            // One of two cuts at about the same place.
+            let spare = |k: &Neck| necks.iter().any(|f| f.at() != k.at() && near(f, k));
             let keep: Vec<bool> =
-                necks.iter().zip(&blocks).map(|(k, block)| k.clear >= ONE_SIDED || *block || middle(k) || paired(k)).collect();
+                necks.iter().zip(&blocks).map(|(k, block)| middle(k) || paired(k) || (k.clear >= ONE_SIDED || *block) && !spare(k)).collect();
             let mut i = keep.iter();
             necks.retain(|_| *i.next().unwrap());
         }
@@ -719,6 +736,13 @@ impl Natural {
         let c = self.under(p, n);
         c.map_or(vec![], |c| (0..self.necks.len()).filter(|&i| self.necks[i].cells.has(c)).collect())
     }
+
+    /// Which of the places from `at` to offer first. A fin on an ear is too thin to hold a key, so
+    /// the ear comes first and the fin is one step smaller.
+    pub fn first(&self, l: &[usize]) -> usize {
+        let thin = |w: &[usize]| self.necks[w[0]].width < NARROW && self.necks[w[1]].share < SMALL;
+        l.windows(2).take_while(|w| thin(w)).count()
+    }
 }
 
 /// Whether the piece is solid on both sides of a place. Where a cut was made there is nothing on
@@ -729,6 +753,43 @@ fn goes_on(c: &Cells, p: &Place) -> bool {
     [2.0, -2.0].into_iter().all(|up| {
         let spots = (-12..=12).flat_map(|x| (-12..=12).map(move |y| DVec2::new(x as f64, y as f64) * step));
         spots.filter(|q| c.depth_at(f.at(*q, up * c.h)) > 0.0).count() as f64 * step * step > p.width.powi(2) * 0.4
+    })
+}
+
+/// Where a block comes out of the larger one it is sunk into, from a spot inside both.
+fn surfaces(s: &Surface, c: &Cells, at: DVec3, n: DVec3) -> Option<(DVec3, DVec3)> {
+    [n, -n].into_iter().find_map(|n| {
+        let mut last = f64::INFINITY;
+        (0..40).map(|i| at + n * (c.h * i as f64)).take_while(|p| c.inside(*p)).find_map(|p| {
+            let area = Slab::size(c, p, n, c.depth_at(p));
+            let out = last > area * STEP && last.is_finite();
+            last = area;
+            let mm = area * c.h * c.h;
+            out.then(|| flush(s, p, n, mm, c.h * 2.0, c.h).unwrap_or((p - n * (c.h * 0.5), n)))
+        })
+    })
+}
+
+/// A part standing on the model, from the middle of its foot.
+fn stands(s: &Surface, c: &Cells, island: &[u32], islands: &[usize], total: f64, at: DVec3, n: DVec3) -> Option<Neck> {
+    // Off the face it stands on, or the cut would run along it.
+    let gap = (s.m.bounds().size().max_element() * 1e-4).clamp(0.005, 0.02);
+    [n, -n].into_iter().find_map(|n| {
+        let up = at + n * (c.h * 1.3);
+        let thick = c.depth_at(up);
+        let area = Slab::size(c, up, n, thick);
+        let clear = Slab::size(c, at - n * (c.h * 1.3), n, thick) / area.max(1.0);
+        if area < 40.0 || clear < STEP {
+            return None;
+        }
+        let (way, cells, count, also) = part(c, island, islands, up, n)?;
+        let (share, tall) = (count as f64 / total, count as f64 / area.powf(1.5));
+        if way.dot(n) < 0.0 || share > SMALL || tall < FLAT {
+            return None;
+        }
+        let spots = std::iter::once(up).chain(also).map(|p| p + n * (gap - c.h * 1.3)).collect();
+        let k = Neck { spots, n, rings: vec![], clear, share, width: area.sqrt() * c.h, rest: false, tapers: false, cells };
+        clean(s, k, c.h)
     })
 }
 
@@ -961,6 +1022,125 @@ fn borders(s: &Surface, c: &Cells) -> Vec<Rough> {
         .collect()
 }
 
+/// A closed line and the plane it lies closest to.
+struct Line {
+    mid: DVec3,
+    n: DVec3,
+    length: f64,
+    /// Side of a square as large as what it goes round.
+    width: f64,
+    /// How far it is off the plane on average.
+    off: f64,
+}
+
+impl Line {
+    /// From its stretches, in any order but all running the same way.
+    fn new(ends: impl Iterator<Item = [DVec3; 2]> + Clone) -> Option<Line> {
+        let length: f64 = ends.clone().map(|[a, b]| a.distance(b)).sum();
+        let mid = ends.clone().map(|[a, b]| (a + b) * (a.distance(b) / 2.0)).sum::<DVec3>() / length;
+        // The flattest direction, also where part of the line is missing.
+        let mut spread = DMat3::ZERO;
+        ends.clone().for_each(|[a, b]| {
+            let d = (a + b) / 2.0 - mid;
+            spread += DMat3::from_cols(d * d.x, d * d.y, d * d.z) * a.distance(b);
+        });
+        let rest = DMat3::from_diagonal(DVec3::splat(spread.x_axis.x + spread.y_axis.y + spread.z_axis.z)) - spread;
+        // Twice the area it goes round, as a vector.
+        let round = ends.clone().map(|[a, b]| (a - mid).cross(b - mid)).sum::<DVec3>();
+        let n = (0..60).fold(round.normalize_or_zero(), |n, _| (rest * n).normalize_or_zero());
+        let width = (round.dot(n).abs() / 2.0).sqrt();
+        let off = (ends.map(|[a, b]| ((a + b) / 2.0 - mid).dot(n).powi(2) * a.distance(b)).sum::<f64>() / length).sqrt();
+        (length > 0.0 && n != DVec3::ZERO).then_some(Line { mid, n, length, width, off })
+    }
+}
+
+/// The plane of a drawn seam that is nearly flat, moved onto the face right beside it if there is
+/// one. An ear drawn round by hand then comes off flush with the helmet, without a rim.
+pub fn level(s: &Surface, ring: &[DVec3]) -> Option<(DVec3, DVec3)> {
+    let l = Line::new((0..ring.len()).map(|i| [ring[i], ring[(i + 1) % ring.len()]])).filter(|l| l.off < l.width * 0.06)?;
+    let flat = |at: DVec3| flush(s, at, l.n, l.width * l.width, l.width * 0.1, 0.0);
+    Some(flat(l.mid).unwrap_or((l.mid, l.n)))
+}
+
+/// Where something stands on the model with a crease all the way around its foot, such as an ear on
+/// a helmet or a wheel on a boot. It may be flat and wide, so no line through its middle shows
+/// that it is a part. Returns the middle of the foot, a direction square to it and its width.
+fn feet(s: &Surface) -> Vec<(DVec3, DVec3)> {
+    const SHARP: f64 = 0.9;
+    let m = &s.m;
+    let normals: Vec<DVec3> = (0..m.t.len()).into_par_iter().map(|t| m.normal(t)).collect();
+    // Edges that fold inward.
+    let fold = |t: usize, k: usize| {
+        let o = s.nb[t][k];
+        if o == NOTHING || normals[t].dot(normals[o as usize]) > SHARP {
+            return false;
+        }
+        let edge = [m.t[t][k], m.t[t][(k + 1) % 3]];
+        let far = m.t[o as usize].into_iter().find(|v| !edge.contains(v));
+        far.is_some_and(|v| (m.v[v as usize] - m.v[edge[0] as usize]).dot(normals[t]) > 0.0)
+    };
+    let mut region = vec![NOTHING; m.t.len()];
+    let mut count = 0;
+    for t in 0..m.t.len() {
+        if region[t] != NOTHING {
+            continue;
+        }
+        region[t] = count;
+        let mut stack = vec![t];
+        while let Some(t) = stack.pop() {
+            for k in 0..3 {
+                let o = s.nb[t][k];
+                if o != NOTHING && region[o as usize] == NOTHING && !fold(t, k) {
+                    region[o as usize] = count;
+                    stack.push(o as usize);
+                }
+            }
+        }
+        count += 1;
+    }
+    let mut lines: HashMap<(u32, u32), Vec<[u32; 2]>> = HashMap::new();
+    for t in 0..m.t.len() {
+        for k in 0..3 {
+            let o = s.nb[t][k];
+            if o != NOTHING && region[t] < region[o as usize] {
+                lines.entry((region[t], region[o as usize])).or_default().push([m.t[t][k], m.t[t][(k + 1) % 3]]);
+            }
+        }
+    }
+    let size = m.bounds().size().max_element();
+    let mut out: Vec<(f64, DVec3, DVec3)> = Vec::new();
+    for edges in lines.into_values() {
+        // Every line of its own: two regions may meet in several places.
+        let mut at: HashMap<u32, Vec<usize>> = HashMap::new();
+        edges.iter().enumerate().for_each(|(i, e)| e.iter().for_each(|v| at.entry(*v).or_default().push(i)));
+        let mut seen = vec![false; edges.len()];
+        for i in 0..edges.len() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            let (mut stack, mut line) = (vec![i], Vec::new());
+            while let Some(i) = stack.pop() {
+                line.push(i);
+                for v in edges[i] {
+                    for &j in &at[&v] {
+                        if !std::mem::replace(&mut seen[j], true) {
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+            let ends = line.iter().map(|&i| edges[i].map(|v| m.v[v as usize]));
+            let Some(l) = Line::new(ends).filter(|l| l.length > size * 0.07) else { continue };
+            if l.width > size * 0.025 && l.width * 5.5 > l.length && l.off < l.width * 0.08 {
+                out.push((l.width, l.mid, l.n));
+            }
+        }
+    }
+    out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out.truncate(200);
+    out.into_iter().map(|o| (o.1, o.2)).collect()
+}
+
 /// Places along a line where the cross section is much smaller than a little further on:
 /// a wrist, or an arm where it meets the chest. Returns the place, a direction and how many
 /// times larger it gets.
@@ -1144,7 +1324,7 @@ fn slide(c: &Cells, at: DVec3, n: DVec3) -> Option<DVec3> {
 
 /// Moves a cut onto a flat face of the model close by, such as the underside of a shoulder
 /// block, so nothing is left standing on it.
-fn flush(s: &Surface, at: DVec3, n: DVec3, area: f64, h: f64) -> Option<(DVec3, DVec3)> {
+fn flush(s: &Surface, at: DVec3, n: DVec3, area: f64, within: f64, h: f64) -> Option<(DVec3, DVec3)> {
     let gap = (s.m.bounds().size().max_element() * 1e-4).clamp(0.005, 0.02);
     let mut faces: Vec<(f64, DVec3, f64)> = Vec::new();
     for t in s.tree.in_sphere(&s.m, at, area.sqrt() + h * 3.0) {
@@ -1162,7 +1342,7 @@ fn flush(s: &Surface, at: DVec3, n: DVec3, area: f64, h: f64) -> Option<(DVec3, 
         }
     }
     let now = s.girth(at, n)?;
-    faces.retain(|f| f.0 > area * 0.1 && f.2.abs() < area.sqrt() * 0.6 + h * 3.0);
+    faces.retain(|f| f.0 > area * 0.1 && f.2.abs() < within);
     faces
         .iter()
         .flat_map(|&(_, m, d)| [gap, -gap].map(|e| (at + m * (d + e), m)))

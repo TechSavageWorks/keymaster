@@ -140,6 +140,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             let id = a.parts.get(n(1) as usize).map(|p| p.id);
             a.select(id);
         }
+        "hide" => a.parts.iter_mut().enumerate().filter(|p| p.0 == n(1) as usize).for_each(|p| p.1.visible = false),
         "name" => {
             let i = a.parts.iter().position(|p| Some(p.id) == a.selected);
             i.into_iter().for_each(|i| a.parts[i].name = rest.clone());
@@ -188,6 +189,11 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             if n(1) > 0.0 {
                 a.cam.dist /= n(1);
             }
+        }
+        // A point to look at, and from how far.
+        "focus" => {
+            a.cam.target = v(1);
+            a.cam.dist = n(4);
         }
         "theme" => {
             a.prefs.theme = if w[1] == "light" { 1 } else { 2 };

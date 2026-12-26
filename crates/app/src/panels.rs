@@ -707,8 +707,8 @@ impl App {
                     let faces = p.pieces.faces.len();
                     let bare = (0..faces).filter(|&f| !p.joints.iter().any(|j| j.face == f && j.problem.is_none())).count();
                     let n = p.pieces.parts.len();
-                    if let Some(t) = p.thin {
-                        (format!("This only peels off a skin about {t:.1} mm thick. Paint all the way round, or take the whole part."), pal.bad)
+                    if let Some(t) = p.peel {
+                        (format!("Only the surface is painted, so this would peel off a skin {t:.1} mm thick. Paint all the way around the part, or take it whole."), pal.bad)
                     } else if let Some(t) = p.layer {
                         let t = if t < 0.1 { "less than 0.1".into() } else { format!("{t:.1}") };
                         (format!("This leaves a layer {t} mm thick, too thin to print {}. Move the cut a little.", if self.prefs.resin { "in resin".into() } else { format!("with a {} mm nozzle", self.prefs.nozzle) }), pal.bad)
@@ -748,13 +748,13 @@ impl App {
             ui.add(Label::new(RichText::new(text).color(col).size(13.0)).wrap());
         });
         let skin = match &self.ready {
-            Some(Ok(r)) => r.plan.thin.is_some(),
+            Some(Ok(r)) => r.plan.peel.is_some(),
             Some(Err(_)) => self.paint.as_ref().is_some_and(|p| p.any()),
             None => false,
         };
         if skin && self.tool.painting() && !self.checking() && self.busy.is_none() {
-            let b = Button::new(format!("{}  Take the whole part instead", icon::HAND_POINTING));
-            if ui.add_sized(vec2(ui.available_width(), 30.0), b).clicked() {
+            // The way on where there is nothing worth cutting.
+            if primary(ui, icon::HAND_POINTING, "Take the whole part instead", true).clicked() {
                 self.whole_part_instead();
             }
         }
