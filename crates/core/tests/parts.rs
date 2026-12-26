@@ -71,7 +71,7 @@ fn every_part_can_be_printed() {
             assert!(n.all().len() > 5, "{name}: {} parts", n.all().len());
             let mut pieces = vec![s];
             let mut keys = 0;
-            for c in n.all() {
+            for c in n.all().iter().filter(|c| !c.rest) {
                 let at = pieces.iter().position(|p| p.tree.winding(&p.m, c.at()) > 0).expect("the place is still there");
                 let s = pieces.swap_remove(at);
                 let f = plane_field(&s.m, c.at(), c.n);

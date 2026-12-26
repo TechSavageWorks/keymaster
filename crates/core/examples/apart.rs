@@ -34,7 +34,7 @@ fn main() {
         let volume = s.m.volume();
         let mut pieces = vec![s];
         let (mut keys, mut bare, mut problems) = (0, 0, Vec::new());
-        for (i, c) in n.all().iter().enumerate() {
+        for (i, c) in n.all().iter().filter(|c| !c.rest).enumerate() {
             let Some(at) = pieces.iter().position(|p| p.tree.winding(&p.m, c.at()) > 0) else {
                 problems.push(format!("cut {i}: its place is gone"));
                 continue;

@@ -4,6 +4,7 @@ use keymaster_core::cut::{self, Pieces};
 use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::joints::{self, Joint, Settings};
 use keymaster_core::mesh::{Aabb, TriMesh};
+use keymaster_core::parts::{join_places, Place};
 use keymaster_core::repair;
 use keymaster_core::select::Surface;
 use keymaster_core::solid::Seam;
@@ -28,6 +29,9 @@ pub struct Part {
     pub keys: Vec<Arc<TriMesh>>,
     /// Cuts this part came from, so it can be combined with the others again.
     pub seams: Vec<Arc<Seam>>,
+    /// Joints found on the model it was cut from, and the cuts made since. The Part tool looks
+    /// for them again.
+    pub places: Vec<Place>,
 }
 
 impl Part {
@@ -49,6 +53,7 @@ impl Part {
             pin: false,
             keys: vec![],
             seams: vec![],
+            places: vec![],
         }
     }
     pub fn mesh(&self) -> &TriMesh {
@@ -168,6 +173,8 @@ pub fn finish(from: &Part, plan: &Plan) -> (Vec<Part>, Vec<String>) {
     let n = b.parts.len();
     let mut seams = from.seams.clone();
     seams.extend(b.seams.into_iter().map(Arc::new));
+    let mut places = from.places.clone();
+    places.extend(plan.pieces.faces.iter().map(Place::of_cut));
     let mut out: Vec<Part> = b
         .parts
         .into_iter()
@@ -176,6 +183,7 @@ pub fn finish(from: &Part, plan: &Plan) -> (Vec<Part>, Vec<String>) {
             let mut p = Part::new(format!("{} {}", from.name, i + 1), if i == 0 { from.color } else { from.color + i }, m);
             p.spread = from.spread + plan_spread(&plan.pieces, i);
             p.seams = seams.clone();
+            p.places = places.clone();
             p
         })
         .collect();
@@ -315,6 +323,7 @@ pub fn unite(p: &Part) -> Done {
             q.spread = p.spread;
             q.keys = p.keys.clone();
             q.seams = p.seams.clone();
+            q.places = p.places.clone();
             Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "Shells merged into one solid.", was_cut: false }
         }
         Err(e) => Done::Failed(e),
@@ -364,6 +373,7 @@ pub fn combine(mut parts: Vec<Part>) -> Done {
     let mut q = Part::new(shared_name(&parts), parts[0].color, m);
     q.spread = parts.iter().map(|p| p.spread * (p.mesh().volume() / sum)).sum();
     q.seams = seams;
+    q.places = join_places(parts.iter().map(|p| p.places.clone()));
     // A key with solid all around it has melted into the part.
     let open = |k: &TriMesh| {
         let c = k.bounds().center();
@@ -387,6 +397,7 @@ pub fn separate(p: &Part) -> Done {
             let mut q = Part::new(format!("{} {}", p.name, i + 1), p.color + i, m);
             q.spread = p.spread + (q.bounds.center() - mid) / size;
             q.seams = p.seams.clone();
+            q.places = p.places.clone();
             q
         })
         .collect();
@@ -398,6 +409,7 @@ pub fn transform(p: &Part, m: DAffine3) -> Done {
     let mut q = Part::new(p.name.clone(), p.color, p.mesh().transformed(&m));
     q.spread = m.transform_vector3(p.spread).normalize_or_zero() * p.spread.length();
     q.pin = p.pin;
+    q.places = p.places.iter().map(|k| k.transformed(&m)).collect();
     q.keys = p.keys.iter().map(|k| Arc::new(k.transformed(&m))).collect();
     q.seams = p
         .seams
