@@ -541,8 +541,16 @@ impl Surface {
             .collect();
         let teeth = Teeth::new(m, &lines);
         // On shapes made of flat panels a line between two far corners is meant to be straight, and
-        // so is one that ends in the edge of a panel.
+        // so is one that ends in the edge of a panel. A row of teeth across a panel never is.
+        // The triangles of a sculpt are all small, so nothing there is a panel.
+        let long = |t: u32| {
+            let c = m.t[t as usize].map(|k| m.v[k as usize]);
+            (0..3).any(|k| c[k].distance(c[(k + 1) % 3]) > teeth.small)
+        };
         let paneled = |v: u32| {
+            if !self.around(v).iter().any(|&t| long(t)) {
+                return false;
+            }
             let turns: Vec<f64> = self
                 .around(v)
                 .iter()
@@ -553,7 +561,7 @@ impl Surface {
             let sharp = turns.iter().filter(|d| **d < CREASED).count();
             let hard = sharp + turns.iter().filter(|d| **d > 0.9998).count();
             let far = lines.get(&v).is_some_and(|l| l.iter().any(|&o| m.v[v as usize].distance(m.v[o as usize]) > teeth.small));
-            hard * 2 >= turns.len() && (far || sharp > 0)
+            hard * 2 >= turns.len() && (far || sharp > 0) && (creased.contains_key(&v) || !teeth.at(v))
         };
         let fixed = |v: &u32| {
             let along = |n: &usize| *n >= 2 && !teeth.at(*v);

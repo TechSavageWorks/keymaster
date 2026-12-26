@@ -126,6 +126,7 @@ pub type Edge = Vec<(usize, [f32; 3])>;
 /// Compares a cut with the paint, from the triangles it runs over outward.
 fn edge(s: &Surface, mask: &[bool], field: &[f64], crossed: Vec<usize>) -> Edge {
     let at = |t: usize| s.m.t[t].map(|k| field[k as usize]);
+    let least = s.m.bounds().size().length() * 1e-9;
     let mut seen: HashSet<usize> = crossed.into_iter().collect();
     let mut todo: Vec<usize> = seen.iter().copied().collect();
     todo.sort_unstable();
@@ -134,7 +135,7 @@ fn edge(s: &Surface, mask: &[bool], field: &[f64], crossed: Vec<usize>) -> Edge 
         let f = at(t);
         let most = f.iter().fold(0.0, |a: f64, x| a.max(x.abs()));
         // On the edge of the paint a corner is zero up to rounding.
-        let sides = f.map(|x| if x.abs() < most * 1e-6 { 0.0 } else { x.signum() });
+        let sides = f.map(|x| if x.abs() < (most * 1e-6).max(least) { 0.0 } else { x.signum() });
         let (inside, outside) = (sides.contains(&1.0), sides.contains(&-1.0));
         if inside && outside {
             out.push((t, f.map(|x| (x / most) as f32)));
@@ -681,6 +682,38 @@ mod tests {
         let again = cut(owner, if z > 40.0 { 20.0 } else { 60.0 });
         assert!(again.iter().map(|p| p.keys.len()).sum::<usize>() > n, "old and new keys are all kept");
         assert!(again.iter().all(|p| p.mesh().health().closed() && p.mesh().volume() > 0.0));
+    }
+
+    /// What is shown as painted is what comes off, also where smoothing moves the cut.
+    #[test]
+    fn the_paint_shows_where_the_cut_runs() {
+        let block = Surface::new(box_mesh(DVec3::ZERO, DVec3::new(20.0, 20.0, 40.0)));
+        let s = Arc::new(Surface::new(block.refine(|_, _| 1.0, &mut vec![false; block.m.t.len()]).unwrap()));
+        let ragged = |c: DVec3| c.z > 20.0 + (c.x * 3.0).sin() + (c.y * 3.0).cos();
+        let mask: Vec<bool> = (0..s.m.t.len()).map(|t| ragged(s.m.centroid(t))).collect();
+        for smooth in [1, 14, 29] {
+            let spec = Spec::Painted { mask: Arc::new(mask.clone()), smooth, flat: false, shift: 0.0 };
+            let p = plan(&s, &spec, &Settings { kind: keymaster_core::joints::Kind::None, ..Settings::default() }).unwrap();
+            // How much of the outside is shown in blue.
+            let area = |m: &TriMesh, t: usize| m.cross(t).length() / 2.0;
+            let mut shown: Vec<f64> = mask.iter().map(|m| *m as u8 as f64).collect();
+            for (t, f) in &p.edge {
+                let mut c = s.m.t[*t].map(|k| s.m.v[k as usize]).into_iter().zip(*f).collect::<Vec<_>>();
+                let cut = |a: (DVec3, f32), b: (DVec3, f32)| (a.0.lerp(b.0, (a.1 / (a.1 - b.1)) as f64), 0.0);
+                c = (0..3).flat_map(|k| {
+                    let (a, b) = (c[k], c[(k + 1) % 3]);
+                    [(a.1 >= 0.0).then_some(a), ((a.1 >= 0.0) != (b.1 >= 0.0)).then(|| cut(a, b))]
+                }).flatten().collect();
+                let inside: f64 = (2..c.len()).map(|k| (c[k - 1].0 - c[0].0).cross(c[k].0 - c[0].0).length() / 2.0).sum();
+                shown[*t] = inside / area(&s.m, *t);
+            }
+            let shown: f64 = shown.iter().enumerate().map(|(t, x)| x * area(&s.m, t)).sum();
+            let i = p.pieces.positive.iter().position(|x| *x).unwrap();
+            let off = &p.pieces.parts[i];
+            let face: f64 = p.pieces.faces.iter().map(|f| (0..f.skin.t.len()).map(|t| area(&f.skin, t)).sum::<f64>()).sum();
+            let real = (0..off.t.len()).map(|t| area(off, t)).sum::<f64>() - face;
+            assert!((shown - real).abs() < real * 0.005, "smooth {smooth}: {shown:.1} mm2 shown, {real:.1} come off");
+        }
     }
 
     #[test]

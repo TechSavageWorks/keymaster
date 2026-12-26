@@ -125,16 +125,6 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             let t = a.paint.as_ref().map_or("nothing painted".into(), |p| format!("{} painted, {} spots missed", p.mask.iter().filter(|m| **m).count(), p.missed.1));
             s.note(&format!("  {t}"));
         }
-        "zz-dump" => {
-            if let Some(p) = &a.paint {
-                let t: Vec<String> = (0..p.mask.len()).filter(|&i| p.mask[i]).map(|i| i.to_string()).collect();
-                let _ = std::fs::write(&rest, t.join(" "));
-            }
-            if let Some(p) = a.current() {
-                let _ = std::fs::write(format!("{rest}.stl"), keymaster_core::io::zz_stl(&p.surf.m));
-            }
-        }
-        // Whether the mouse steps before it did something.
         "some-paint" => {
             let any = a.paint.as_ref().is_some_and(|p| p.any());
             s.note(if any { "  something is painted" } else { "  Err(nothing is painted)" });

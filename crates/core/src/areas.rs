@@ -40,6 +40,9 @@ const FINEST: f64 = 0.1;
 const PLAIN: f64 = 0.12;
 /// How much more firmly large areas stand than small ones of the same shape.
 const BY_SIZE: f64 = 0.2;
+/// How much more firmly an area has to stand apart than it holds together, as a logarithm. Less
+/// is chance: a smooth surface has no areas.
+const SURE: f64 = 0.15;
 /// How firmly a closed shell stands apart from the others.
 const ALONE: f64 = 3.0;
 /// The smallest and largest share of the model a brush offers as one area.
@@ -368,11 +371,17 @@ impl Areas {
         let weight = 0.7 + 0.9 * level.clamp(0.0, 1.0);
         let mut below = vec![0.0; self.nodes.len()];
         let mut whole = vec![false; self.nodes.len()];
+        // What doesn't stand apart at all.
+        let mut crumb = vec![false; self.nodes.len()];
         for (i, n) in self.nodes.iter().enumerate() {
             let share = n.area / self.all;
             let round = if n.up == NONE { ALONE * n.held } else { self.nodes[n.up as usize].held };
-            let stands = (round / n.held.max(0.01)).max(1.0).ln();
+            // Any area could be halved where nothing folds, so it is held no less firmly than that.
+            let plain = PLAIN * 0.5f64.sqrt() * (share / 2.0).powf(BY_SIZE);
+            let stands = (round / n.held.max(plain)).max(1.0).ln();
+            let stands = (stands - SURE).max(0.0);
             let own = if (SMALLEST..=LARGEST).contains(&share) { stands * share.powf(weight) } else { 0.0 };
+            crumb[i] = own <= 0.0 && share <= LARGEST;
             whole[i] = share < SMALLEST || (own >= below[i] && share <= LARGEST);
             if n.up != NONE {
                 below[n.up as usize] += f64::max(own, below[i]);
@@ -391,10 +400,40 @@ impl Areas {
             };
         }
         let mut out: Vec<u32> = (0..self.count as usize).map(|p| if to[p] == NONE { p as u32 } else { to[p] }).collect();
+        self.sweep(&mut out, &crumb);
         if level < FINEST {
             self.by_bends(&mut out, BENDS.0 + (BENDS.1 - BENDS.0) * level.max(0.0) / FINEST);
         }
         out
+    }
+
+    /// What is too small for an area or doesn't stand apart, and is only on its own because it was
+    /// joined late, goes with the area beside it that it runs on into without a bend.
+    fn sweep(&self, division: &mut [u32], crumb: &[bool]) {
+        let small = |a: u32| crumb[a as usize];
+        let mut beside: HashMap<u32, HashMap<u32, f64>> = HashMap::new();
+        for (a, b, e) in self.borders.iter().filter(|(_, _, e)| e.bend <= SLIGHT * e.long && e.fold <= 0.0) {
+            for (a, b) in [(*a, *b), (*b, *a)].map(|(a, b)| (division[a as usize], division[b as usize])).into_iter().filter(|(a, b)| a != b && small(*a)) {
+                *beside.entry(a).or_default().entry(b).or_default() += e.long;
+            }
+        }
+        // From one to the next until there is a real area.
+        let mut goes: HashMap<u32, u32> = HashMap::new();
+        loop {
+            let next: Vec<(u32, u32)> = beside
+                .iter()
+                .filter(|(a, _)| !goes.contains_key(a))
+                .filter_map(|(a, n)| {
+                    let known = n.iter().filter_map(|(b, l)| if small(*b) { goes.get(b).map(|g| (*g, *l)) } else { Some((*b, *l)) });
+                    known.max_by(|x, y| x.1.total_cmp(&y.1).then(y.0.cmp(&x.0))).map(|b| (*a, b.0))
+                })
+                .collect();
+            if next.is_empty() {
+                break;
+            }
+            goes.extend(next);
+        }
+        division.iter_mut().for_each(|d| *d = goes.get(d).copied().unwrap_or(*d));
     }
 
     /// Divides areas further where the surface bends more than `most`, down to single flat pieces.
