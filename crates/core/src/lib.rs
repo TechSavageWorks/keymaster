@@ -12,6 +12,7 @@ pub mod repair;
 pub mod select;
 pub mod shells;
 pub mod solid;
+pub mod thin;
 
 pub use glam;
 pub use mesh::TriMesh;

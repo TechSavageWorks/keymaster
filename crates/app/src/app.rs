@@ -53,6 +53,8 @@ pub struct Prefs {
     pub whole: bool,
     /// Printing with resin rather than filament.
     pub resin: bool,
+    /// Width of the filament printer's nozzle, mm.
+    pub nozzle: f64,
     pub kind: u8,
     pub shape: u8,
     pub count: usize,
@@ -79,6 +81,9 @@ pub struct Prefs {
     pub folder: Option<PathBuf>,
     pub check_updates: bool,
     pub skip_version: String,
+    /// Which defaults these started from: 0 before 2.3.
+    #[serde(default)]
+    pub since: u8,
 }
 
 impl Default for Prefs {
@@ -88,6 +93,7 @@ impl Default for Prefs {
             theme: 0,
             whole: true,
             resin: true,
+            nozzle: 0.4,
             kind: 0,
             shape: 0,
             count: 0,
@@ -114,6 +120,7 @@ impl Default for Prefs {
             folder: None,
             check_updates: true,
             skip_version: String::new(),
+            since: 1,
         }
     }
 }
@@ -131,7 +138,15 @@ pub const SHAPES: [(Shape, &str); 6] = [
 
 impl Prefs {
     pub fn material(&self) -> joints::Material {
-        if self.resin { joints::RESIN } else { joints::FILAMENT }
+        if self.resin { joints::RESIN } else { joints::Material::filament(self.nozzle) }
+    }
+    /// Moves what was never changed by hand to newer defaults.
+    pub fn renew(mut self) -> Prefs {
+        if self.since == 0 && self.length == 1.2 {
+            self.length = Settings::default().length_ratio;
+        }
+        self.since = 1;
+        self
     }
     /// Gaps and walls that suit the way of printing.
     pub fn suit(&mut self, resin: bool) {
@@ -150,6 +165,7 @@ impl Prefs {
             gap: self.gap,
             taper: self.taper,
             wall: self.wall,
+            thinnest: self.material().thinnest,
             magnet_width: self.magnet_width,
             magnet_height: self.magnet_height,
             swap,
@@ -252,6 +268,7 @@ pub struct App {
     pub peek: bool,
     pub see_through: bool,
     pub section: Option<Section>,
+    pub thin: crate::thinview::ThinView,
 
     previewer: Previewer,
     ticket: u64,
@@ -282,7 +299,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext) -> Result<App, String> {
         crate::theme::install(&cc.egui_ctx);
         let rs = cc.wgpu_render_state.as_ref().ok_or("No graphics adapter was found.")?;
-        let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
+        let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).map(Prefs::renew).unwrap_or_default();
         let ctx = cc.egui_ctx.clone();
         let wake = ctx.clone();
         let mut app = App {
@@ -309,6 +326,7 @@ impl App {
             peek: false,
             see_through: false,
             section: None,
+            thin: Default::default(),
             previewer: Previewer::new(move || wake.request_repaint()),
             ticket: 0,
             answered: 0,
@@ -387,7 +405,7 @@ impl App {
 
     pub fn poll(&mut self) {
         while let Ok(d) = self.jobs.1.try_recv() {
-            if !matches!(d, Done::Update(_) | Done::Parts(..)) {
+            if !matches!(d, Done::Update(_) | Done::Parts(..) | Done::Thin(..)) {
                 self.busy = None;
             }
             match d {
@@ -456,6 +474,7 @@ impl App {
                 Done::Failed(e) => self.say(e, true),
                 Done::Update(s) => self.update = *s,
                 Done::Parts(s, f) => self.parts_found(s, f),
+                Done::Thin(s, l, f) => self.thin_found(Arc::as_ptr(&s) as usize, l, f),
             }
         }
         while let Ok((t, r)) = self.previewer.results.try_recv() {
@@ -660,6 +679,7 @@ impl App {
             .flat_map(|p| p.keys.iter().map(|k| Arc::as_ptr(k) as usize).chain([Arc::as_ptr(&p.surf) as usize]))
             .collect();
         self.trim_parts(&live);
+        self.trim_thin(&live);
         self.gpu.retain(|k, _| live.contains(k));
     }
 
@@ -734,6 +754,9 @@ impl App {
         } else {
             self.keys_by_hand = false;
             p.joints = joints::place(&p.surf.m, &p.surf.tree, &p.pieces.faces, &k);
+        }
+        if p.settings.thinnest != k.thinnest {
+            p.layer = keymaster_core::thin::layer(&p.surf.m, &p.surf.tree, &p.pieces.faces, k.thinnest);
         }
         p.settings = k;
         r.keys = self.key_meshes(&r.plan);

@@ -143,6 +143,7 @@ impl App {
         self.mouse(ui, &resp, rect);
         let idle = self.drag == Drag::None && self.busy.is_none() && !self.placing_key;
         self.point_at_part(rect, idle);
+        self.find_thin();
         let tex = self.scene(ui, rect);
         ui.painter().image(tex, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         let paint = ui.painter().with_clip_rect(rect);
@@ -205,6 +206,12 @@ impl App {
                     _ => None,
                 },
             });
+        }
+        // Not while a planned cut shows the part pulled apart: they are where it was.
+        for p in self.parts.iter().filter(|p| self.thin.on && p.visible && !(self.selected == Some(p.id) && self.pulled())) {
+            if let Some(g) = self.thin.gpu.get(&(Arc::as_ptr(&p.surf) as usize)) {
+                items.push(Item { mesh: g, offset: self.part_offset(p), color: rgba(pal.bad), paint: accent, glow: 0.0, kind: ItemKind::Key, until: None });
+            }
         }
         let home = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
         if let Some(r) = ready {

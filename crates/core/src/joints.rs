@@ -39,7 +39,7 @@ pub struct Settings {
     pub largest: f64,
     /// Narrowest key worth making: thinner ones snap or don't print.
     pub smallest: f64,
-    /// Length as a multiple of the width.
+    /// Longest a key gets, as a multiple of its width. It is shorter where the part is thin.
     pub length_ratio: f64,
     /// Gap on every side.
     pub gap: f64,
@@ -47,6 +47,8 @@ pub struct Settings {
     pub taper: f64,
     /// Thinnest wall allowed around a socket.
     pub wall: f64,
+    /// Thinnest wall of a part that still prints.
+    pub thinnest: f64,
     pub magnet_width: f64,
     pub magnet_height: f64,
     /// Put pegs on the other piece.
@@ -62,10 +64,11 @@ impl Default for Settings {
             size: None,
             largest: 10.0,
             smallest: 1.0,
-            length_ratio: 1.2,
+            length_ratio: 1.5,
             gap: 0.15,
             taper: 10.0,
             wall: 1.2,
+            thinnest: 0.8,
             magnet_width: 6.0,
             magnet_height: 2.0,
             swap: false,
@@ -79,12 +82,26 @@ pub struct Material {
     pub gap: f64,
     pub wall: f64,
     pub smallest: f64,
+    /// Thinnest wall of a part that still prints.
+    pub thinnest: f64,
 }
 
-/// Resin holds fine detail, so gaps and keys can be small.
-pub const RESIN: Material = Material { gap: 0.1, wall: 1.0, smallest: 1.5 };
-/// For the usual 0.4 mm nozzle: walls three lines wide, and pegs that don't snap between layers.
-pub const FILAMENT: Material = Material { gap: 0.2, wall: 1.2, smallest: 2.0 };
+/// Resin holds fine detail, so gaps and keys can be small. Good resin kits have shells of about
+/// half a millimeter and gaps of 0.1 to 0.12.
+pub const RESIN: Material = Material { gap: 0.1, wall: 1.0, smallest: 1.5, thinnest: 0.4 };
+/// The usual 0.4 mm nozzle.
+pub const FILAMENT: Material = Material::filament(0.4);
+
+impl Material {
+    /// Everything follows the nozzle, the width of one printed line: two lines are the least
+    /// that prints as a wall, sockets get three, and pegs five so they don't snap between layers.
+    pub const fn filament(nozzle: f64) -> Material {
+        Material { gap: 0.2, wall: nozzle * 3.0, smallest: nozzle * 5.0, thinnest: nozzle * 2.0 }
+    }
+}
+
+/// Shortest a key gets, as a multiple of its width, before a narrower one is tried.
+const STUBBY: f64 = 0.6;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Joint {
@@ -206,30 +223,33 @@ impl Room<'_> {
         best
     }
 
-    fn check(&self, s: &Settings, at: DVec2, angle: f64, width: f64, length: f64, others: &[(DVec2, f64)]) -> Option<&'static str> {
+    /// Length of a key that fits here, or why none does.
+    fn check(&self, s: &Settings, at: DVec2, angle: f64, width: f64, others: &[(DVec2, f64)]) -> Result<f64, &'static str> {
         // The key's own outline counts, not a circle round it: a slot fits a narrow face lengthwise.
         let turn = DVec2::from_angle(angle);
         let hole: Vec<DVec2> = dense(&outline(shape_of(s), width, s.gap), s.wall * 0.5).into_iter().map(|p| turn.rotate(p)).collect();
         let near = |p: DVec2| cap::clearance(at + p, &self.face.outline) < s.wall;
         if cap::clearance(at, &self.face.outline) < width / 2.0 + s.gap + s.wall || hole.iter().any(|p| near(*p)) {
-            return Some("Too close to the edge");
+            return Err("Too close to the edge");
         }
         let r = reach(shape_of(s), width);
         if others.iter().any(|(p, o)| p.distance(at) < r + o + 2.0 * s.gap + s.wall) {
-            return Some("Overlaps another key");
+            return Err("Overlaps another key");
         }
-        let need = length + s.gap + s.wall;
         let every = (hole.len() / 16).max(1);
         let around: Vec<DVec2> = hole.iter().step_by(every).map(|p| *p + p.normalize_or_zero() * s.wall).collect();
         let into = if s.swap { -1.0 } else { 1.0 };
         let both = s.kind != Kind::Peg;
-        if self.depth(at, &around, into) < need || (both && self.depth(at, &around, -into) < need) {
-            return Some("Breaks through the surface");
+        let deep = self.depth(at, &around, into).min(if both { self.depth(at, &around, -into) } else { f64::INFINITY });
+        let (most, least) = lengths(s, width);
+        let length = most.min(deep - s.gap - s.wall);
+        if length < least {
+            return Err("Breaks through the surface");
         }
         if !both && self.depth(at, &around, -into) < ROOT {
-            return Some("Too thin to hold a peg");
+            return Err("Too thin to hold a peg");
         }
-        None
+        Ok(length)
     }
 }
 
@@ -245,8 +265,9 @@ fn dense(l: &[DVec2], step: f64) -> Vec<DVec2> {
         .collect()
 }
 
-fn length_for(s: &Settings, width: f64) -> f64 {
-    if s.kind == Kind::Magnet { s.magnet_height } else { width * s.length_ratio }
+/// Longest and shortest a key of this width may be.
+fn lengths(s: &Settings, width: f64) -> (f64, f64) {
+    if s.kind == Kind::Magnet { (s.magnet_height, s.magnet_height) } else { (width * s.length_ratio, width * s.length_ratio.min(STUBBY)) }
 }
 
 /// Finds places for keys on every cut face. `skin` is the solid before it was cut.
@@ -324,8 +345,8 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
     };
     for (li, &width) in ladder.iter().enumerate() {
         let last = li + 1 == ladder.len();
-        let length = length_for(s, width);
         let mut got: Vec<(DVec2, f64)> = Vec::new();
+        let mut long_as: Vec<f64> = Vec::new();
         let r = reach(shape, width);
         let mut pool = spots.clone();
         pool.truncate(spots.partition_point(|p| p.0 >= width / 2.0 + s.gap + s.wall));
@@ -349,8 +370,9 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
                 })
                 .unwrap();
             let (_, p) = pool.swap_remove(best);
-            if room.check(s, p, angle, width, length, &got).is_none() {
+            if let Ok(length) = room.check(s, p, angle, width, &got) {
                 got.push((p, r));
+                long_as.push(length);
             } else {
                 // Skip the neighborhood of a failed spot; the grid is dense.
                 pool.retain(|q| q.1.distance(p) > step * 1.5);
@@ -359,7 +381,8 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
         if got.len() == want || (!got.is_empty() && (last || li >= 3)) {
             return got
                 .into_iter()
-                .map(|(at, _)| Joint { face, at, angle, width, length, problem: None })
+                .zip(long_as)
+                .map(|((at, _), length)| Joint { face, at, angle, width, length, problem: None })
                 .collect();
         }
     }
@@ -403,7 +426,10 @@ pub fn check_all(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Jo
             .map(|(_, o)| (o.1, o.2))
             .collect();
         let room = Room { skin, tree, face: &faces[j.face], tol };
-        j.problem = room.check(s, j.at, j.angle, j.width, j.length, &others);
+        (j.length, j.problem) = match room.check(s, j.at, j.angle, j.width, &others) {
+            Ok(l) => (l, None),
+            Err(e) => (lengths(s, j.width).1, Some(e)),
+        };
     }
 }
 
@@ -420,8 +446,10 @@ pub fn at_spot(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], face: usize, at: D
     let first = if s.kind == Kind::Magnet { s.magnet_width } else { s.size.unwrap_or(s.largest) };
     let mut w = first;
     loop {
-        let length = length_for(s, w);
-        let problem = room.check(s, at, angle, w, length, &near);
+        let (length, problem) = match room.check(s, at, angle, w, &near) {
+            Ok(l) => (l, None),
+            Err(e) => (lengths(s, w).1, Some(e)),
+        };
         let fixed = s.kind == Kind::Magnet || s.size.is_some();
         if problem.is_none() || fixed || w * 0.85 < s.smallest {
             return Joint { face, at, angle, width: w, length, problem };

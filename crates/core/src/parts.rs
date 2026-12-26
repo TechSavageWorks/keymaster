@@ -13,6 +13,7 @@ use crate::select::Surface;
 use glam::{DAffine3, DVec2, DVec3, UVec3};
 use rayon::prelude::*;
 use std::collections::{BinaryHeap, VecDeque};
+use std::sync::Mutex;
 
 const CELLS: f64 = 2.5e6;
 const NOTHING: u32 = u32::MAX;
@@ -272,8 +273,17 @@ pub struct Place {
     /// Side of a square as large as the joint, mm.
     pub width: f64,
     pub clear: f64,
-    /// Not a joint of the model but the face of a cut. Its key is no part.
-    pub cut: bool,
+    pub kind: Was,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Was {
+    Joint,
+    /// Narrow like a joint, but a cut there took nothing off, as with a leg while both feet
+    /// stand on a base. It may once something else is gone.
+    Loop,
+    /// The face of a cut. Its key is no part.
+    Cut,
 }
 
 impl Place {
@@ -281,7 +291,7 @@ impl Place {
     pub fn of_cut(f: &CutFace) -> Place {
         let area: f64 = (0..f.skin.t.len()).map(|t| f.skin.cross(t).length() / 2.0).sum();
         let mid = (0..f.skin.t.len()).map(|t| f.skin.tri(t).iter().sum::<DVec3>() * (f.skin.cross(t).length() / 6.0)).sum::<DVec3>() / area.max(1e-12);
-        Place { at: mid, n: f.frame.n, width: area.sqrt(), clear: 0.0, cut: true }
+        Place { at: mid, n: f.frame.n, width: area.sqrt(), clear: 0.0, kind: Was::Cut }
     }
 
     pub fn transformed(&self, m: &DAffine3) -> Place {
@@ -299,7 +309,7 @@ impl Place {
 pub fn join_places(lists: impl IntoIterator<Item = Vec<Place>>) -> Vec<Place> {
     let mut all: Vec<Place> = Vec::new();
     for p in lists.into_iter().flatten() {
-        if !all.iter().any(|o| o.cut == p.cut && o.alike(&p)) {
+        if !all.iter().any(|o| o.kind == p.kind && o.alike(&p)) {
             all.push(p);
         }
     }
@@ -314,6 +324,7 @@ pub struct Natural {
     cells: Cells,
     necks: Vec<Neck>,
     known: Vec<Place>,
+    loops: Vec<Place>,
 }
 
 /// The connected cross section round a point, as squares the size of a cell.
@@ -450,8 +461,8 @@ impl Natural {
 
     /// Every joint known by now, to look for again on the pieces.
     pub fn places(&self) -> Vec<Place> {
-        let new = self.necks.iter().filter(|k| !k.rest).map(|k| Place { at: k.at(), n: k.n, width: k.width, clear: k.clear, cut: false });
-        join_places([self.known.clone(), new.collect()])
+        let new = self.necks.iter().filter(|k| !k.rest).map(|k| Place { at: k.at(), n: k.n, width: k.width, clear: k.clear, kind: Was::Joint });
+        join_places([self.known.clone(), new.collect(), self.loops.clone()])
     }
 
     fn with(s: &Surface, count: f64, known: &[Place]) -> Natural {
@@ -472,8 +483,14 @@ impl Natural {
         }
         let total = cells.deep.iter().filter(|d| **d > 0.0).count() as f64;
         let fits = |g: &Step, least: f64| g.clear >= least && (g.joint || least < CLEAR);
+        let loops = Mutex::new(Vec::new());
         let settle = |at: DVec3, n: DVec3, g: Step| -> Option<Neck> {
-            let (n, part, count, also) = part(&cells, &island, &islands, at, n)?;
+            let Some((n, part, count, also)) = part(&cells, &island, &islands, at, n) else {
+                if let Ok(mut l) = loops.lock() {
+                    l.push(Place { at, n, width: g.area.sqrt() * cells.h, clear: g.clear, kind: Was::Loop });
+                }
+                return None;
+            };
             // The corner of a box also gets larger further in. A part has some length.
             // Nor is a slice along something thin one.
             let slab = Slab::new(&cells, at, n);
@@ -600,9 +617,9 @@ impl Natural {
         let (last, first): (Vec<_>, Vec<_>) = necks.into_iter().zip(worse).partition(|k| k.1);
         let necks = first.into_iter().chain(last).map(|k| k.0);
         // Joints known from the whole model come first.
-        let old: Vec<Option<Neck>> = known.par_iter().filter(|p| !p.cut).map(|p| again(s, &cells, &island, &islands, total, p)).collect();
+        let old: Vec<Option<Neck>> = known.par_iter().filter(|p| p.kind == Was::Joint).map(|p| again(s, &cells, &island, &islands, total, p)).collect();
         let studied = !old.is_empty();
-        let scars: Vec<&Place> = known.iter().filter(|p| p.cut && !goes_on(&cells, p)).collect();
+        let scars: Vec<&Place> = known.iter().filter(|p| p.kind == Was::Cut && !goes_on(&cells, p)).collect();
         let mut few: Vec<Neck> = old.into_iter().flatten().collect();
         // Cuts where blocks meet.
         let mut blocks: Vec<bool> = vec![true; few.len()];
@@ -610,7 +627,8 @@ impl Natural {
             // A key standing on a cut face is no part, nor is what is left round its hole.
             let size = k.share * total * cells.h.powi(3);
             let key = |c: &&Place| c.at.distance(k.at()) < c.width && size < c.width.powi(3) * 0.3;
-            if studied && k.share > NEWS || scars.iter().any(key) {
+            let free = || known.iter().any(|p| p.kind == Was::Loop && p.at.distance(k.at()) < k.width * 0.5 && p.n.dot(k.n).abs() > 0.8);
+            if studied && k.share > NEWS && !free() || scars.iter().any(key) {
                 continue;
             }
             let clash = |f: &Neck| {
@@ -651,7 +669,7 @@ impl Natural {
             (0..cells.deep.len()).filter(|&i| cells.deep[i] > 0.0 && !k.cells.has(i)).for_each(|i| rest.add(i));
             necks.push(Neck { n: -k.n, share: 1.0 - k.share, rest: true, cells: rest, ..k.clone() });
         }
-        Natural { cells, necks, known: known.to_vec() }
+        Natural { cells, necks, known: known.to_vec(), loops: loops.into_inner().unwrap_or_default() }
     }
 
     /// Every place found, smallest part first.

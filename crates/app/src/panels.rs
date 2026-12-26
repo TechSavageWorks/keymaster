@@ -60,6 +60,9 @@ impl App {
         if hit(Modifiers::NONE, Key::C) && !self.parts.is_empty() {
             self.toggle_section();
         }
+        if hit(Modifiers::NONE, Key::T) && !self.parts.is_empty() {
+            self.thin.on ^= true;
+        }
         if hit(Modifiers::NONE, Key::Escape) {
             self.placing_key = false;
             if let Some(p) = &mut self.paint {
@@ -606,6 +609,10 @@ impl App {
         if c {
             self.prefs.suit(resin);
         }
+        if !resin && row(ui, "Nozzle", "Width of your printer's nozzle. Walls and keys follow it.", |ui| number(ui, &mut self.prefs.nozzle, 0.2..=1.2, 0.05, "mm").changed()) {
+            self.prefs.wall = self.prefs.material().wall;
+            c = true;
+        }
         let names: Vec<(u8, &str)> = KINDS.iter().enumerate().map(|(i, k)| (i as u8, k.1)).collect();
         c |= segmented(ui, "kind", &mut self.prefs.kind, &names);
         let kind = KINDS[self.prefs.kind as usize % KINDS.len()].0;
@@ -654,7 +661,7 @@ impl App {
         });
         CollapsingHeader::new("More key settings").id_salt("more").show(ui, |ui| {
             if kind != Kind::Magnet {
-                c |= row(ui, "Length", "Times the width", |ui| two(ui, &mut self.prefs.length, 0.3..=5.0, 0.05, "×"));
+                c |= row(ui, "Length", "Up to this many times the width. Shorter where the part is thin.", |ui| two(ui, &mut self.prefs.length, 0.3..=5.0, 0.05, "×"));
             }
             if kind == Kind::Peg {
                 c |= row(ui, "Taper", "How much narrower the tip is", |ui| two(ui, &mut self.prefs.taper, 0.0..=80.0, 1.0, "%"));
@@ -702,6 +709,9 @@ impl App {
                     let n = p.pieces.parts.len();
                     if let Some(t) = p.thin {
                         (format!("This only peels off a skin about {t:.1} mm thick. Paint all the way round, or take the whole part."), pal.bad)
+                    } else if let Some(t) = p.layer {
+                        let t = if t < 0.1 { "less than 0.1".into() } else { format!("{t:.1}") };
+                        (format!("This leaves a layer {t} mm thick, too thin to print {}. Move the cut a little.", if self.prefs.resin { "in resin".into() } else { format!("with a {} mm nozzle", self.prefs.nozzle) }), pal.bad)
                     } else if let Some(w) = p.joints.iter().find_map(|j| j.problem) {
                         (format!("{bad} {} won't be made: {}.", if bad == 1 { "key" } else { "keys" }, w.to_lowercase()), pal.bad)
                     } else if faces == 0 {
@@ -757,17 +767,17 @@ impl App {
 
     fn view_bar(&mut self, ui: &mut Ui, rect: Rect) {
         let pal = theme::of(ui);
-        let width = 600.0f32.min(rect.width() - 20.0);
+        let width = 720.0f32.min(rect.width() - 20.0);
         let place = |ui: &mut Ui, up: f32| {
             let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 34.0 - up), vec2(width, 44.0));
             ui.painter().rect(r, 10.0, pal.panel.gamma_multiply(0.94), Stroke::new(1.0, pal.line), StrokeKind::Inside);
             UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(Layout::left_to_right(Align::Center))
         };
-        let wide = width > 520.0;
+        let wide = width > 640.0;
         let b = place(ui, 0.0);
         ui.scope_builder(b, |ui| {
             ui.label("Together");
-            ui.spacing_mut().slider_width = (ui.available_width() - if wide { 372.0 } else { 236.0 }).max(40.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - if wide { 490.0 } else { 274.0 }).max(40.0);
             let s = ui.add(Slider::new(&mut self.spread, 0.0..=1.0).show_value(false));
             self.peek |= s.changed();
             s.on_hover_text("Moves the pieces apart. The parts themselves don't change.");
@@ -780,6 +790,10 @@ impl App {
             if theme::toggle(ui, &name(icon::SQUARE_HALF, "Section"), "Section", self.section.is_some(), "Opens the model to look at a cross section  (C)").clicked() {
                 self.toggle_section();
             }
+            let tip = format!("Marks walls under {:.1} mm, too thin to print {}  (T)", self.prefs.material().thinnest, if self.prefs.resin { "in resin" } else { "with your nozzle" });
+            if theme::toggle(ui, &name(icon::ARROWS_IN_LINE_HORIZONTAL, "Thin spots"), "Thin spots", self.thin.on, &tip).clicked() {
+                self.thin.on ^= true;
+            }
             ui.separator();
             if icon_button(ui, icon::CORNERS_OUT, "Show everything  (F)").clicked() {
                 self.cam.frame(self.shown_box(), false);
@@ -788,6 +802,13 @@ impl App {
                 self.prefs.show_bed ^= true;
             }
         });
+        if self.thin.on {
+            let (text, bad) = self.thin_words();
+            let b = place(ui, if self.section.is_some() { 104.0 } else { 52.0 });
+            ui.scope_builder(b, |ui| {
+                ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(if bad { pal.bad } else { pal.text })));
+            });
+        }
         let Some(mut s) = self.section else { return };
         let b = place(ui, 52.0);
         ui.scope_builder(b, |ui| {
@@ -905,6 +926,7 @@ impl App {
                             ("F", "Show everything"),
                             ("X", "See through the parts to the keys"),
                             ("C", "Show a cross section"),
+                            ("T", "Mark walls too thin to print"),
                             ("1 to 6", "Choose a cutting tool"),
                             ("Enter", "Cut"),
                             ("Ctrl+click, Ctrl+J", "Choose more parts, combine them"),

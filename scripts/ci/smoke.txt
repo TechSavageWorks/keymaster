@@ -35,6 +35,10 @@ tool printer
 bed 100 100 100
 cut
 list
+# Walls too thin to print.
+nozzle 0.6
+thin 1
+thin-words
 spread 0.5
 shot dist/smoke.png
 save dist/parts.3mf

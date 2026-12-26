@@ -104,6 +104,8 @@ pub struct Plan {
     pub rings: Vec<Vec<DVec3>>,
     /// Average thickness of a painted piece that is only a skin.
     pub thin: Option<f64>,
+    /// Thickness of a layer the cut leaves that is too thin to print.
+    pub layer: Option<f64>,
 }
 
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
@@ -156,7 +158,8 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
         Spec::Painted { .. } => pieces.parts.iter().filter_map(skin).reduce(f64::min),
         _ => None,
     };
-    Ok(Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: shown, thin })
+    let layer = keymaster_core::thin::layer(&s.m, &s.tree, &pieces.faces, k.thinnest);
+    Ok(Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: shown, thin, layer })
 }
 
 /// How thick a piece is when it is only a skin peeled off the surface, not something with a
@@ -236,7 +239,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings) 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![], thin: None };
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![], thin: None, layer: None };
                     let (got, w) = finish(&p, &pl);
                     warnings.extend(w);
                     next.extend(got);
@@ -287,6 +290,8 @@ pub enum Done {
     Update(Box<crate::update::State>),
     /// The natural parts of a surface, or nothing where the search failed.
     Parts(Arc<Surface>, Option<Arc<crate::natural::Found>>),
+    /// The walls of a surface thinner than this many millimeters.
+    Thin(Arc<Surface>, f64, Option<crate::thinview::Found>),
 }
 
 pub fn load(paths: Vec<PathBuf>, first_color: usize) -> Done {
@@ -516,6 +521,7 @@ pub fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 mod tests {
     use super::*;
     use keymaster_core::mesh::box_mesh;
+    use keymaster_core::parts::Was;
 
     /// Keys stay with the part they are in through cuts, turns and later cuts.
     #[test]
@@ -535,7 +541,7 @@ mod tests {
         let Done::Combined { part: alone, .. } = combine(vec![owner.clone()]) else { panic!() };
         assert_eq!(alone.keys.len(), owner.keys.len(), "a key that still sticks out stays");
         let n = owner.keys.len();
-        assert!(parts.iter().all(|p| p.places.len() == 1 && p.places[0].cut), "and the cut is known to both");
+        assert!(parts.iter().all(|p| p.places.len() == 1 && p.places[0].kind == Was::Cut), "and the cut is known to both");
         let Done::Replaced { parts: turned, .. } = transform(owner, DAffine3::from_translation(DVec3::X * 5.0)) else { panic!() };
         assert!((turned[0].keys[0].bounds().center().x - owner.keys[0].bounds().center().x - 5.0).abs() < 1e-6);
         assert!((turned[0].places[0].at - owner.places[0].at - DVec3::X * 5.0).length() < 1e-6);

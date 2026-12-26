@@ -51,13 +51,14 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves the parts away from each other. Nothing is cut until you press **Cut**.
 - **See through:** turns the parts to glass so the keys inside them show, before and after the cut.
 - **Section:** opens the model along X, Y or Z to look at a cross section. It starts at a key, and a slider moves it. Only the view changes, never the model.
+- **Thin spots:** marks walls too thin to print in red, for resin or for your nozzle, and says how thin the thinnest one is.
 
 ### Keys
 
-- **For resin or filament:** one press sets the gap, the walls and the smallest key that prints well.
+- **For resin or filament:** one press sets the gap, the walls and the smallest key that prints well. For filament, set your nozzle size too.
 - **Three kinds:** pegs that are part of one side, loose dowels for both sides, or round pockets for magnets.
 - **Six shapes:** square, round, hexagon, D-shape, slot and cross. All but round also stop parts from turning.
-- **Sized to fit:** each key shrinks from the largest size you allow until it fits with a sturdy wall around it.
+- **Sized to fit:** each key gets shorter, then smaller, until it fits with a sturdy wall around it.
 - **Yours to change:** drag a key's dot to move it, right-click to remove it, or add one by hand. A key that would break through the surface turns red and says why.
 
 ### Files
@@ -150,6 +151,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 - **Cut a part again:** click it, or pick it in the **Parts** list, and cut as before.
 - **Make parts easier to push together:** raise **Gap**. **For resin** starts at 0.1 mm on each side and **For filament** at 0.2 mm.
+- **Check that it will print:** choose **For resin** or **For filament**, set **Nozzle** for filament, and press **Thin spots**. Red walls may not print; scaling the part up is the quickest fix.
 - **Resize or turn a part:** use **Scale** and **Turn 90°** under **Selected part**.
 - **Combine parts:** hold Ctrl and click the parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
 - **Take off a whole block of a model:** choose **Paint**, then **Fill** or the brush, and cover the block completely. It comes off in one piece, without a cut face or keys.
@@ -162,6 +164,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 | Middle-drag, or Shift + right-drag | Move the view |
 | Wheel | Zoom to the pointer |
 | F | Show everything |
+| X, C, T | See through, Section, Thin spots |
 | 1 to 6 | Choose a cutting tool |
 | Enter | Cut |
 | Ctrl+click, Ctrl+J | Choose more parts, combine them |

@@ -1,5 +1,6 @@
 //! Cuts parts off one after the other, largest first, and looks for the parts of what is left
-//! each time. With FRESH, as if nothing was known about it. Says which of the first places are no longer found, and which are new.
+//! each time. With FRESH, as if nothing was
+//! known about it; with CUTS, only so many cuts. Says which of the first places are no longer found, and which are new.
 #[path = "../tests/common/mod.rs"]
 mod common;
 use keymaster_core::glam::{DAffine3, DVec3};
@@ -28,7 +29,9 @@ fn main() {
         let mut known = first.places();
         let mut left: Vec<_> = first.all().iter().filter(|k| !k.rest).cloned().collect();
         let mut pieces = vec![whole];
-        while let Some(c) = left.pop() {
+        let mut cuts = std::env::var("CUTS").ok().and_then(|c| c.parse().ok()).unwrap_or(usize::MAX);
+        while let Some(c) = left.pop().filter(|_| cuts > 0) {
+            cuts -= 1;
             if c.share < 0.02 {
                 break;
             }
