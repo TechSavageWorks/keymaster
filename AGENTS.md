@@ -8,8 +8,8 @@ Read [DEVELOPMENT_HANDOFF.md](DEVELOPMENT_HANDOFF.md) next, then [docs/REPOSITOR
 
 ## Layout
 
-- `crates/core` (`keymaster-core`): all geometry, no interface. `mesh` (triangles, welding, health), `bvh` (rays, inside tests), `cut` (splitting along a field), `cap` (filling cut faces), `joints` (placing, checking and building keys), `select` (limbs, painting, outlines), `parts` (finding arms, heads and tails by themselves), `shells` (which closed shells touch), `repair`, `solid` (booleans through `manifold-rust`, closing cuts again), `fit` (printers), `io` (STL, OBJ, 3MF, ZIP).
-- `crates/app` (`Keymaster.exe`): egui on wgpu, Direct3D 12 on Windows. `app` (state and actions), `panels` (everything around the 3D view), `viewport` (3D view, handles, mouse), `render` and `scene.wgsl`, `model` (background jobs), `natural` (the Part tool), `theme`, `update`, `script`.
+- `crates/core` (`keymaster-core`): all geometry, no interface. `mesh` (triangles, welding, health), `bvh` (rays, inside tests), `cut` (splitting along a field), `cap` (filling cut faces), `joints` (placing, checking and building keys), `select` (limbs, painting, outlines), `parts` (finding arms, heads and tails by themselves), `shells` (which closed shells touch), `repair`, `solid` (booleans through `manifold-rust`, closing cuts again), `thin` (walls too thin to print), `fit` (printers), `io` (STL, OBJ, 3MF, ZIP).
+- `crates/app` (`Keymaster.exe`): egui on wgpu, Direct3D 12 on Windows. `app` (state and actions), `panels` (everything around the 3D view), `viewport` (3D view, handles, mouse), `render` and `scene.wgsl`, `model` (background jobs), `natural` (the Part tool), `thinview` (Thin spots), `theme`, `update`, `script`.
 - `scripts/make_icon.py` draws the icon; `logo` in `panels.rs` draws the same mark. `scripts/third_party.py` writes `docs/THIRD_PARTY.md`; run it when `Cargo.lock` changes.
 - `index.html` and `CNAME`: the download page at keymaster.techsavage3d.com, served by GitHub Pages from the root of `main`.
 

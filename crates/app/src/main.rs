@@ -9,6 +9,7 @@ mod panels;
 mod render;
 mod script;
 mod theme;
+mod thinview;
 mod update;
 mod viewport;
 

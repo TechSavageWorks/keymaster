@@ -1,6 +1,6 @@
 # Development handoff
 
-- **Version:** 2.2.4: pieces keep the joints found on the model they were cut from (`Part::places`, `Natural::of_piece`; the `leftover` example checks it). 2.2.3: a clicked part stays in place until it is cut (`App::peek`), and keys are checked by their own outline, so slots fit narrow cuts. 2.2.2 keeps a waiting update from being deleted.
+- **Version:** 2.3.0: the thinnest wall that prints (`Material::thinnest`), shown by Thin spots (`thin::thin`, `thinview.rs`) and checked for every planned cut (`thin::layer`); a nozzle size; keys up to 1.5 times as long as wide; joints that were closed loops are offered once something else is cut off (`Was::Loop`). 2.2.4: pieces keep the joints found on the model they were cut from (`Part::places`, `Natural::of_piece`; the `leftover` example checks it). 2.2.3: a clicked part stays in place until it is cut (`App::peek`), and keys are checked by their own outline, so slots fit narrow cuts. 2.2.2 keeps a waiting update from being deleted.
 - **Approved by the owner:** publishing each version once its checks pass, and using the web address as a download page.
 - **Settings:** `%APPDATA%\Keymaster` (eframe's storage). Updates: `%LOCALAPPDATA%\Keymaster\updates`.
 
@@ -10,6 +10,7 @@
 - `parts` and `apart` on 19 shapes (public scans and sculpts, the dragon, two robots) and on five of the owner's models: every piece closed. PrusaSlicer 2.7 sliced 259 of 263 pieces for resin and 261 of 265 for filament; the rest were two crumbs, since fixed, two very large busts that ran out of memory, and two pieces about 1 mm wide.
 - Nothing has been test printed yet. The resin and filament numbers in `joints.rs` come from printer makers' guides and our own judgment.
 - On the owner's robot model the wrists (4.5 and 5.2 mm wide) get a key in resin. In filament they stay bare, since the smallest peg there needs more wall than they have.
+- The thickness limits agree with seven well-made models the owner sent: walls of 0.8 mm and up in two filament robots, about 0.45 mm in a resin figure, gaps of 0.10 to 0.12 mm around resin keys, and keys one to three times as long as wide.
 - Geometry tests: planes, limbs, curved seams, every key kind and shape, repair, file formats, damaged files, 60 random cuts.
 - By script and mouse: all six tools on the sample dragon; plane cuts on the Stanford dragon (871,306 triangles), Stanford bunny and Utah teapot. Every part came out closed.
 - `checks.yml` runs the real `Keymaster.exe` through `scripts/ci/smoke.txt` on Windows for every pull request.
@@ -20,6 +21,8 @@ Speed on 4 cores with a million-triangle ball: repair 2.6 s, cut 0.3 s, keys 4.6
 
 ## Known limits
 
+- A joint is only offered when one cut takes something off. Feet and a shield that both touch the base close a loop, so the legs are offered after the base is cut off, not before.
+- Thin spots looks for two faces of a wall, so thin wires and sharp edges are not marked. On models made of many overlapping layers it only judges the outside.
 - The Part tool can miss joints without a narrow spot, such as thick hips and knees, and can offer a cut a person wouldn't, such as across a snout. The preview shows it first; **Right where I click** and **Plane** cover the rest.
 - Carving keys melts overlapping shells together and fills the small gaps between them (`solid::without_pockets`, up to 3% of the part). A part that gets no key keeps its shells as they were, gaps included; **Merge shells** fills those.
 - Finding the parts takes 0.5 to 5 s for most models on 4 cores, and about 30 s for 1.4 million triangles. It runs in the background.
