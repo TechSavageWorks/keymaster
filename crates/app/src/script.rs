@@ -224,6 +224,13 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             a.feed.0.push(eframe::egui::Event::PointerMoved(p));
             s.mouse = p;
         }
+        // The same as a share of the 3D view, since the window can't be as large on every screen.
+        "mouse-in" => {
+            let p = a.view.lerp_inside(eframe::egui::vec2(n(1) as f32, n(2) as f32));
+            a.feed.0.push(eframe::egui::Event::PointerMoved(p));
+            s.mouse = p;
+        }
+        "window" => a.ctx.send_viewport_cmd(ViewportCommand::InnerSize(eframe::egui::vec2(n(1) as f32, n(2) as f32))),
         "press" | "release" => a.feed.0.push(eframe::egui::Event::PointerButton {
             pos: s.mouse,
             button: eframe::egui::PointerButton::Primary,

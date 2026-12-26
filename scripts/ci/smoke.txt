@@ -50,7 +50,7 @@ sturdy 1
 clear
 # The same with a real mouse: point, click, drag a box from its lower right corner, erase.
 brush-kind 2
-mouse 640 330
+mouse-in 0.5 0.33
 wait
 press
 release
@@ -58,18 +58,18 @@ wait
 some-paint
 clear
 brush-kind 3
-mouse 800 600
+mouse-in 0.7 0.65
 press
-mouse 700 450
-mouse 480 200
+mouse-in 0.6 0.5
+mouse-in 0.3 0.17
 release
 wait
 painted
 some-paint
 hold shift
-mouse 480 200
+mouse-in 0.3 0.17
 press
-mouse 900 700
+mouse-in 0.82 0.76
 release
 wait
 painted
