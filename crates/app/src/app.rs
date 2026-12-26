@@ -101,6 +101,8 @@ pub struct Prefs {
     pub behind: bool,
     pub smooth: f64,
     pub flat: bool,
+    /// Lets a part into the body where its edge would be thin.
+    pub sturdy: bool,
     pub snap: bool,
     pub printer: usize,
     pub bed: [f64; 3],
@@ -143,6 +145,7 @@ impl Default for Prefs {
             behind: false,
             smooth: 14.0,
             flat: false,
+            sturdy: true,
             snap: true,
             printer: 1,
             bed: fit::PRINTERS[1].bed,
@@ -198,6 +201,7 @@ impl Prefs {
             taper: self.taper,
             wall: self.wall,
             thinnest: self.material().thinnest,
+            recess: if self.sturdy { self.material().recess } else { 0.0 },
             magnet_width: self.magnet_width,
             magnet_height: self.magnet_height,
             swap,
@@ -837,7 +841,9 @@ impl App {
     /// Key settings changed: the cut stays, only the keys are placed again.
     pub fn refresh_keys(&mut self) {
         let k = self.prefs.settings(self.swap);
-        let Some(Ok(mut r)) = self.ready.take_if(|r| !matches!(r, Ok(r) if r.plan.peel.is_some())) else { return self.preview() };
+        // The gap round a part that is let into the other belongs to the cut.
+        let same = |r: &Ready| r.plan.peel.is_none() && (r.plan.pieces.faces.iter().all(|f| f.fill.is_none()) || (r.plan.settings.gap, r.plan.settings.wall) == (k.gap, k.wall));
+        let Some(Ok(mut r)) = self.ready.take_if(|r| matches!(r, Ok(r) if same(r))) else { return self.preview() };
         let p = &mut r.plan;
         if self.keys_by_hand && k.kind != Kind::None && p.settings.kind == k.kind {
             let faces = &p.pieces.faces;

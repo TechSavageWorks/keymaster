@@ -44,6 +44,10 @@ pub struct CutFace {
     pub a: usize,
     pub b: usize,
     pub flat: bool,
+    /// Whether keys may go here.
+    pub keys: bool,
+    /// The room between both parts, where one of them is let into the other.
+    pub fill: Option<TriMesh>,
 }
 
 impl CutFace {
@@ -500,7 +504,13 @@ fn cut_within(
         let frame = Frame::new(c, cap::loop_normal(&loops[0]));
         let mut filled = cap::fill(&loops, &frame, !flat);
         if let Some(tree) = tree.filter(|_| !flat) {
-            cap::hold_inside(&mut filled, &loops, m, tree);
+            // The face looks away from the positive piece.
+            let side = |t: usize| match m.t[t].map(|k| f[k as usize] >= 0.0) {
+                [true, true, true] => 1,
+                [false, false, false] => -1,
+                _ => 0,
+            };
+            cap::hold_inside(&mut filled, &loops, m, tree, &side);
         }
         if filled.rough {
             out.warnings.push("One cut face folds over itself. Try moving the cut a little.".into());
@@ -539,6 +549,8 @@ fn cut_within(
             a,
             b,
             flat,
+            keys: true,
+            fill: None,
         });
     }
 

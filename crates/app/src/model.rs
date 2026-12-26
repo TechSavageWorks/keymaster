@@ -5,7 +5,9 @@ use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::joints::{self, Joint, Settings};
 use keymaster_core::mesh::{Aabb, TriMesh};
 use keymaster_core::parts::{join_places, Place};
+use keymaster_core::recess::{recess, Recess};
 use keymaster_core::repair;
+use keymaster_core::seat::seat;
 use keymaster_core::select::Surface;
 use keymaster_core::solid::Seam;
 use keymaster_core::{io, solid};
@@ -190,7 +192,7 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
             }
         }
     };
-    let (pieces, rings) = done.map_err(|e| match (e, spec) {
+    let (mut pieces, rings) = done.map_err(|e| match (e, spec) {
         (cut::CutError::Misses, Spec::Painted { mask, .. }) if mask.contains(&true) => PATCH.into(),
         (cut::CutError::Misses, Spec::Painted { .. }) => "Paint the area you want to cut off.".into(),
         (cut::CutError::StillJoined, Spec::Painted { .. }) => "The paint doesn't go all the way round yet. Turn the model and paint the sides you missed, or take the whole part.".into(),
@@ -207,9 +209,17 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
         Spec::Painted { .. } => pieces.parts.iter().filter(|m| cut > area(m) * 0.25).filter_map(skin).reduce(f64::min),
         _ => None,
     };
+    let layer = keymaster_core::thin::layer(&s.m, &s.tree, &pieces.faces, k.thinnest);
+    if peel.is_none() {
+        seat(&mut pieces);
+        if k.recess > 0.0 {
+            // Small models get a shallower one.
+            let depth = k.recess.min(s.m.bounds().size().max_element() * 0.02);
+            recess(&mut pieces, &s.m, &s.tree, &Recess { depth, gap: k.gap, wall: k.wall });
+        }
+    }
     // Nobody wants keys on a skin.
     let joints = if peel.is_some() { vec![] } else { joints::place(&s.m, &s.tree, &pieces.faces, k) };
-    let layer = keymaster_core::thin::layer(&s.m, &s.tree, &pieces.faces, k.thinnest);
     Ok(Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings, peel, layer, stray: false })
 }
 
@@ -642,7 +652,8 @@ mod tests {
         for flat in [false, true] {
             let spec = |mask| Spec::Painted { mask: Arc::new(mask), smooth: 14, flat, shift: 0.0 };
             let p = plan(&s, &spec((0..24).map(|t| t >= 12).collect()), &Settings::default()).unwrap();
-            assert_eq!((p.pieces.parts.len(), p.joints.len()), (2, 0));
+            // Nothing is cut through, but the end sits in the block and gets a key there.
+            assert_eq!((p.pieces.parts.len(), p.joints.len()), (2, 1));
             assert!(plan(&s, &spec(vec![true; 24]), &Settings::default()).is_err());
         }
     }

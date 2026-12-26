@@ -393,6 +393,9 @@ impl Surface {
                 }
             }
         }
+        let rounds = rounds.max(1) * finer(m, &lines);
+        // How many triangles away smoothing can still be felt.
+        let felt = rounds.min((rounds as f64).sqrt().ceil() as usize * 3) + 2;
         let far = m.bounds().size().length();
         let mut f: Vec<f64> = (0..m.v.len() as u32)
             .into_par_iter()
@@ -408,7 +411,7 @@ impl Surface {
             let end = band.len();
             // Far enough to smooth the seam, and past the place it is moved to.
             let within = band[from..].iter().any(|v| near.get(v).is_some_and(|n| n.0 < by.abs() * 1.5));
-            if from == end || round >= rounds + 2 && !within {
+            if from == end || round >= felt && !within {
                 break;
             }
             let mut next: Vec<u32> = Vec::new();
@@ -439,8 +442,10 @@ impl Surface {
             from = end;
         }
         near.iter().for_each(|(&v, n)| f[v as usize] = if n.0 == 0.0 { 0.0 } else { n.0 * f[v as usize].signum() });
-        // A corner of the edge is smoothed too; a stretch along a crease is where it should be.
-        band.retain(|v| creased.get(v).is_none_or(|n| *n < 2));
+        // A corner of the edge is smoothed too; a stretch along a crease is where it should be,
+        // unless it runs up and down the small triangles of a sculpted fold.
+        let teeth = Teeth::new(m, &lines);
+        band.retain(|v| creased.get(v).is_none_or(|n| *n < 2 || teeth.at(*v)));
         // Weights that keep a straight line straight however the triangles lie.
         let weights: Vec<Vec<(u32, f64)>> = band
             .par_iter()
@@ -467,7 +472,7 @@ impl Surface {
                 w
             })
             .collect();
-        for _ in 0..rounds.max(1) {
+        for _ in 0..rounds {
             let next: Vec<f64> = band
                 .par_iter()
                 .zip(&weights)
@@ -608,5 +613,76 @@ pub(crate) fn split(t: &[u32; 3], e: [Option<u32>; 3], v: &[DVec3], out: &mut Ve
             let [m, k, l] = e.map(|x| x.unwrap());
             out.extend([[t[0], m, l], [m, t[1], k], [l, k, t[2]], [m, k, l]]);
         }
+    }
+}
+
+/// How many times more rounds of smoothing a seam needs than one with coarse triangles. A round
+/// reaches one triangle far, so on a finely sculpted model it would hardly do anything.
+fn finer(m: &TriMesh, lines: &HashMap<u32, Vec<u32>>) -> usize {
+    /// Triangles along a seam that need no more than one.
+    const PLAIN: f64 = 130.0;
+    const MOST: f64 = 16.0;
+    let mut seen: HashSet<u32> = HashSet::new();
+    // Length and number of edges of each seam.
+    let mut seams: Vec<(f64, usize)> = Vec::new();
+    for &first in lines.keys() {
+        if !seen.insert(first) {
+            continue;
+        }
+        let (mut todo, mut long, mut edges) = (vec![first], 0.0, 0);
+        while let Some(a) = todo.pop() {
+            for &b in &lines[&a] {
+                long += m.v[a as usize].distance(m.v[b as usize]) / 2.0;
+                edges += 1;
+                if seen.insert(b) {
+                    todo.push(b);
+                }
+            }
+        }
+        seams.push((long, edges / 2));
+    }
+    let longest = seams.iter().map(|s| s.0).fold(0.0, f64::max);
+    let edges = seams.iter().filter(|s| s.0 > longest * 0.15).map(|s| s.1).min().unwrap_or(0);
+    (edges as f64 / PLAIN).powi(2).clamp(1.0, MOST).round() as usize
+}
+
+/// Finds where a line along the edges of triangles goes back and forth like a saw.
+struct Teeth<'a> {
+    m: &'a TriMesh,
+    lines: &'a HashMap<u32, Vec<u32>>,
+    /// Longest an edge can be and still count as a tooth.
+    small: f64,
+}
+
+impl<'a> Teeth<'a> {
+    /// Edges looked at on each side.
+    const REACH: usize = 4;
+    /// Turning that leads nowhere, in radians.
+    const IDLE: f64 = 0.7;
+
+    fn new(m: &'a TriMesh, lines: &'a HashMap<u32, Vec<u32>>) -> Self {
+        let long: f64 = lines.iter().flat_map(|(&a, l)| l.iter().map(move |&b| m.v[a as usize].distance(m.v[b as usize]))).sum();
+        // Every edge was counted from both ends. The corners of a plain shape are far apart.
+        Teeth { m, lines, small: long / 2.0 / 60.0 }
+    }
+
+    fn at(&self, v: u32) -> bool {
+        let Some([a, b]) = self.lines[&v].get(..2) else { return false };
+        let walk = |mut to: u32| {
+            let (mut from, mut l) = (v, vec![to]);
+            while let ([p, q], true) = (&self.lines[&to][..], l.len() < Self::REACH) {
+                (from, to) = (to, if *p == from { *q } else { *p });
+                l.push(to);
+            }
+            l
+        };
+        let mut path = walk(*a);
+        path.reverse();
+        path.push(v);
+        path.extend(walk(*b));
+        let steps: Vec<DVec3> = path.windows(2).map(|w| self.m.v[w[1] as usize] - self.m.v[w[0] as usize]).collect();
+        let mean = steps.iter().map(|s| s.length()).sum::<f64>() / steps.len() as f64;
+        let turned: f64 = steps.windows(2).map(|w| w[0].angle_between(w[1])).filter(|a| a.is_finite()).sum();
+        mean < self.small && turned - steps[0].angle_between(steps[steps.len() - 1]) > Self::IDLE
     }
 }
