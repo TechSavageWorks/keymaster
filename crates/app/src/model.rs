@@ -92,6 +92,8 @@ pub enum Spec {
         mask: Arc<Vec<bool>>,
         smooth: usize,
         flat: bool,
+        /// How far the seam is moved outward, mm.
+        shift: f64,
     },
 }
 
@@ -115,9 +117,9 @@ pub struct Plan {
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
     let all = plan_all(s, spec, k);
     // A patch painted elsewhere by accident shouldn't stand in the way of the rest.
-    if let (Spec::Painted { mask, smooth, flat }, false) = (spec, matches!(&all, Ok(p) if p.peel.is_none() && !dabbed(&p.pieces))) {
+    if let (Spec::Painted { mask, smooth, flat, shift }, false) = (spec, matches!(&all, Ok(p) if p.peel.is_none() && !dabbed(&p.pieces))) {
         if let Some(mask) = s.largest_area(mask).filter(|_| mask.contains(&false)) {
-            let main = Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat };
+            let main = Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
             if let Some(p) = plan_all(s, &main, k).ok().filter(|p| p.peel.is_none()) {
                 return Ok(Plan { stray: true, ..p });
             }
@@ -157,8 +159,8 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
     let along = |f: Vec<f64>| cut::cut_painted(s, &f).map(|(p, r)| (p, r.into_iter().map(|r| r.p).collect::<Vec<_>>()));
     let done = match spec {
         Spec::Plane { o, n, only } => run(cut::plane_field(&s.m, *o, *n), (!only.is_empty()).then(|| (*o, *n, only.clone())), true),
-        Spec::Painted { mask, smooth, flat } => {
-            let f = s.seam_field(mask, *smooth);
+        Spec::Painted { mask, smooth, flat, shift } => {
+            let f = s.seam_moved(mask, *smooth, *shift);
             let rings = cut::rings(&s.m, &s.nb, &f);
             // Whole shells painted leave no seam to lay a plane through.
             match rings.first() {
@@ -638,7 +640,7 @@ mod tests {
         m.append(&box_mesh(DVec3::new(9.0, 2.0, 2.0), DVec3::new(20.0, 8.0, 8.0)));
         let s = Arc::new(Surface::new(m));
         for flat in [false, true] {
-            let spec = |mask| Spec::Painted { mask: Arc::new(mask), smooth: 14, flat };
+            let spec = |mask| Spec::Painted { mask: Arc::new(mask), smooth: 14, flat, shift: 0.0 };
             let p = plan(&s, &spec((0..24).map(|t| t >= 12).collect()), &Settings::default()).unwrap();
             assert_eq!((p.pieces.parts.len(), p.joints.len()), (2, 0));
             assert!(plan(&s, &spec(vec![true; 24]), &Settings::default()).is_err());
@@ -651,7 +653,7 @@ mod tests {
         let s = Surface::new(box_mesh(DVec3::ZERO, DVec3::new(10.0, 10.0, 40.0)));
         let mut none = vec![false; s.m.t.len()];
         let s = Arc::new(Surface::new(s.refine(|_, _| 1.0, &mut none).unwrap()));
-        let paint = |f: &dyn Fn(DVec3) -> bool| Spec::Painted { mask: Arc::new((0..s.m.t.len()).map(|t| f(s.m.centroid(t))).collect()), smooth: 14, flat: false };
+        let paint = |f: &dyn Fn(DVec3) -> bool| Spec::Painted { mask: Arc::new((0..s.m.t.len()).map(|t| f(s.m.centroid(t))).collect()), smooth: 14, flat: false, shift: 0.0 };
         let dab = |c: DVec3| c.distance(DVec3::new(5.0, 0.0, 8.0)) < 2.5;
         let p = plan(&s, &paint(&|c| c.z > 25.0 || dab(c)), &Settings::default()).unwrap();
         assert!(p.stray && p.pieces.parts.len() == 2);

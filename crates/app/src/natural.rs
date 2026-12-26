@@ -1,18 +1,38 @@
 //! The Part tool: what the pointer is over, what a click takes, and going smaller or bigger.
 
-use crate::app::{App, Tool};
+use crate::app::{App, Taken, Tool};
 use crate::model::{guarded, Done};
 use eframe::egui::{Pos2, Rect};
 use keymaster_core::glam::DVec3;
-use keymaster_core::parts::Natural;
+use keymaster_core::parts::{Natural, Neck};
+use keymaster_core::picks::Picks;
 use keymaster_core::select::Surface;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// The parts of one surface and the triangles each is made of.
+/// The parts of one surface, and the triangles each joint takes off.
 pub struct Found {
-    pub parts: Arc<Natural>,
-    pub triangles: Vec<Vec<u32>>,
+    pub picks: Arc<Picks>,
+    triangles: Vec<Vec<u32>>,
+}
+
+impl Found {
+    fn new(s: &Surface, natural: Arc<Natural>) -> Found {
+        let triangles = natural.triangles(s);
+        Found { picks: Arc::new(Picks::new(s, natural, &triangles)), triangles }
+    }
+
+    /// The joint a part comes off at, unless it is an area to cut round.
+    fn joint(&self, i: usize) -> Option<&Neck> {
+        self.picks.all()[i].neck.map(|k| &self.picks.natural.all()[k])
+    }
+
+    fn mask(&self, s: &Surface, i: usize) -> Vec<bool> {
+        let Some(k) = self.picks.all()[i].neck else { return self.picks.triangles(s, i) };
+        let mut on = vec![false; s.m.t.len()];
+        self.triangles[k].iter().for_each(|&t| on[t as usize] = true);
+        on
+    }
 }
 
 #[derive(Default)]
@@ -20,7 +40,7 @@ pub struct Parts {
     /// By surface. `None` where nothing could be worked out.
     found: HashMap<usize, Option<Arc<Found>>>,
     /// Parts already known for a surface that only has finer triangles now.
-    kept: HashMap<usize, Arc<Natural>>,
+    kept: HashMap<usize, Arc<Picks>>,
     /// Surface being looked at in the background.
     seeking: Option<usize>,
     /// A click that came before the parts were known: a ray in the part's own space.
@@ -57,11 +77,20 @@ impl App {
         let (tx, ctx) = self.sender();
         std::thread::spawn(move || {
             let look = |s: &Surface| {
-                let parts = kept.unwrap_or_else(|| Arc::new(Natural::of_piece(s, &known)));
-                let triangles = parts.triangles(s);
-                Arc::new(Found { parts, triangles })
+                Arc::new(match kept {
+                    Some(k) if k.fits(s) => Found { triangles: k.natural.triangles(s), picks: k },
+                    Some(k) => Found::new(s, k.natural.clone()),
+                    None => Found::new(s, Arc::new(Natural::of_piece(s, &known))),
+                })
             };
-            let found = guarded(|| look(&s)).ok();
+            let found = guarded(|| {
+                std::thread::scope(|also| {
+                    // The areas take a while too, and don't wait on the joints.
+                    also.spawn(|| s.areas());
+                    look(&s)
+                })
+            })
+            .ok();
             // The surface goes along so its address can't be reused by another meanwhile.
             let _ = tx.send(Done::Parts(s, found));
             ctx.request_repaint();
@@ -74,7 +103,7 @@ impl App {
         let mut on = self.parts.iter_mut().filter(|p| Arc::ptr_eq(&p.surf, &s)).peekable();
         if on.peek().is_some() {
             // Its pieces will need them.
-            on.for_each(|p| p.places = found.as_ref().map_or(vec![], |f| f.parts.places()));
+            on.for_each(|p| p.places = found.as_ref().map_or(vec![], |f| f.picks.natural.places()));
             self.natural.found.insert(key, found);
         }
         if self.current().is_some_and(|p| Arc::ptr_eq(&p.surf, &s)) {
@@ -87,7 +116,7 @@ impl App {
     /// The same shape got finer triangles: its parts are where they were.
     pub fn keep_parts(&mut self, was: &Arc<Surface>, now: &Arc<Surface>) {
         let was = Arc::as_ptr(was) as usize;
-        let known = self.natural.found.get(&was).and_then(|f| f.as_ref()).map(|f| f.parts.clone()).or_else(|| self.natural.kept.remove(&was));
+        let known = self.natural.found.get(&was).and_then(|f| f.as_ref()).map(|f| f.picks.clone()).or_else(|| self.natural.kept.remove(&was));
         if let Some(k) = known {
             self.natural.kept.insert(Arc::as_ptr(now) as usize, k);
         }
@@ -102,15 +131,16 @@ impl App {
         let Some(h) = p.surf.pick(eye, dir) else { return };
         let n = p.surf.m.normal(h.tri);
         let Some(f) = self.found() else { return self.find_parts() };
-        let list = f.parts.at(h.p, n);
-        if list.is_empty() {
+        let Some((list, first)) = f.picks.at(&p.surf, h.p, n, h.tri) else {
             return self.say("That is the body everything else sits on. Use Paint to add a piece of it.", true);
-        }
-        let k = &f.parts.all()[list[f.parts.first(&list)]];
-        let new = (k.at(), k.n, k.spots.clone());
+        };
+        let new = match f.joint(list[first]) {
+            Some(k) => Taken::Cut(k.at(), k.n, k.spots.clone()),
+            None => Taken::Area(f.picks.clone(), list[first]),
+        };
         let mut cuts = vec![new];
         if let Some((o, n)) = self.plane.take() {
-            cuts.insert(0, (o, n, std::mem::take(&mut self.only)));
+            cuts.insert(0, Taken::Cut(o, n, std::mem::take(&mut self.only)));
         }
         self.natural.choice = None;
         self.add_to_paint(cuts, Some(h.p));
@@ -138,12 +168,10 @@ impl App {
             self.natural.waiting = Some((eye, dir));
             return self.find_parts();
         }
-        let list = self.found().map_or(vec![], |f| f.parts.at(at, n));
-        if list.is_empty() {
+        let Some(choice) = self.found().and_then(|f| f.picks.at(&p.surf, at, n, h.tri)) else {
             return self.say("That is the body everything else sits on. Click something that sticks out of it, or choose “Right where I click”.", true);
-        }
-        let first = self.found().map_or(0, |f| f.parts.first(&list));
-        self.natural.choice = Some((list, first));
+        };
+        self.natural.choice = Some(choice);
         self.set_part();
     }
 
@@ -164,7 +192,13 @@ impl App {
 
     fn set_part(&mut self) {
         let Some((list, i)) = &self.natural.choice else { return };
-        let Some(k) = self.found().and_then(|f| f.parts.all().get(list[*i])) else { return };
+        let (Some(f), Some(p)) = (self.found(), self.current()) else { return };
+        let Some(k) = f.joint(list[*i]) else {
+            let mask = f.mask(&p.surf, list[*i]);
+            self.plane = None;
+            self.only.clear();
+            return self.select_all(mask);
+        };
         let (at, n, spots) = (k.at(), k.n, k.spots.clone());
         self.drop_paint();
         self.plane = Some((at, n));
@@ -183,9 +217,8 @@ impl App {
             };
             let s = &self.current()?.surf;
             let h = s.pick(o, d)?;
-            let f = &self.found()?.parts;
-            let l = f.at(h.p, s.m.normal(h.tri));
-            l.get(f.first(&l)).copied()
+            let (l, first) = self.found()?.picks.at(s, h.p, s.m.normal(h.tri), h.tri)?;
+            Some(l[first])
         };
         self.natural.hover = on();
         self.show_tint(self.natural.hover);
@@ -195,14 +228,14 @@ impl App {
     pub fn pointed_rings(&self) -> &[Vec<DVec3>] {
         let taken = self.natural.choice.as_ref().map(|(l, i)| l[*i]);
         match (self.found(), self.natural.hover.filter(|h| Some(*h) != taken)) {
-            (Some(f), Some(h)) => &f.parts.all()[h].rings,
+            (Some(f), Some(h)) => f.joint(h).map_or(&[], |k| &k.rings),
             _ => &[],
         }
     }
 
     /// The plane the tint ends at. Large triangles reach across it.
     pub fn tint_plane(&self) -> Option<(DVec3, DVec3)> {
-        let k = self.found()?.parts.all().get(self.natural.tint?.1)?;
+        let k = self.found()?.joint(self.natural.tint?.1)?;
         Some((k.at(), k.n))
     }
 
@@ -224,8 +257,7 @@ impl App {
             }
         }
         if let (Some((k, i)), Some(f), Some(p)) = (want, self.found(), self.current()) {
-            let mut on = vec![false; p.mesh().t.len()];
-            f.triangles[i].iter().for_each(|&t| on[t as usize] = true);
+            let on = f.mask(&p.surf, i);
             if let Some(g) = self.gpu.get(&k) {
                 self.render.paint_all(g, &on, &[], &[]);
             }
@@ -243,7 +275,7 @@ impl App {
         let (o, d) = self.cam.ray(rect, p);
         let o = self.into_view(o, d)?;
         let (at, n) = self.plane?;
-        let neck = self.natural.choice.as_ref().zip(self.found()).map(|((l, i), f)| (f, &f.parts.all()[l[*i]]));
+        let neck = self.natural.choice.as_ref().zip(self.found()).and_then(|((l, i), f)| Some((&f.picks.natural, f.joint(l[*i])?)));
         // Once the cut was moved by hand, the part it came from no longer says what is where.
         let neck = neck.filter(|(_, k)| k.at() == at && k.n == n);
         (0..r.pieces.len())
@@ -252,7 +284,7 @@ impl App {
                 let o = o - self.part_offset(part) - by;
                 let h = part.surf.pick(o, d)?;
                 let off = match neck {
-                    Some((f, k)) => f.parts.takes(k, h.p, part.surf.m.normal(h.tri)),
+                    Some((f, k)) => f.takes(k, h.p, part.surf.m.normal(h.tri)),
                     None => (h.p - at).dot(n) > 0.0,
                 };
                 (off == (by.dot(n) > 0.0)).then_some((h.t, o))

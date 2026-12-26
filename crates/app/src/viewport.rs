@@ -642,8 +642,10 @@ impl App {
                 _ => {}
             }
         }
-        if (std::mem::take(&mut self.press) || resp.clicked()) && self.busy.is_none() {
-            self.click(rect, pos, mods);
+        let press = self.press.take();
+        if (press.is_some() || resp.clicked()) && self.busy.is_none() {
+            let shift = press.unwrap_or(mods.shift);
+            self.click(rect, pos, Modifiers { shift, ..mods });
         }
         if resp.double_clicked() && self.tool == Tool::Plane && self.busy.is_none() {
             // Bring the plane to the spot.

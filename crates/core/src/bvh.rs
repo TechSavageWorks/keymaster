@@ -156,6 +156,14 @@ impl Bvh {
         out
     }
 
+    /// Every triangle a ray runs through, in no order, and how far off.
+    pub fn through(&self, m: &TriMesh, o: DVec3, d: DVec3) -> Vec<(f64, usize)> {
+        let mut out = Vec::new();
+        let mut far = f64::INFINITY;
+        self.walk_ray(m, o, d, 0.0, &mut far, &mut |h, _| out.push((h.t, h.tri)));
+        out
+    }
+
     /// How far a ray that starts inside goes until it is out in the open. Surfaces of shells
     /// that overlap, or rest against each other within `tol`, are no way out.
     pub fn way_out(&self, m: &TriMesh, o: DVec3, d: DVec3, tol: f64) -> Option<f64> {

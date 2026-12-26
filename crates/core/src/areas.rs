@@ -12,6 +12,7 @@ use glam::DVec3;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// About how many patches a model is divided into.
 const PATCHES: f64 = 14_000.0;
@@ -37,7 +38,7 @@ pub struct Areas {
     pub patch: Vec<u32>,
     /// Patches first, then everything they were joined into. What an area is part of comes later
     /// in the list than the area.
-    nodes: Vec<Node>,
+    nodes: Arc<Vec<Node>>,
     /// Where patches meet.
     borders: Vec<(u32, u32, Border)>,
     all: f64,
@@ -210,7 +211,36 @@ impl Areas {
             }
             next.push(both);
         }
-        Areas { patch, nodes, borders, all }
+        Areas { patch, nodes: Arc::new(nodes), borders, all }
+    }
+
+    /// Whether both were read from the same surface, however its triangles were divided since.
+    pub fn same(&self, o: &Areas) -> bool {
+        Arc::ptr_eq(&self.nodes, &o.nodes)
+    }
+
+    /// How much surface every patch has.
+    pub fn sizes(&self, s: &Surface) -> Vec<f64> {
+        let mut out = vec![0.0; self.patch.iter().max().map_or(0, |p| *p as usize + 1)];
+        self.patch.iter().enumerate().for_each(|(t, p)| out[*p as usize] += s.m.cross(t).length() / 2.0);
+        out
+    }
+
+    /// The patches next to every patch.
+    pub fn beside_each(&self) -> Vec<Vec<u32>> {
+        let mut out = vec![Vec::new(); self.patch.iter().max().map_or(0, |p| *p as usize + 1)];
+        for (a, b, _) in &self.borders {
+            out[*a as usize].push(*b);
+            out[*b as usize].push(*a);
+        }
+        out
+    }
+
+    /// How far the surface folds inward along the border of these patches, on average.
+    pub fn fold_round(&self, on: &[bool]) -> f64 {
+        let mut all = Border::default();
+        self.borders.iter().filter(|(a, b, _)| on[*a as usize] != on[*b as usize]).for_each(|b| all.add(b.2));
+        all.fold / all.long.max(1e-12)
     }
 
     /// The same areas on a surface with other triangles.

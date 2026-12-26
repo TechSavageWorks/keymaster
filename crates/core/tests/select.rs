@@ -206,3 +206,19 @@ fn a_flat_cut_becomes_paint() {
     assert_eq!(taken.len(), m.t.len());
     assert!((0..m.t.len()).all(|t| taken[t] == (m.centroid(t).x > 28.0)));
 }
+
+/// The seam goes out onto the body or back up the arm, and the cut stays whole.
+#[test]
+fn a_seam_can_be_moved() {
+    let s = sculpt();
+    let on = fill(&s, 0.6, DVec3::new(46.0, 0.0, -4.0));
+    let mut was = 0.0;
+    for by in [-6.0, -3.0, 0.0, 2.0] {
+        let (p, _) = cut_painted(&s, &s.seam_moved(&on, 14, by)).unwrap();
+        p.parts.iter().for_each(|m| assert_solid(m, "moved"));
+        near(p.parts.iter().map(|m| m.volume()).sum(), s.m.volume(), s.m.volume() * 1e-6, "volume");
+        let arm = p.parts.iter().map(|m| m.volume()).fold(f64::INFINITY, f64::min);
+        assert!(arm > was + 40.0, "{by} mm gives {arm} mm3 after {was}");
+        was = arm;
+    }
+}

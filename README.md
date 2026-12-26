@@ -39,11 +39,12 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 ### Cutting
 
-- **Part:** Keymaster finds where the model naturally comes apart, on smooth sculpts and blocky robots alike. Point to see the part in color, click to take it, and press **Smaller part** or **Bigger part** to go from hand to forearm to arm, or from an ear to the whole head. **Right where I click** cuts straight across that spot instead.
+- **Part:** Keymaster finds where the model naturally comes apart, at its joints and in its folds, on smooth sculpts and blocky robots alike. Point to see the part in color, click to take it, and press **Smaller part** or **Bigger part** to go from hand to forearm to arm, or from an ear to the whole head. **Right where I click** cuts straight across that spot instead.
 - **Plane:** slide and tilt a flat cut with handles or exact numbers, through **Everything it crosses** or **One spot only**.
 - **Slice:** draw a line across the view, like a knife seen edge on.
 - **Paint:** mark the area to cut off. **Fill** reads how the model folds and takes a whole helmet, boot or arm with one touch, and **Area size** sets how much. Or use a brush on the surface, a brush right through the model, a **Box** or a **Lasso**.
 - **Touch it up:** **Grow** and **Shrink** the painted area step by step, and **Fill gaps** paints the slivers you missed.
+- **Seams where you want them:** cuts follow the fold around a part, and **Move seam** shifts them a little either way. **Smooth** evens them out.
 - **One selection for every tool:** take a part with **Part**, Shift+click to add another, then switch to **Paint** and keep going.
 - **Outline:** click points around an area. The line can follow creases and folds, and around something that stands on a flat face the cut comes out flat and flush.
 - **Printer:** pick your printer or type its size, and get the fewest cuts that fit. Tiny tips stay on their neighbor where there is room.
@@ -156,6 +157,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Check that it will print:** choose **For resin** or **For filament**, set **Nozzle** for filament, and press **Thin spots**. Red walls may not print; scaling the part up is the quickest fix.
 - **Resize or turn a part:** use **Scale** and **Turn 90°** under **Selected part**.
 - **Combine parts:** hold Ctrl and click the parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
+- **Move a seam:** after picking a part that is cut along its folds, or painting one, drag **Move seam**. To the right the part grows, to the left it shrinks.
 - **Select something Part doesn't offer:** choose **Paint**, then **Fill**, and point at it. Raise or lower **Area size** until the right area shows, then click. Drag to add more, and hold Shift to take some away.
 - **Take off a whole block of a model:** choose **Paint**, then **Fill** or the brush, and cover the block completely. It comes off in one piece, without a cut face or keys.
 - **Cut a model made of many overlapping pieces:** cut it as it is, or press **Merge shells** first if you want one clean solid.

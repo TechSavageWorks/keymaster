@@ -804,6 +804,10 @@ fn again(s: &Surface, c: &Cells, island: &[u32], islands: &[usize], total: f64, 
     // The cells lie differently here, so a place right at an edge may need a nudge.
     [0.0, 1.0, -1.0, 2.0, -2.0].into_iter().find_map(|by| {
         let at = p.at + p.n * (c.h * by);
+        // A nudge too far runs through what the part hangs on.
+        if Slab::new(c, at, p.n).count as f64 > want * 2.0 {
+            return None;
+        }
         let (n, mut cells, mut count, also) = part(c, island, islands, at, p.n)?;
         if (count as f64) < want.powf(1.5) * EAR * 0.5 {
             return None;
