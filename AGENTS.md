@@ -24,7 +24,7 @@ cargo run --release -p keymaster-core --example speed
 cargo run --release -p keymaster-core --example parts -- model.stl   # parts found; PICTURES=<dir> draws them
 cargo run --release -p keymaster-core --example apart -- model.stl   # cuts all of them off and checks the pieces
 cargo run --release -p keymaster-core --example leftover -- model.stl   # places a leftover piece no longer offers
-target/release/Keymaster dragon.stl --script steps.txt   # steps and screenshots, see script.rs
+target/release/Keymaster dragon.stl --script steps.txt   # steps, a real mouse and screenshots, see script.rs
 scripts/check-root.sh
 ```
 
@@ -42,7 +42,7 @@ The app also builds and runs on Linux (with `xvfb-run` when there is no screen),
 
 ## How a cut works
 
-A cut is a number at every vertex (a field): the seam is where it crosses zero, and `chosen` can limit it to one seam. `cut` splits the crossing triangles, links the new points into rings, and fills each ring once so both parts share exactly the same face. A plane gives a flat field; painted areas give a smoothed one (`seam_field`), whose face is lifted to follow the seam.
+A cut is a number at every vertex (a field): the seam is where it crosses zero, and `chosen` can limit it to one seam. `cut` splits the crossing triangles, links the new points into rings, and fills each ring once so both parts share exactly the same face. A plane gives a flat field; painted areas give a smoothed one (`seam_field`), whose face is lifted to follow the seam. The cut has to take what is painted: `held` adds vertices to strips that have none of their own, and `level` only allows a flat face that keeps to the paint.
 
 Many models are dozens of closed shells pushed into each other. A flat cut at one spot takes every ring in that cross section (`rings_at`), and `Gather` then joins pieces that touch, firmest contact first, never across the cut. `Reach` says how shells the cut misses pick a side. Never hand them out by distance alone: that once gave a hand the robot's legs.
 
@@ -50,7 +50,7 @@ Many models are dozens of closed shells pushed into each other. A flat cut at on
 
 `picks::Picks` is what the Part tool offers. It lists the joints of `Natural`, cut flat, and the areas of `Areas`, cut round their fold, small to large. An area brings what hangs on it (`with_ends`) and the shells it touches, and where both say the same the better cut stands. Behind a faint fold a click takes the joint round it first, so a face brings its head. A change there needs the click pictures on many models, by eye, and a real cut of what is new.
 
-`areas::Areas` divides the surface into small patches with borders in the folds, then joins them, least firm border first, into a tree. `divide(level)` picks the areas for Fill. Judge a change there by eye, on sculpted and blocky models. `cut_painted` cuts every ring of the painted area, leaving crumbs with their neighbor, and `cap::hold_inside` keeps the curved face inside the model, between the surfaces of both pieces.
+`areas::Areas` divides the surface into small patches with borders in the folds, then joins them, least firm border first, into a tree. `divide(level)` picks the areas for Fill. A leftover takes its areas over (`came_from`), so a cut changes nothing about the other parts. Judge a change there by eye, on sculpted and blocky models. `cut_painted` cuts every ring of the painted area, leaving crumbs with their neighbor, and `cap::hold_inside` keeps the curved face inside the model, between the surfaces of both pieces.
 
 `recess` and `seat` work on finished `Pieces`, before the keys are placed. `recess` puts a wall and a new floor in both parts, `CutFace::fill` closes the room between them again, and keys start from the floor. Keys between the same two parts all point one way, or the parts can't go together.
 
@@ -60,6 +60,7 @@ Many models are dozens of closed shells pushed into each other. A flat cut at on
 
 - Build everything from `theme.rs`, in light and dark. No bare default dialogs. Plain words, never internal names.
 - The Cut button and the line above it are always visible, and that line always says what will happen or why it can't.
+- Show what a click will do before it is done, and show it when a held key changes that (owner's rule, 2026-12-26). `tag` at the pointer says it in words, stripes on the model show it.
 - One look for updates: `update_card` in `panels.rs` draws the notice and the settings card.
 - When the interface changes, retake the affected screenshots in `docs/images/` in the same pull request, with the sample dragon.
 

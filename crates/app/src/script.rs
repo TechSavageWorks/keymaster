@@ -16,6 +16,7 @@ pub struct Script {
     frames: u32,
     shot: Option<String>,
     taken: Arc<Mutex<Option<Arc<ColorImage>>>>,
+    mouse: eframe::egui::Pos2,
 }
 
 impl Script {
@@ -27,6 +28,7 @@ impl Script {
             frames: 0,
             shot: None,
             taken: Arc::default(),
+            mouse: Default::default(),
         }
     }
     fn note(&mut self, t: &str) {
@@ -121,6 +123,11 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             let t = a.paint.as_ref().map_or("nothing painted".into(), |p| format!("{} painted, {} spots missed", p.mask.iter().filter(|m| **m).count(), p.missed.1));
             s.note(&format!("  {t}"));
         }
+        // Whether the mouse steps before it did something.
+        "some-paint" => {
+            let any = a.paint.as_ref().is_some_and(|p| p.any());
+            s.note(if any { "  something is painted" } else { "  Err(nothing is painted)" });
+        }
         // The kind of brush, by its place in the row.
         "brush-kind" => {
             use crate::app::BrushKind::*;
@@ -176,7 +183,11 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             } else {
                 let why = match &a.ready {
                     Some(Err(e)) => e.clone(),
-                    _ => "nothing set up".into(),
+                    Some(Ok(r)) => match r.plan.peel {
+                        Some(thick) => format!("only a skin {thick:.2} mm thick comes off"),
+                        None => "still being checked".into(),
+                    },
+                    None => "nothing set up".into(),
                 };
                 s.note(&format!("  cannot cut: {why}"));
             }
@@ -206,6 +217,39 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             a.pointer = Some(eframe::egui::pos2(n(1) as f32, n(2) as f32));
             a.press = Some(w[0] == "shift-click");
         }
+        // A real mouse: `mouse x y` moves it, `press` and `release` are its left button. `hold`
+        // names the keys held down: shift, ctrl, alt or nothing.
+        "mouse" => {
+            let p = eframe::egui::pos2(n(1) as f32, n(2) as f32);
+            a.feed.0.push(eframe::egui::Event::PointerMoved(p));
+            s.mouse = p;
+        }
+        // The same as a share of the 3D view, since the window can't be as large on every screen.
+        "mouse-in" => {
+            let p = a.view.lerp_inside(eframe::egui::vec2(n(1) as f32, n(2) as f32));
+            a.feed.0.push(eframe::egui::Event::PointerMoved(p));
+            s.mouse = p;
+        }
+        "window" => a.ctx.send_viewport_cmd(ViewportCommand::InnerSize(eframe::egui::vec2(n(1) as f32, n(2) as f32))),
+        "press" | "release" => a.feed.0.push(eframe::egui::Event::PointerButton {
+            pos: s.mouse,
+            button: eframe::egui::PointerButton::Primary,
+            pressed: w[0] == "press",
+            modifiers: a.feed.1,
+        }),
+        "hold" => {
+            let m = eframe::egui::Modifiers { shift: rest.contains("shift"), ctrl: rest.contains("ctrl"), command: rest.contains("ctrl"), alt: rest.contains("alt"), ..Default::default() };
+            a.feed.0.push(eframe::egui::Event::ModifiersChanged(m));
+            a.feed.1 = m;
+        }
+        "key" => {
+            if let Some(key) = eframe::egui::Key::from_name(&rest) {
+                for pressed in [true, false] {
+                    a.feed.0.push(eframe::egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: a.feed.1 });
+                }
+            }
+        }
+        "erase" => a.erase = n(1) > 0.0,
         // The nozzle, for filament.
         "nozzle" => {
             a.prefs.suit(false);

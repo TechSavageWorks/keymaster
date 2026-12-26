@@ -21,6 +21,8 @@ pub struct Surface {
     round: Vec<u32>,
     shells: OnceLock<Shells>,
     areas: OnceLock<Areas>,
+    /// Vertices from this one on were put in by `held`. Smoothing leaves them on their side.
+    held: usize,
 }
 
 /// Neighbors whose directions agree less than this meet in a crease.
@@ -44,7 +46,8 @@ impl Surface {
                 next[k as usize] += 1;
             }
         }
-        Surface { m, nb, tree, at, round, shells: OnceLock::new(), areas: OnceLock::new() }
+        let held = m.v.len();
+        Surface { m, nb, tree, at, round, shells: OnceLock::new(), areas: OnceLock::new(), held }
     }
 
     /// The closed shells the model is made of. Worked out once, when first needed.
@@ -69,6 +72,14 @@ impl Surface {
             let _ = s.areas.set(a.on(patch));
         }
         s
+    }
+
+    /// Takes over what was found out about the surface this one was cut from, so that its other
+    /// parts stay what they were.
+    pub fn came_from(&self, from: &Surface) {
+        if let Some(a) = from.areas.get().and_then(|a| a.on_piece(from, self)) {
+            let _ = self.areas.set(a);
+        }
     }
 
     /// `refine`, with a new surface as the answer.
@@ -367,6 +378,64 @@ impl Surface {
         Some(sum)
     }
 
+    /// The surface with vertices added in the middle of what has none of its own: a strip or a
+    /// single large triangle with every corner on the edge of the painted area. A value per vertex
+    /// can't say which side those are on. Returns `None` where there are none; `painted` follows.
+    pub fn held(&self, painted: &mut Vec<bool>) -> Option<Surface> {
+        /// Narrower ones may go with their surroundings, against the size of the model.
+        const NARROW: f64 = 0.002;
+        let m = &self.m;
+        let seam = |t: usize, k: usize| self.nb[t][k] != NONE && painted[self.nb[t][k] as usize] != painted[t];
+        let mut on: HashSet<u32> = HashSet::new();
+        for t in 0..m.t.len() {
+            for k in (0..3).filter(|&k| seam(t, k)) {
+                on.extend([m.t[t][k], m.t[t][(k + 1) % 3]]);
+            }
+        }
+        let narrow = m.bounds().size().length() * NARROW;
+        let wide = |t: usize| {
+            let long = (0..3).map(|k| m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize])).fold(0.0, f64::max);
+            m.t[t].iter().all(|k| on.contains(k)) && m.cross(t).length() > narrow * long
+        };
+        let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut v = m.v.clone();
+        let mut hearts: HashMap<usize, u32> = HashMap::new();
+        for t in (0..m.t.len()).filter(|&t| wide(t)) {
+            let inner: Vec<usize> = (0..3).filter(|&k| self.nb[t][k] != NONE && !seam(t, k)).collect();
+            for &k in &inner {
+                let (a, b) = (m.t[t][k], m.t[t][(k + 1) % 3]);
+                mids.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                    v.push((m.v[a as usize] + m.v[b as usize]) * 0.5);
+                    v.len() as u32 - 1
+                });
+            }
+            if inner.is_empty() {
+                v.push(m.centroid(t));
+                hearts.insert(t, v.len() as u32 - 1);
+            }
+        }
+        if mids.is_empty() && hearts.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(m.t.len() + mids.len() * 2 + hearts.len() * 2);
+        let mut paint = Vec::with_capacity(out.capacity());
+        for (i, t) in m.t.iter().enumerate() {
+            match hearts.get(&i) {
+                Some(&c) => out.extend((0..3).map(|k| [t[k], t[(k + 1) % 3], c])),
+                None => {
+                    let e = [0, 1, 2].map(|k| {
+                        let (a, b) = (t[k], t[(k + 1) % 3]);
+                        mids.get(&(a.min(b), a.max(b))).copied()
+                    });
+                    split(t, e, &v, &mut out);
+                }
+            }
+            paint.resize(out.len(), painted[i]);
+        }
+        *painted = paint;
+        Some(Surface { held: m.v.len(), ..Surface::new(TriMesh { v, t: out }) })
+    }
+
     /// Turns a painted area into a value per vertex whose zero line is the seam: how far a vertex
     /// is from the edge of the area, negative outside. More `rounds` give a smoother line. Where
     /// the edge runs along a crease it stays there.
@@ -377,6 +446,8 @@ impl Surface {
     /// The same with the seam moved over the surface by so many millimeters, outward or, below
     /// zero, into the area.
     pub fn seam_moved(&self, painted: &[bool], rounds: usize, by: f64) -> Vec<f64> {
+        /// Furthest smoothing moves the seam at the usual setting, against the size of the model.
+        const ASTRAY: f64 = 0.005;
         let m = &self.m;
         let mut lines: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut creased: HashMap<u32, usize> = HashMap::new();
@@ -393,6 +464,7 @@ impl Surface {
                 }
             }
         }
+        let asked = rounds;
         let rounds = rounds.max(1) * finer(m, &lines);
         // How many triangles away smoothing can still be felt.
         let felt = rounds.min((rounds as f64).sqrt().ceil() as usize * 3) + 2;
@@ -472,6 +544,7 @@ impl Surface {
                 w
             })
             .collect();
+        let start: Vec<f64> = band.iter().map(|&v| f[v as usize]).collect();
         for _ in 0..rounds {
             let next: Vec<f64> = band
                 .par_iter()
@@ -482,6 +555,23 @@ impl Surface {
                 })
                 .collect();
             band.iter().zip(next).for_each(|(&v, x)| f[v as usize] = x);
+        }
+        // Smoothing takes the teeth off the edge. It must not carry the seam away from the paint,
+        // which on coarse triangles would leave whole ones behind.
+        let most = m.bounds().size().length() * ASTRAY;
+        let more = (asked.max(1) as f64 / 14.0).sqrt();
+        for (&v, was) in band.iter().zip(start) {
+            let edges = self.around(v).iter().flat_map(|&t| {
+                let c = m.t[t as usize].map(|k| m.v[k as usize]);
+                [c[0].distance(c[1]), c[1].distance(c[2]), c[2].distance(c[0])]
+            });
+            let (n, long) = edges.fold((0.0, 0.0), |a, l| (a.0 + 1.0, a.1 + l));
+            let reach = (long / n).min(most) * more;
+            f[v as usize] = f[v as usize].clamp(was - reach, was + reach);
+            if v as usize >= self.held {
+                let least = was.abs() * 0.3;
+                f[v as usize] = if was > 0.0 { f[v as usize].max(least) } else { f[v as usize].min(-least) };
+            }
         }
         let mut all: Vec<u32> = near.keys().copied().collect();
         all.sort_unstable();

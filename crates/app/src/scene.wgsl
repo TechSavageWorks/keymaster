@@ -9,6 +9,12 @@ struct Frame {
     cut: vec4<f32>,
     // Middle and half size of the scene, to know how large to draw the cut plane.
     mid: vec4<f32>,
+    // Color of what is pointed at, and 1 while erasing.
+    aim: vec4<f32>,
+    // Color of what would be erased, and how many corners the frame being drawn has.
+    warn: vec4<f32>,
+    // Its corners in pixels, two to an entry.
+    lasso: array<vec4<f32>, 64>,
 }
 struct Item {
     move_by: vec4<f32>,
@@ -16,8 +22,11 @@ struct Item {
     paint: vec4<f32>,
     // Emphasis, step toward the eye, hatched when cut, darkness behind.
     look: vec4<f32>,
-    // Painted triangles are colored only beyond this plane.
+    // Triangles a part is cut at are colored only beyond this plane. No plane but 1 at the end:
+    // paint isn't shown.
     until: vec4<f32>,
+    // 1 where the frame being drawn picks, 1 to show nothing but painted triangles.
+    act: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var<uniform> item: Item;
@@ -42,6 +51,31 @@ fn mesh_vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) pa
 
 fn hidden(p: vec3<f32>) -> bool { return dot(p, frame.cut.xyz) > frame.cut.w; }
 
+fn corner(k: i32) -> vec2<f32> {
+    let two = frame.lasso[k / 2];
+    return select(two.xy, two.zw, k % 2 == 1);
+}
+
+// Whether a pixel lies in the frame being drawn.
+fn framed(p: vec2<f32>) -> bool {
+    let n = i32(frame.warn.w);
+    var in = false;
+    var b = corner(max(n - 1, 0));
+    for (var k = 0; k < n; k++) {
+        let a = corner(k);
+        if ((a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) { in = !in; }
+        b = a;
+    }
+    return in;
+}
+
+// Whether paint shows here, as far as the plane a part is cut at goes.
+fn reached(i: MeshOut) -> bool {
+    let none = dot(item.until.xyz, item.until.xyz) < 0.5;
+    if (none || i.paint < 4.5) { return !(none && item.until.w > 0.0); }
+    return dot(i.world, item.until.xyz) >= item.until.w;
+}
+
 fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     let v = normalize(frame.eye.xyz - i.world);
     var n = normalize(i.normal);
@@ -49,9 +83,20 @@ fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     let back = normalize(cross(frame.right.xyz, frame.up.xyz));
     let key = normalize(frame.right.xyz * -0.45 + frame.up.xyz * 0.65 + back * 0.75);
     let fill = normalize(frame.right.xyz * 0.8 + frame.up.xyz * -0.1 + back * 0.5);
+    // 1 is painted, 2 a missed spot, 3 what a click would paint, 4 what it would erase, 5 painted
+    // up to the cut.
+    let on = (i.paint > 0.5 && i.paint < 1.5) || i.paint > 3.5;
     // Missed spots stand out from the paint round them.
-    let tint = select(item.paint.rgb, vec3(0.90, 0.10, 0.12), i.paint > 1.5);
-    var c = mix(item.color.rgb, tint, min(i.paint, 1.0) * item.paint.a * step(item.until.w, dot(i.world, item.until.xyz)));
+    let missed = i.paint > 1.5 && i.paint < 2.5;
+    let tint = select(item.paint.rgb, vec3(0.90, 0.10, 0.12), missed);
+    var c = mix(item.color.rgb, tint, select(0.0, item.paint.a, (on || missed) && reached(i)));
+    let erase = frame.aim.w > 0.5;
+    if (on == erase && ((i.paint > 2.5 && i.paint < 4.5) || (item.act.x > 0.5 && front && framed(i.clip.xy)))) {
+        // Stripes tell what is only pointed at from what is painted already.
+        let across = abs(fract((i.clip.x + i.clip.y) / (12.0 * frame.view.z)) - 0.5) * 2.0;
+        let stripe = smoothstep(0.42, 0.58, across);
+        c = mix(c, select(frame.aim.rgb, frame.warn.rgb, erase), 0.55 + 0.4 * stripe);
+    }
     if (!front) { c = mix(c, vec3(0.55, 0.16, 0.12), 0.6); }
     let sky = 0.5 + 0.5 * n.z;
     let wrap = max(dot(n, key) * 0.8 + 0.2, 0.0);
@@ -61,12 +106,12 @@ fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     // A soft darkening toward the silhouette makes folds readable.
     let rim = 1.0 - max(dot(n, v), 0.0);
     lit *= 1.0 - 0.28 * rim * rim * rim;
-    return mix(lit, item.paint.rgb, item.look.x);
+    return mix(lit, frame.aim.rgb, item.look.x);
 }
 
 @fragment
 fn mesh_fs(i: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    if (hidden(i.world)) { discard; }
+    if (hidden(i.world) || (item.act.y > 0.5 && !reached(i))) { discard; }
     return vec4(shade(i, front), 1.0);
 }
 

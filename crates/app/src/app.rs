@@ -224,6 +224,8 @@ pub struct Paint {
     /// Presses of Grow that Shrink takes back exactly.
     pub grown: usize,
     growing: bool,
+    /// A frame was drawn and is being worked on: whether it erases.
+    framed: Option<bool>,
     /// Being looked over for missed spots.
     pub looking: bool,
     /// Triangles that look missed, and how many spots they make up.
@@ -234,7 +236,7 @@ pub struct Paint {
 
 impl Paint {
     fn new(s: &Arc<Surface>) -> Paint {
-        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], shift: 0.0, stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, looking: false, missed: Default::default(), marked: false }
+        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], shift: 0.0, stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, framed: None, looking: false, missed: Default::default(), marked: false }
     }
     pub fn any(&self) -> bool {
         self.mask.iter().any(|m| *m)
@@ -309,6 +311,8 @@ pub struct App {
     pub natural: crate::natural::Parts,
     pub folds: crate::folds::Folds,
     pub paint: Option<Paint>,
+    /// The brush erases. Holding Shift turns that round.
+    pub erase: bool,
     /// Cuts for the printer tool, along each axis.
     pub grid: [usize; 3],
     /// How far cut parts stand from each other, 0 to 1.
@@ -346,6 +350,9 @@ pub struct App {
     pub pointer: Option<Pos2>,
     /// A click there, and whether Shift is held.
     pub press: Option<bool>,
+    /// Input that goes through the window like that of a real mouse and keyboard, and the keys
+    /// held down meanwhile.
+    pub feed: (Vec<egui::Event>, egui::Modifiers),
     /// Automated screenshots: steps from the command line.
     pub script: Option<crate::script::Script>,
 }
@@ -401,6 +408,7 @@ impl App {
             natural: Default::default(),
             folds: Default::default(),
             paint: None,
+            erase: false,
             grid: [0; 3],
             spread: 0.0,
             peek: false,
@@ -427,6 +435,7 @@ impl App {
             scale: 100.0,
             pointer: None,
             press: None,
+            feed: Default::default(),
             script: None,
             ctx,
         };
@@ -782,6 +791,7 @@ impl App {
         }
         let was = self.tool;
         self.tool = t;
+        self.erase = false;
         self.placing_key = false;
         if !(t.painting() && was.painting()) {
             self.ready = None;
@@ -941,6 +951,12 @@ impl App {
             .collect()
     }
 
+    /// What painted areas are shown in: the color of the part they become.
+    pub fn paint_color(&self) -> [f32; 4] {
+        let i = self.current().map_or(1, |p| self.piece_colors(p, &[1, 0])[1]);
+        crate::render::rgba(crate::theme::PARTS[i % crate::theme::PARTS.len()])
+    }
+
     // ---- Files
 
     pub fn open_dialog(&mut self) {
@@ -1082,6 +1098,11 @@ impl App {
     }
 
     // ---- Painting
+
+    /// Whether the brush erases right now.
+    pub fn erasing(&self) -> bool {
+        self.erase ^ self.ctx.input(|i| i.modifiers.shift)
+    }
 
     /// Paint for the current part, started if need be.
     pub fn paint_on(&mut self) -> Option<&mut Paint> {
@@ -1352,6 +1373,10 @@ impl App {
         if !self.paint.as_ref().is_some_and(|p| Arc::ptr_eq(&p.surf, &on)) {
             return;
         }
+        // Saying nothing would look like the mouse wasn't heard.
+        if let Some((erase, true)) = self.paint.as_mut().and_then(|p| p.framed.take().map(|e| (e, finer.is_none() && p.mask == mask))) {
+            return self.say(if erase { "Nothing in there is painted." } else { "There is nothing new to paint in there. Draw round a piece of the model you can see, or choose “Behind it too”." }, true);
+        }
         let grown = self.paint.as_mut().map_or(0, |p| if std::mem::take(&mut p.growing) { p.grown + 1 } else { 0 });
         self.begin_paint();
         if let Some(p) = &mut self.paint {
@@ -1412,6 +1437,9 @@ impl App {
         }
         let (cam, section, behind) = (self.cam, self.section, self.prefs.behind);
         let line: Vec<DVec2> = outline.iter().map(|p| DVec2::new(p.x as f64, p.y as f64)).collect();
+        if let Some(p) = self.paint_on() {
+            p.framed = Some(erase);
+        }
         self.change_paint("Selecting", move |s, mut mask| {
             let flat = |p: DVec3| cam.project(rect, p + off).map(|p| DVec2::new(p.x as f64, p.y as f64));
             // Fine where the frame passes, so the paint ends where it was drawn.
@@ -1472,7 +1500,10 @@ impl App {
                     p.stops.clear();
                     p.line.clear();
                 }
-                None => self.change_mask(|_| false),
+                None => {
+                    self.erase = false;
+                    self.change_mask(|_| false);
+                }
             },
             Tool::Plane => {
                 self.center_plane(None);
@@ -1571,6 +1602,12 @@ fn route(s: &Surface, stops: &[u32], close: bool, snap: bool) -> Vec<u32> {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _: &Context, raw: &mut egui::RawInput) {
+        if self.script.is_some() {
+            raw.events.append(&mut self.feed.0);
+        }
+    }
+
     fn save(&mut self, s: &mut dyn eframe::Storage) {
         if self.script.is_none() {
             eframe::set_value(s, "prefs", &self.prefs);

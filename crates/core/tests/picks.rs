@@ -5,7 +5,7 @@ use common::*;
 use keymaster_core::cut::cut_painted;
 use keymaster_core::glam::DVec3;
 use keymaster_core::mesh::{box_mesh, TriMesh};
-use keymaster_core::parts::Natural;
+use keymaster_core::parts::{Natural, Place};
 use keymaster_core::picks::Picks;
 use keymaster_core::repair::repair;
 use keymaster_core::select::Surface;
@@ -125,4 +125,50 @@ fn picks_outlast_finer_triangles() {
     let now = m.s.refined(|_, _| 1.4, &mut vec![false; m.s.m.t.len()]).expect("divided");
     assert!(m.picks.fits(&now));
     assert!(!m.picks.fits(&Surface::new(now.m.clone())));
+}
+
+/// Two ears on a head that sits on a body. After one is cut off, a click on the other still takes
+/// that ear and nothing else, and what the rest divides into for Fill hasn't changed either.
+#[test]
+fn cutting_one_ear_off_leaves_the_other_a_part() {
+    let body = box_mesh(DVec3::new(-20.0, -12.0, -50.0), DVec3::new(20.0, 12.0, -8.0));
+    let neck = tube(&[(DVec3::Z * -10.0, 5.0), (DVec3::Z * 2.0, 5.0)], 32);
+    let head = tube(&[(DVec3::Z * 0.0, 12.0), (DVec3::Z * 8.0, 15.0), (DVec3::Z * 20.0, 13.0), (DVec3::Z * 27.0, 7.0)], 40);
+    let mut add = vec![neck, head];
+    for x in [-1.0, 1.0] {
+        add.push(tube(&[(DVec3::new(x * 11.0, 0.0, 12.0), 5.0), (DVec3::new(x * 18.0, 0.0, 12.0), 5.0)], 28));
+        add.push(box_mesh(DVec3::new(x * 16.0 - 1.5, -1.5, 13.0), DVec3::new(x * 16.0 + 1.5, 1.5, 38.0)));
+    }
+    let whole = Model::new(fine(solid::combine(&body, &add, &[]).unwrap(), 1.3));
+    let ear = |x: f64| [DVec3::new(x * 18.0, 0.0, 10.0), DVec3::new(x * 16.0, 0.0, 38.0), DVec3::new(x * 16.0, -5.0, 12.0)];
+    let rest = [DVec3::new(0.0, -14.0, 14.0), DVec3::Z * 27.0, DVec3::new(20.0, 0.0, -30.0)];
+    for x in [-1.0, 1.0] {
+        // The post on it is a part of its own.
+        [0, 2].iter().for_each(|&i| whole.takes(ear(x)[i], &ear(x), &[&rest[..], &ear(-x)].concat()));
+    }
+    let (list, first) = whole.at(ear(1.0)[0]).unwrap();
+    let (cut, _) = cut_painted(&whole.s, &whole.s.seam_field(&whole.mask(list[first]), 14)).unwrap();
+    assert_eq!(cut.parts.len(), 2);
+    let left = cut.parts.iter().max_by(|a, b| a.volume().total_cmp(&b.volume())).unwrap();
+    let s = Surface::new(left.clone());
+    s.came_from(&whole.s);
+    assert!(s.areas_known(), "nothing has to be read again");
+    let mut places = whole.picks.natural.places();
+    places.extend(cut.faces.iter().map(Place::of_cut));
+    let n = Arc::new(Natural::of_piece(&s, &places));
+    let joints = n.triangles(&s);
+    let picks = Picks::new(&s, n, &joints);
+    let left = Model { s, joints, picks };
+    [0, 2].iter().for_each(|&i| left.takes(ear(-1.0)[i], &ear(-1.0), &rest));
+    all_come_off(&left);
+    // What was one area for Fill still is.
+    for level in [0.1, 0.5, 0.9] {
+        let same = |m: &Model| {
+            let d = m.s.areas().divide(level);
+            let of = |p: DVec3| d[m.s.areas().patch[m.s.tree.nearest(&m.s.m, p).unwrap().tri] as usize];
+            let spots: Vec<DVec3> = ear(-1.0).into_iter().chain(rest).collect();
+            spots.iter().flat_map(|a| spots.iter().map(|b| of(*a) == of(*b)).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        assert_eq!(same(&whole), same(&left), "at {level}");
+    }
 }

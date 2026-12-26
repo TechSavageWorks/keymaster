@@ -1,8 +1,9 @@
 //! The 3D view: drawing the scene, the cut plane's handles, and what the mouse does.
 
 use crate::app::{App, BrushKind, Ready, Section, Tool};
+use crate::folds::Aim;
 use crate::model::{bounds, plan_spread, Part};
-use crate::render::{rgba, Item, ItemKind, Line, View};
+use crate::render::{rgba, Act, Item, ItemKind, Line, View};
 use crate::theme::{self, PARTS};
 use eframe::egui::*;
 use keymaster_core::glam::{DVec2, DVec3, Vec3 as Vec3f};
@@ -22,7 +23,7 @@ pub enum Drag {
     Key(usize),
     Slice(Pos2),
     /// A box or lasso over what to paint.
-    Frame { erase: bool },
+    Frame { from: Pos2, erase: bool },
 }
 
 const HANDLE: f32 = 74.0;
@@ -120,7 +121,7 @@ impl App {
     }
 
     /// The same, starting where the section leaves something to see.
-    fn seen_ray(&self, rect: Rect, p: Pos2) -> Option<(DVec3, DVec3)> {
+    pub fn seen_ray(&self, rect: Rect, p: Pos2) -> Option<(DVec3, DVec3)> {
         let off = self.part_offset(self.current()?);
         let (o, d) = self.cam.ray(rect, p);
         Some((self.into_view(o, d)? - off, d))
@@ -176,11 +177,13 @@ impl App {
             Some(Ok(r)) if self.current().is_some_and(|p| Arc::ptr_eq(&p.surf, &r.plan.surf)) => Some(r),
             _ => None,
         };
-        let split = ready.is_some_and(|r| !r.pieces.is_empty()) && !matches!(self.drag, Drag::Paint { .. });
+        // While painting, what is painted counts. The seam shows where it would be cut.
+        let split = ready.is_some_and(|r| !r.pieces.is_empty()) && (self.pulled() || !self.tool.painting());
+        let paint = self.paint_color();
         let tint = self.tint_plane();
         for p in self.parts.iter().filter(|p| p.visible) {
             for g in p.keys.iter().filter(|_| inside).filter_map(|k| self.gpu.get(&(Arc::as_ptr(k) as usize))) {
-                items.push(Item { mesh: g, offset: self.part_offset(p), color: accent, paint: accent, glow: 0.0, kind: ItemKind::Inner, until: None });
+                items.push(Item { mesh: g, offset: self.part_offset(p), color: accent, paint: accent, glow: 0.0, kind: ItemKind::Inner, until: None, act: Act::Still });
             }
             let on = self.is_chosen(p.id);
             if self.selected == Some(p.id) && split {
@@ -191,13 +194,15 @@ impl App {
                 mesh: g,
                 offset: self.part_offset(p),
                 color: rgba(PARTS[p.color % PARTS.len()]),
-                paint: accent,
+                // With the Part tool that is what the pointer is over, unless paint came along.
+                paint: if self.tool.painting() || self.natural.hover.is_none() { paint } else { accent },
+                act: if matches!(self.drag, Drag::Frame { .. }) && self.selected == Some(p.id) { Act::Framed } else { Act::Still },
                 glow: if on && !self.also.is_empty() { 0.3 } else if on && quiet { 0.10 } else { 0.0 },
                 kind: ItemKind::Part,
                 until: match tint {
                     Some((o, n)) if self.selected == Some(p.id) => Some((n, n.dot(o + self.part_offset(p)))),
                     // Paint from another tool would look like a part being pointed at.
-                    _ if self.tool == Tool::Part && !self.paint_shown() => Some((DVec3::ZERO, 1.0)),
+                    _ if self.tool == Tool::Part && !self.paint_shown() && (self.natural.hover.is_none() || self.selected != Some(p.id)) => Some((DVec3::ZERO, 1.0)),
                     _ => None,
                 },
             });
@@ -205,7 +210,7 @@ impl App {
         // Not while a planned cut shows the part pulled apart: they are where it was.
         for p in self.parts.iter().filter(|p| self.thin.on && p.visible && !(self.selected == Some(p.id) && self.pulled())) {
             if let Some(g) = self.thin.gpu.get(&(Arc::as_ptr(&p.surf) as usize)) {
-                items.push(Item { mesh: g, offset: self.part_offset(p), color: rgba(pal.bad), paint: accent, glow: 0.0, kind: ItemKind::Key, until: None });
+                items.push(Item { mesh: g, offset: self.part_offset(p), color: rgba(pal.bad), paint: accent, glow: 0.0, kind: ItemKind::Key, until: None, act: Act::Still });
             }
         }
         let home = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
@@ -222,7 +227,12 @@ impl App {
                         glow: 0.0,
                         kind: ItemKind::Part,
                         until: None,
+                        act: Act::Still,
                     });
+                }
+                // The part under the pointer, over the pieces.
+                if let Some(g) = self.natural.over.as_ref().filter(|_| !self.pulled() && !self.pointed_is_taken()) {
+                    items.push(Item { mesh: g, offset: home, color: accent, paint: accent, glow: 0.0, kind: ItemKind::Key, until: tint.map(|(o, n)| (n, n.dot(o + home))), act: Act::Over });
                 }
             }
             for (g, j) in r.keys.iter().zip(&r.plan.joints) {
@@ -237,6 +247,7 @@ impl App {
                     glow: 0.0,
                     kind: ItemKind::Key,
                     until: None,
+                    act: Act::Still,
                 });
             }
             if !split || !self.pulled() {
@@ -280,6 +291,10 @@ impl App {
             }
         }
 
+        // Round what a press of Fill would change.
+        let change = if self.folds.aim == Aim::Erase { pal.bad } else { pal.text };
+        seams.extend(self.folds.rim.iter().filter(|_| self.tool == Tool::Paint).map(|[a, b]| Line::new(home + *a, home + *b, change, 2.4)));
+
         // Seams on the hidden side would float in the air.
         let there = |l: &Line| self.in_view((Vec3f::from(l.a) + Vec3f::from(l.b)).as_dvec3() * 0.5);
         seams.retain(there);
@@ -298,6 +313,11 @@ impl App {
             see_through: self.see_through,
             cut: self.section.map(|s| s.plane()),
             mid: (all.center(), all.size().length() + self.spread_mm() * 2.0),
+            aim: ([accent, rgba(pal.erase)], match self.drag {
+                Drag::Frame { erase, .. } | Drag::Paint { erase } => erase,
+                _ => self.erasing(),
+            }),
+            lasso: self.frame.iter().map(|p| [(p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp]).collect(),
         };
         self.render.draw(&view, &items, &lines, &seams)
     }
@@ -382,8 +402,8 @@ impl App {
             let hot = self.drag == Drag::Key(i) || self.hover.is_some_and(|h| h.distance(p) < 10.0);
             paint.circle(p, if hot { 7.0 } else { 5.0 }, pal.text, Stroke::new(2.0, pal.bg));
         }
-        if let Drag::Frame { erase } = self.drag {
-            let col = if erase { pal.bad } else { pal.accent };
+        if let Drag::Frame { erase, .. } = self.drag {
+            let col = if erase { pal.erase } else { pal.accent };
             let mut line = self.frame.clone();
             line.extend(self.frame.first().copied());
             if self.prefs.brush == BrushKind::Box && self.frame.len() == 4 {
@@ -402,9 +422,17 @@ impl App {
                 paint.circle_filled(to, 4.0, pal.accent);
             }
         }
-        if let Some(h) = self.hover {
-            if self.tool == Tool::Paint && !self.prefs.brush.frame() && !matches!(self.drag, Drag::Orbit | Drag::Pan) {
-                self.brush_shape(paint, rect, h, pal);
+        if let Some(h) = self.hover.filter(|h| rect.contains(*h) && !matches!(self.drag, Drag::Orbit | Drag::Pan)) {
+            if self.tool == Tool::Paint && self.also.is_empty() {
+                if !self.prefs.brush.frame() {
+                    self.brush_shape(paint, rect, h, pal);
+                }
+                let col = if self.erasing() && self.drag == Drag::None || matches!(self.drag, Drag::Paint { erase: true } | Drag::Frame { erase: true, .. }) { pal.erase } else { pal.accent };
+                if let Some(t) = self.brush_words() {
+                    tag(paint, h, t, col, pal);
+                }
+            } else if let Some(t) = self.click_words(rect, h, paint.ctx().input(|i| i.modifiers)) {
+                tag(paint, h, t, pal.accent, pal);
             }
         }
         if self.tool == Tool::Outline {
@@ -425,40 +453,84 @@ impl App {
         let Some(p) = self.current() else { return };
         let Some(h) = p.surf.pick(o, d) else { return };
         let (c, n, r) = (h.p + self.part_offset(p), p.surf.m.normal(h.tri), self.brush());
+        let erase = if let Drag::Paint { erase } = self.drag { erase } else { self.erasing() };
+        let own = if erase { pal.erase } else { pal.accent };
         let round = |axis: DVec3, r: f64| -> Vec<Pos2> { ring(axis, c, r).iter().filter_map(|q| self.cam.project(rect, *q)).collect() };
         let draw = |l: Vec<Pos2>, w: f32, col: Color32| {
             paint.add(Shape::line(l.clone(), Stroke::new(w + 1.6, pal.bg.gamma_multiply(0.7))));
             paint.add(Shape::line(l, Stroke::new(w, col)));
         };
-        let name = match self.prefs.brush {
+        match self.prefs.brush {
             BrushKind::Ball => {
                 let back = (self.cam.eye() - c).normalize_or(self.cam.back());
                 let side = round(back, r);
-                paint.add(Shape::convex_polygon(side.clone(), pal.accent.gamma_multiply(0.16), Stroke::NONE));
+                paint.add(Shape::convex_polygon(side.clone(), own.gamma_multiply(0.16), Stroke::NONE));
                 // Lines round it make it a ball rather than a disc.
                 let u = (self.cam.up() + back * 0.35).normalize();
                 for axis in [u, u.cross(back).normalize_or(self.cam.right())] {
-                    paint.extend(Shape::dashed_line(&round(axis, r), Stroke::new(1.2, pal.accent), 5.0, 4.0));
+                    paint.extend(Shape::dashed_line(&round(axis, r), Stroke::new(1.2, own), 5.0, 4.0));
                 }
-                draw(side, 1.8, pal.accent);
-                "Through"
+                draw(side, 1.8, own);
             }
-            k => {
-                draw(round(n, r), 2.0, pal.accent);
+            _ => {
+                draw(round(n, r), 2.0, own);
                 // A pin standing on the surface shows which way it faces.
                 let pin: Vec<Pos2> = [c, c + n * r.max(self.cam.pixel(rect, c) * 14.0) * 0.6].iter().filter_map(|q| self.cam.project(rect, *q)).collect();
-                draw(pin, 1.6, pal.accent);
-                match k {
-                    BrushKind::Fill if self.reading_folds() => "Reading the folds…",
-                    BrushKind::Fill => "Fill",
-                    _ => "Surface",
-                }
+                draw(pin, 1.6, own);
             }
+        }
+    }
+
+    /// What pressing the mouse does with the brush in hand, said next to the pointer.
+    fn brush_words(&self) -> Option<&'static str> {
+        let k = self.prefs.brush;
+        Some(match (self.drag, self.erasing()) {
+            (Drag::Paint { erase: true }, _) => "Erasing",
+            (Drag::Paint { .. }, _) => "Painting",
+            (Drag::Frame { erase: true, .. }, _) => "Erase what is striped",
+            (Drag::Frame { .. }, _) => "Paint what is striped",
+            (Drag::None, false) if k == BrushKind::Box => "Drag a box to paint",
+            (Drag::None, true) if k == BrushKind::Box => "Drag a box to erase",
+            (Drag::None, false) if k == BrushKind::Lasso => "Draw round it to paint",
+            (Drag::None, true) if k == BrushKind::Lasso => "Draw round it to erase",
+            (Drag::None, e) if k == BrushKind::Fill => match self.folds.aim {
+                _ if self.reading_folds() => "Reading the model…",
+                Aim::Nowhere => return None,
+                Aim::Paint => "Click to paint this area",
+                Aim::Erase => "Click to erase this area",
+                Aim::Painted if !e => "Painted already. Hold Shift to erase",
+                _ => "Nothing to erase here",
+            },
+            (Drag::None, e) => {
+                self.seen_ray(self.view, self.hover?).and_then(|(o, d)| self.current()?.surf.pick(o, d))?;
+                if e { "Erase" } else { "Paint" }
+            }
+            _ => return None,
+        })
+    }
+
+    /// What a click with the Part tool does, and what a held key changes about it.
+    fn click_words(&self, rect: Rect, at: Pos2, mods: Modifiers) -> Option<&'static str> {
+        if self.drag != Drag::None || self.placing_key {
+            return None;
+        }
+        let (id, ..) = self.part_at(rect, at)?;
+        if mods.command && self.parts.len() > 1 {
+            return Some(if self.is_chosen(id) { "Leave this part out" } else { "Choose this part too" });
+        }
+        if self.tool != Tool::Part || !self.prefs.whole || self.selected != Some(id) || self.natural.hover.is_none() {
+            return None;
+        }
+        if !mods.shift || !(self.plane.is_some() || self.paint_shown()) {
+            return (!self.pointed_is_taken()).then_some("Click to pick this part");
+        }
+        let painted = || {
+            let (o, d) = self.split_ray(rect, at).or_else(|| self.part_at(rect, at).map(|h| (h.1, h.2)))?;
+            let p = self.paint.as_ref()?;
+            p.surf.pick(o, d).map(|h| p.mask[h.tri])
         };
-        let text = at + vec2(16.0, 18.0);
-        let own = paint.layout_no_wrap(name.into(), FontId::proportional(12.0), pal.text);
-        paint.rect_filled(Rect::from_min_size(text, own.size()).expand2(vec2(6.0, 3.0)), 5.0, pal.panel.gamma_multiply(0.9));
-        paint.galley(text, own, pal.text);
+        let taken = if self.plane.is_some() { self.pointed_is_taken() } else { painted() == Some(true) };
+        Some(if taken { "Take this out of the cut" } else { "Add this to the cut" })
     }
 
     fn stop_dots(&self, rect: Rect) -> Vec<Pos2> {
@@ -538,20 +610,20 @@ impl App {
         if self.busy.is_some() {
             self.drag = Drag::None;
         }
-        let Some(pos) = resp.interact_pointer_pos().or(self.hover) else { return };
-        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-
         self.read_folds();
         let over = self.hover.filter(|h| rect.contains(*h) && self.drag == Drag::None).and_then(|h| self.seen_ray(rect, h));
-        self.show_fill(over);
+        self.show_fill(over, self.erasing());
+        let Some(pos) = resp.interact_pointer_pos().or(self.hover) else { return };
+        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
 
         // Painting starts on the press itself, everything else once the pointer moves.
         if self.tool == Tool::Paint && self.busy.is_none() && !self.prefs.brush.frame() && !mods.command && self.also.is_empty() && resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) && self.drag == Drag::None {
             if let Some((o, d)) = self.seen_ray(rect, pos) {
                 if self.current().is_some_and(|p| !p.pin && p.surf.pick(o, d).is_some()) && self.part_at(rect, pos).is_some_and(|h| Some(h.0) == self.selected) {
                     self.begin_paint();
-                    self.drag = Drag::Paint { erase: mods.shift };
-                    self.dab(o, d, mods.shift);
+                    let erase = self.erasing();
+                    self.drag = Drag::Paint { erase };
+                    self.dab(o, d, erase);
                 }
             }
         }
@@ -617,9 +689,9 @@ impl App {
                 }
             }
             Drag::Slice(_) => {}
-            Drag::Frame { .. } => match self.prefs.brush {
+            Drag::Frame { from, .. } => match self.prefs.brush {
                 BrushKind::Box => {
-                    let r = Rect::from_two_pos(origin, pos);
+                    let r = Rect::from_two_pos(from, pos);
                     self.frame = vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
                 }
                 _ if self.frame.last().is_none_or(|l| l.distance(pos) > 3.0) => self.frame.push(pos),
@@ -635,7 +707,7 @@ impl App {
                     self.preview();
                 }
                 Drag::Slide { .. } | Drag::Tilt { .. } => self.preview(),
-                Drag::Frame { erase } => {
+                Drag::Frame { erase, .. } => {
                     let line = std::mem::take(&mut self.frame);
                     self.paint_frame(rect, line, erase);
                 }
@@ -669,7 +741,7 @@ impl App {
         let c = match self.drag {
             Drag::Orbit | Drag::Pan => Some(CursorIcon::Grabbing),
             Drag::Slide { .. } | Drag::Tilt { .. } | Drag::Key(_) => Some(CursorIcon::Grabbing),
-            _ if self.tool == Tool::Slice || self.placing_key || self.tool == Tool::Outline || self.tool == Tool::Part => Some(CursorIcon::Crosshair),
+            _ if self.tool == Tool::Slice || self.placing_key || self.tool == Tool::Outline || self.tool == Tool::Part || (self.tool == Tool::Paint && self.prefs.brush.frame()) => Some(CursorIcon::Crosshair),
             _ => None,
         };
         if let Some(c) = c.filter(|_| resp.hovered()) {
@@ -706,7 +778,7 @@ impl App {
             return Drag::Slice(p);
         }
         if self.tool == Tool::Paint && self.prefs.brush.frame() && !mods.command && self.also.is_empty() && self.current().is_some_and(|p| !p.pin) {
-            return Drag::Frame { erase: mods.shift };
+            return Drag::Frame { from: p, erase: self.erasing() };
         }
         Drag::Orbit
     }
@@ -749,6 +821,7 @@ impl App {
             Tool::Part if same && mods.shift => self.take_part_too(o, d),
             Tool::Part => self.take_part(o, d),
             Tool::Outline if same => self.outline_click(o, d, false),
+            Tool::Paint if same && self.prefs.brush.frame() => self.say("Hold the mouse button and drag to draw round what you want.", false),
             _ => {}
         }
     }
@@ -857,6 +930,19 @@ fn tilt_axes(n: DVec3) -> [(DVec3, Color32); 2] {
     let u = DVec3::Z.cross(n);
     let u = if u.length() > 1e-3 { u.normalize() } else { DVec3::X };
     [(u, Color32::from_rgb(96, 158, 240)), (n.cross(u), Color32::from_rgb(120, 200, 150))]
+}
+
+/// A few words next to the pointer, with a dot in the color of what they are about.
+fn tag(paint: &Painter, at: Pos2, text: &str, col: Color32, pal: &theme::Palette) {
+    let own = paint.layout_no_wrap(text.into(), FontId::proportional(13.0), pal.text);
+    let size = own.size() + vec2(30.0, 10.0);
+    let all = paint.clip_rect();
+    // On the other side of the pointer where there is no room.
+    let x = if at.x + 18.0 + size.x > all.max.x { at.x - 14.0 - size.x } else { at.x + 18.0 };
+    let r = Rect::from_min_size(pos2(x, (at.y + 18.0).min(all.max.y - size.y)), size);
+    paint.rect(r, 7.0, pal.panel, Stroke::new(1.0, col), StrokeKind::Inside);
+    paint.circle_filled(pos2(r.min.x + 12.0, r.center().y), 4.0, col);
+    paint.galley(r.min + vec2(22.0, 5.0), own, pal.text);
 }
 
 fn ring(axis: DVec3, c: DVec3, r: f64) -> Vec<DVec3> {

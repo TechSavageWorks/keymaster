@@ -86,12 +86,18 @@ impl App {
             }
         }
         for (k, by) in [(Key::OpenBracket, 1.0 / 1.15), (Key::CloseBracket, 1.15)] {
-            if hit(Modifiers::NONE, k) && self.tool == Tool::Part {
-                self.resize_part(by > 1.0);
-            } else if hit(Modifiers::NONE, k) {
-                let size = if self.prefs.brush == BrushKind::Fill { &mut self.prefs.fill_size } else { &mut self.prefs.brush_size };
-                *size = (*size * by).clamp(0.2, 60.0);
+            // Asking takes the key, so only once.
+            if !hit(Modifiers::NONE, k) {
+                continue;
             }
+            match self.tool {
+                Tool::Part => self.resize_part(by > 1.0),
+                Tool::Paint if self.prefs.brush == BrushKind::Fill => self.resize_area(by > 1.0),
+                _ => self.prefs.brush_size = (self.prefs.brush_size * by).clamp(0.2, 60.0),
+            }
+        }
+        if self.tool == Tool::Paint && hit(Modifiers::NONE, Key::E) {
+            self.erase ^= true;
         }
     }
 
@@ -510,19 +516,32 @@ impl App {
     }
 
     fn paint_settings(&mut self, ui: &mut Ui) {
-        hint(ui, "Paint the whole area to cut off, back and front. Hold Shift to erase and the right mouse button to turn the view.");
+        hint(ui, "Paint the whole area to cut off, back and front. The right mouse button turns the view.");
+        // Follows the Shift key, so holding it is seen here too.
+        let (now, col) = (self.erasing(), theme::of(ui));
+        let mut erase = now;
+        let names = [(false, format!("{}  Paint", icon::PAINT_BRUSH)), (true, format!("{}  Erase", icon::ERASER))];
+        if theme::segmented_in(ui, "erase", &mut erase, &[(false, &names[0].1), (true, &names[1].1)], if now { col.erase } else { col.accent }) {
+            self.erase ^= true;
+        }
+        hint(ui, "Hold Shift to switch to the other one for a moment, or press E.");
         segmented(ui, "brush", &mut self.prefs.brush, &[(BrushKind::Surface, "Surface"), (BrushKind::Ball, "Through"), (BrushKind::Fill, "Fill"), (BrushKind::Box, "Box"), (BrushKind::Lasso, "Lasso")]);
         match self.prefs.brush {
             BrushKind::Fill => {
-                hint(ui, "Point at the model to see what a click paints. Drag to paint more.");
+                hint(ui, "Stripes on the model show what a click changes. Drag to change more.");
+                let mut used = false;
                 ui.horizontal(|ui| {
-                    ui.label("Brush");
-                    slider(ui, &mut self.prefs.fill_size, 0.2..=60.0, " mm");
+                    ui.label("Area size");
+                    let r = slider(ui, &mut self.prefs.area_size, 0.0..=100.0, " %");
+                    used |= r.hovered() || r.dragged() || r.has_focus();
                 });
+                hint(ui, "How much one click takes: low for a single panel or finger, high for a whole arm or leg. The [ and ] keys change it while you point.");
                 ui.horizontal(|ui| {
-                    ui.label("Area size").on_hover_text("Low for a single plate or finger, high for a whole arm");
-                    slider(ui, &mut self.prefs.area_size, 0.0..=100.0, " %");
+                    ui.label("Brush").on_hover_text("Takes every area this close to the pointer. Small takes only the one you point at.");
+                    let r = slider(ui, &mut self.prefs.fill_size, 0.2..=60.0, " mm");
+                    used |= r.hovered() || r.dragged() || r.has_focus();
                 });
+                self.folds.tuning |= used;
             }
             BrushKind::Box | BrushKind::Lasso => {
                 hint(ui, "Drag around what to paint. The right mouse button turns the view.");
@@ -1002,9 +1021,9 @@ impl App {
                         ("1 to 6", "Choose a cutting tool"),
                         ("Enter", "Cut"),
                         ("Esc", "Clear what is set up"),
-                        ("[ and ]", "Smaller or bigger part, or brush"),
+                        ("[ and ]", "Smaller or bigger part, area or brush"),
                         ("Shift+click with Part", "Add a part, or take it out"),
-                        ("Shift while painting", "Erase"),
+                        ("E, or Shift while painting", "Erase instead of paint"),
                         ("+ and -", "Grow or shrink what is painted"),
                         ("Ctrl+click, Ctrl+J", "Choose more parts, combine them"),
                         ("Delete", "Remove the chosen parts"),

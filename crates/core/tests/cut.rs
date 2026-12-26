@@ -392,15 +392,15 @@ fn a_drawn_seam_is_clean() {
     let seam = |low: &dyn Fn(DVec3) -> f64| {
         let paint: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t)).map(|c| c.z > low(c)).collect();
         let r = rings(&s.m, &s.nb, &s.seam_field(&paint, 14));
-        r[0].p.clone()
+        (r[0].p.clone(), paint)
     };
-    let crease = seam(&|_| 1e-6);
+    let crease = seam(&|_| 1e-6).0;
     assert!(crease.iter().all(|p| p.z.abs() < 1e-3 && (p.truncate().length() - 6.0).abs() < 0.05), "it stays in the crease");
     // A ragged edge about half a millimeter up.
-    let rough = seam(&|c| 0.5 + 0.35 * (c.y.atan2(c.x) * 40.0).sin());
+    let (rough, paint) = seam(&|c| 0.5 + 0.35 * (c.y.atan2(c.x) * 40.0).sin());
     let mean = rough.iter().map(|p| p.z).sum::<f64>() / rough.len() as f64;
     let off = rough.iter().map(|p| (p.z - mean).abs()).fold(0.0, f64::max);
     assert!(off < 0.25, "smoothed: {off}");
-    let (o, n) = keymaster_core::parts::level(&s, &rough).expect("it is nearly flat");
-    assert!(n.z.abs() > 0.9999 && o.z > 0.0 && o.z < 0.05, "flush with the block: {o} {n}");
+    let (o, n) = keymaster_core::parts::level(&s, &rough, &paint).expect("it is nearly flat");
+    assert!(n.z > 0.9999 && o.z > 0.0 && o.z < 0.05, "flush with the block: {o} {n}");
 }

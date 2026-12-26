@@ -48,6 +48,33 @@ shift 1
 sturdy 0
 sturdy 1
 clear
+# The same with a real mouse: point, click, drag a box from its lower right corner, erase.
+brush-kind 2
+mouse-in 0.5 0.33
+wait
+press
+release
+wait
+some-paint
+clear
+brush-kind 3
+mouse-in 0.7 0.65
+press
+mouse-in 0.6 0.5
+mouse-in 0.3 0.17
+release
+wait
+painted
+some-paint
+hold shift
+mouse-in 0.3 0.17
+press
+mouse-in 0.82 0.76
+release
+wait
+painted
+hold
+clear
 tool printer
 bed 100 100 100
 cut
