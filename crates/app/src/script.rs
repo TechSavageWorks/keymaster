@@ -42,6 +42,8 @@ impl Script {
 
 pub fn step(a: &mut App) {
     let Some(mut s) = a.script.take() else { return };
+    // Without a graphics card a click takes as long as its frames do.
+    a.ctx.options_mut(|o| o.input_options.max_click_duration = 60.0);
     a.ctx.request_repaint();
     let shot = s.taken.lock().ok().and_then(|mut t| t.take());
     if let (Some(to), Some(img)) = (s.shot.clone(), shot) {
@@ -123,6 +125,15 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             let t = a.paint.as_ref().map_or("nothing painted".into(), |p| format!("{} painted, {} spots missed", p.mask.iter().filter(|m| **m).count(), p.missed.1));
             s.note(&format!("  {t}"));
         }
+        "zz-dump" => {
+            if let Some(p) = &a.paint {
+                let t: Vec<String> = (0..p.mask.len()).filter(|&i| p.mask[i]).map(|i| i.to_string()).collect();
+                let _ = std::fs::write(&rest, t.join(" "));
+            }
+            if let Some(p) = a.current() {
+                let _ = std::fs::write(format!("{rest}.stl"), keymaster_core::io::zz_stl(&p.surf.m));
+            }
+        }
         // Whether the mouse steps before it did something.
         "some-paint" => {
             let any = a.paint.as_ref().is_some_and(|p| p.any());
@@ -139,6 +150,10 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             let r = Rect::from_two_pos(pos2(n(1) as f32, n(2) as f32), pos2(n(3) as f32, n(4) as f32));
             a.prefs.behind = n(5) > 0.0;
             a.paint_frame(a.view, vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], false);
+        }
+        "smooth" => {
+            a.prefs.smooth = n(1);
+            a.preview();
         }
         // Moves the seam of what is painted, mm.
         "shift" => {
@@ -263,6 +278,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             s.note(&format!("  {t}"));
         }
         "inside" => a.see_through = n(1) > 0.0,
+        "wireframe" => a.wire = n(1) > 0.0,
         // Axis, then where along it (left out: through a key), then 1 to hide the lower side.
         "section" => {
             a.section = "xyz".find(w.get(1).copied().unwrap_or("-")).map(|axis| {

@@ -57,6 +57,9 @@ impl App {
         if hit(Modifiers::NONE, Key::X) {
             self.see_through ^= true;
         }
+        if hit(Modifiers::NONE, Key::W) {
+            self.wire ^= true;
+        }
         if hit(Modifiers::NONE, Key::C) && !self.parts.is_empty() {
             self.toggle_section();
         }
@@ -793,11 +796,11 @@ impl App {
                     } else if let Some(w) = p.joints.iter().find_map(|j| j.problem) {
                         (format!("{bad} {} won't be made: {}.", if bad == 1 { "key" } else { "keys" }, w.to_lowercase()), pal.bad)
                     } else if faces == 0 {
-                        (format!("{n} parts. They come apart between their own pieces, so there is no cut face for keys."), pal.muted)
+                        (format!("Not cut yet. The {n} parts are separate blocks that only touch, so they get no key."), pal.muted)
                     } else if p.settings.kind == Kind::None {
                         (format!("Not cut yet. Press Cut to make {n} parts, without keys."), pal.muted)
                     } else if bare == faces {
-                        ("No key fits here. Try another shape or a thinner wall, or cut it and glue it flat.".into(), pal.bad)
+                        (format!("Not cut yet. Where the parts meet is too narrow for a key, so the {n} parts get none. Glue them there."), pal.muted)
                     } else if bare > 0 {
                         (format!("{n} parts, {good} {}. {bare} of {faces} cut faces are too small for one.", if good == 1 { "key" } else { "keys" }), pal.muted)
                     } else {
@@ -857,17 +860,17 @@ impl App {
 
     fn view_bar(&mut self, ui: &mut Ui, rect: Rect) {
         let pal = theme::of(ui);
-        let width = 720.0f32.min(rect.width() - 20.0);
+        let width = 830.0f32.min(rect.width() - 20.0);
         let place = |ui: &mut Ui, up: f32| {
             let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 34.0 - up), vec2(width, 44.0));
             ui.painter().rect(r, 10.0, pal.panel.gamma_multiply(0.94), Stroke::new(1.0, pal.line), StrokeKind::Inside);
             UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(Layout::left_to_right(Align::Center))
         };
-        let wide = width > 640.0;
+        let wide = width > 760.0;
         let b = place(ui, 0.0);
         ui.scope_builder(b, |ui| {
             ui.label("Together");
-            ui.spacing_mut().slider_width = (ui.available_width() - if wide { 490.0 } else { 274.0 }).max(40.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - if wide { 604.0 } else { 312.0 }).max(40.0);
             let s = ui.add(Slider::new(&mut self.spread, 0.0..=1.0).show_value(false));
             self.peek |= s.changed();
             s.on_hover_text("Moves the pieces apart. The parts themselves don't change.");
@@ -876,6 +879,9 @@ impl App {
             let name = |i: &str, l: &str| if wide { format!("{i}  {l}") } else { i.to_string() };
             if theme::toggle(ui, &name(icon::CUBE_TRANSPARENT, "See through"), "See through", self.see_through, "Shows the keys inside the parts  (X)").clicked() {
                 self.see_through ^= true;
+            }
+            if theme::toggle(ui, &name(icon::GRID_NINE, "Wireframe"), "Wireframe", self.wire, "Shows the triangles the model is made of  (W)").clicked() {
+                self.wire ^= true;
             }
             if theme::toggle(ui, &name(icon::SQUARE_HALF, "Section"), "Section", self.section.is_some(), "Opens the model to look at a cross section  (C)").clicked() {
                 self.toggle_section();
@@ -1009,11 +1015,12 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(bold("Mouse and keyboard").size(15.0));
                     let keys = [
-                        ("Drag, or right-drag", "Turn the view"),
+                        ("Drag, or right-drag", "Turn the view round the spot under the pointer"),
                         ("Middle-drag, or Shift + right-drag", "Move the view"),
                         ("Wheel", "Zoom to the pointer"),
                         ("F", "Show everything"),
                         ("X", "See through the parts to the keys"),
+                        ("W", "Show the triangles as a wireframe"),
                         ("C", "Show a cross section"),
                         ("T", "Mark walls too thin to print"),
                         ("Ctrl+Z, Ctrl+Y", "Undo, redo"),

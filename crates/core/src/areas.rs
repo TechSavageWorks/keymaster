@@ -19,6 +19,8 @@ use std::sync::Arc;
 const PATCHES: f64 = 14_000.0;
 /// How far directions are evened out first, in patches, so the grain of a scan is not a fold.
 const EVEN: f64 = 0.35;
+/// Up to what share of a patch a triangle still counts as grain in full.
+const GRAIN: f64 = 0.11;
 /// How much way a full turn inward is worth, in patches, when looking for the nearest patch.
 const FOLD_WAY: f64 = 1.5;
 /// Folds slighter than this, in radians, count as smooth; sharper than `DEEP` they are all alike.
@@ -120,12 +122,15 @@ impl Areas {
         let mut way: Vec<DVec3> = (0..count).into_par_iter().map(|t| m.normal(t)).collect();
         let edge = (all / count.max(1) as f64).sqrt() * 1.5;
         let rounds = if edge < size * 0.5 { (size * EVEN / edge).powi(2).ceil().min(40.0) as usize } else { 0 };
+        // A triangle about as large as a patch is no grain, and next to it a sliver would only take
+        // over its direction.
+        let grain: Vec<f64> = area.iter().map(|a| a * (2.0 - a / (size * size * GRAIN)).clamp(0.0, 1.0)).collect();
         // The same without evening out what is a crease.
         let mut keen = way.clone();
         for _ in 0..rounds {
             let alike = |a: DVec3, b: DVec3| ((a.dot(b) - ALIKE.1) / (ALIKE.0 - ALIKE.1)).clamp(0.0, 1.0);
-            keen = (0..count).into_par_iter().map(|t| beside(t).fold(keen[t] * area[t], |n, o| n + keen[o] * area[o] * alike(keen[t], keen[o])).normalize_or(keen[t])).collect();
-            way = (0..count).into_par_iter().map(|t| beside(t).fold(way[t] * area[t], |n, o| n + way[o] * area[o]).normalize_or(way[t])).collect();
+            keen = (0..count).into_par_iter().map(|t| beside(t).fold(keen[t] * area[t], |n, o| n + keen[o] * grain[o] * alike(keen[t], keen[o])).normalize_or(keen[t])).collect();
+            way = (0..count).into_par_iter().map(|t| beside(t).fold(way[t] * area[t], |n, o| n + way[o] * grain[o]).normalize_or(way[t])).collect();
         }
         // How far the surface turns between two neighbors, less than zero where it folds inward.
         let turn = |a: usize, b: usize| {

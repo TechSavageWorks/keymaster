@@ -51,6 +51,26 @@ impl Camera {
         self.pitch = (self.pitch + d.y as f64 * 0.008).clamp(-1.55, 1.55);
     }
 
+    /// Turns round a point, which stays where it is on the screen.
+    pub fn orbit_round(&mut self, pivot: DVec3, d: Vec2) {
+        let off = self.eye() - pivot;
+        let own = [self.right(), self.up(), self.back()].map(|a| off.dot(a));
+        self.orbit(d);
+        let eye = pivot + self.right() * own[0] + self.up() * own[1] + self.back() * own[2];
+        self.target = eye - self.back() * self.dist;
+    }
+
+    /// Looks at what is as far away as `p`, from the same place in the same direction. Zooming and
+    /// panning then go by that distance.
+    pub fn attend(&mut self, p: DVec3) {
+        let depth = (self.eye() - p).dot(self.back());
+        if depth > 0.5 {
+            self.target += self.back() * (self.dist - depth);
+            self.dist = depth;
+            self.goal = None;
+        }
+    }
+
     pub fn pan(&mut self, d: Vec2, rect: Rect) {
         self.goal = None;
         let s = self.pixel(rect, self.target);
@@ -130,5 +150,27 @@ impl Camera {
         let x = ((p.x - rect.center().x) / (rect.height() * 0.5)) as f64 * t;
         let y = ((rect.center().y - p.y) / (rect.height() * 0.5)) as f64 * t;
         (self.eye(), (self.right() * x + self.up() * y - self.back()).normalize())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{pos2, vec2};
+
+    /// Turning round a point keeps it under the pointer, and starting to turn moves nothing.
+    #[test]
+    fn the_pivot_stays_put() {
+        let rect = Rect::from_min_size(pos2(200.0, 50.0), vec2(900.0, 700.0));
+        let mut c = Camera::default();
+        let (pivot, other) = (DVec3::new(31.0, -12.0, 58.0), DVec3::new(-20.0, 9.0, 4.0));
+        let [a, b] = [pivot, other].map(|p| c.project(rect, p).unwrap());
+        c.attend(pivot);
+        assert!(c.project(rect, pivot).unwrap().distance(a) < 1e-2 && c.project(rect, other).unwrap().distance(b) < 1e-2);
+        for _ in 0..40 {
+            c.orbit_round(pivot, vec2(13.0, -7.0));
+            assert!(c.project(rect, pivot).unwrap().distance(a) < 1e-2);
+        }
+        assert!(c.project(rect, other).unwrap().distance(b) > 20.0);
     }
 }

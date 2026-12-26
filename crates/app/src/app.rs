@@ -321,6 +321,10 @@ pub struct App {
     /// a part that was just clicked never looks cut already.
     pub peek: bool,
     pub see_through: bool,
+    /// The edges of the triangles are drawn over the parts.
+    pub wire: bool,
+    /// What the view turns round: where the mouse last took hold of a model.
+    pub pivot: Option<DVec3>,
     pub section: Option<Section>,
     pub thin: crate::thinview::ThinView,
 
@@ -413,6 +417,8 @@ impl App {
             spread: 0.0,
             peek: false,
             see_through: false,
+            wire: false,
+            pivot: None,
             section: None,
             thin: Default::default(),
             previewer: Previewer::new(move || wake.request_repaint()),
@@ -510,6 +516,7 @@ impl App {
                         self.fit_keys_to_model();
                         self.select(Some(first));
                         self.cam.frame(bounds(&self.parts), true);
+                        self.pivot = None;
                         self.saved = true;
                     }
                 }
@@ -928,9 +935,16 @@ impl App {
             return;
         }
         let Some(Ok(r)) = self.ready.take() else { return };
+        // Nobody should have to look for a key that isn't there.
+        let bare = r.plan.settings.kind != Kind::None && r.plan.joints.iter().all(|j| j.problem.is_some());
+        let what = match r.plan.pieces.faces.len() {
+            _ if !bare => "",
+            0 => "Cut. The parts are separate blocks that only touch, so there is no key between them.",
+            _ => "Cut without a key: where the parts meet is too narrow for one. Glue them there.",
+        };
         self.work("Cutting and adding keys", move || {
             let (parts, warnings) = model::finish(&part, &r.plan);
-            Done::Replaced { id, parts, warnings, what: "", was_cut: true }
+            Done::Replaced { id, parts, warnings, what, was_cut: true }
         });
     }
 

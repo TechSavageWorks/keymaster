@@ -361,3 +361,5 @@ pub fn safe_name(n: &str) -> String {
         s
     }
 }
+
+pub fn zz_stl(m: &TriMesh) -> Vec<u8> { stl_bytes(m) }

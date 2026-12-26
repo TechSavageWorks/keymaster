@@ -136,10 +136,11 @@ fn edge(s: &Surface, mask: &[bool], field: &[f64], crossed: Vec<usize>) -> Edge 
         // On the edge of the paint a corner is zero up to rounding.
         let sides = f.map(|x| if x.abs() < most * 1e-6 { 0.0 } else { x.signum() });
         let (inside, outside) = (sides.contains(&1.0), sides.contains(&-1.0));
-        if inside == outside {
-            if inside {
-                out.push((t, f.map(|x| (x / most) as f32)));
-            }
+        if inside && outside {
+            out.push((t, f.map(|x| (x / most) as f32)));
+        } else if !inside && !outside {
+            // Every corner lies on the seam, so it is as painted.
+            continue;
         } else if inside != mask[t] {
             out.push((t, [if inside { 1.0 } else { -1.0 }; 3]));
         } else {
@@ -185,7 +186,9 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
         if let Some(from) = from {
             crossed.iter_mut().for_each(|t| *t = from[*t] as usize);
         }
-        return Ok(Plan { surf: s.clone(), edge: edge(s, &own, &field, crossed), ..p });
+        // What only peels off a skin isn't cut, so the paint stays as it is.
+        let edge = if p.peel.is_none() { edge(s, &own, &field, crossed) } else { vec![] };
+        return Ok(Plan { surf: s.clone(), edge, ..p });
     }
     plan_on(s, spec, k).map(|p| p.0)
 }
