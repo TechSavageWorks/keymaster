@@ -49,6 +49,8 @@ pub struct Settings {
     pub wall: f64,
     /// Thinnest wall of a part that still prints.
     pub thinnest: f64,
+    /// How deep a part is let into the other where its edge would be sharp. Zero for never.
+    pub recess: f64,
     pub magnet_width: f64,
     pub magnet_height: f64,
     /// Put pegs on the other piece.
@@ -69,6 +71,7 @@ impl Default for Settings {
             taper: 10.0,
             wall: 1.2,
             thinnest: 0.8,
+            recess: 1.2,
             magnet_width: 6.0,
             magnet_height: 2.0,
             swap: false,
@@ -84,11 +87,13 @@ pub struct Material {
     pub smallest: f64,
     /// Thinnest wall of a part that still prints.
     pub thinnest: f64,
+    /// Depth of a recess that gives a sharp edge some thickness.
+    pub recess: f64,
 }
 
 /// Resin holds fine detail, so gaps and keys can be small. Good resin kits have shells of about
 /// half a millimeter and gaps of 0.1 to 0.12.
-pub const RESIN: Material = Material { gap: 0.1, wall: 1.0, smallest: 1.5, thinnest: 0.4 };
+pub const RESIN: Material = Material { gap: 0.1, wall: 1.0, smallest: 1.5, thinnest: 0.4, recess: 1.2 };
 /// The usual 0.4 mm nozzle.
 pub const FILAMENT: Material = Material::filament(0.4);
 
@@ -96,7 +101,7 @@ impl Material {
     /// Everything follows the nozzle, the width of one printed line: two lines are the least
     /// that prints as a wall, sockets get three, and pegs five so they don't snap between layers.
     pub const fn filament(nozzle: f64) -> Material {
-        Material { gap: 0.2, wall: nozzle * 3.0, smallest: nozzle * 5.0, thinnest: nozzle * 2.0 }
+        Material { gap: 0.2, wall: nozzle * 3.0, smallest: nozzle * 5.0, thinnest: nozzle * 2.0, recess: nozzle * 3.0 }
     }
 }
 
@@ -270,6 +275,10 @@ fn lengths(s: &Settings, width: f64) -> (f64, f64) {
     if s.kind == Kind::Magnet { (s.magnet_height, s.magnet_height) } else { (width * s.length_ratio, width * s.length_ratio.min(STUBBY)) }
 }
 
+/// Cosine of how far apart the keys between two parts may point: about five degrees, which the
+/// gap and the taper take up.
+const ALONG: f64 = 0.996;
+
 /// Finds places for keys on every cut face. `skin` is the solid before it was cut.
 pub fn place(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], s: &Settings) -> Vec<Joint> {
     if s.kind == Kind::None {
@@ -279,6 +288,7 @@ pub fn place(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], s: &Settings) -> Vec
     let mut all: Vec<Joint> = faces
         .par_iter()
         .enumerate()
+        .filter(|(_, f)| f.keys)
         .flat_map_iter(|(i, f)| place_on(&Room { skin, tree, face: f, tol }, i, s))
         .collect();
     // Where overlapping shells are cut at one spot, their faces lie over each other. One key
@@ -288,7 +298,13 @@ pub fn place(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], s: &Settings) -> Vec
     let mut kept: Vec<Joint> = Vec::new();
     for j in all {
         let r = |j: &Joint| reach(shape_of(s), j.width) + s.gap;
-        if !kept.iter().any(|k| k.face != j.face && spot(k).distance(spot(&j)) < r(k) + r(&j) + s.wall) {
+        let near = |k: &Joint| k.face != j.face && spot(k).distance(spot(&j)) < r(k) + r(&j) + s.wall;
+        // Two parts go together in one direction, so keys that point elsewhere would lock them out.
+        let across = |k: &Joint| {
+            let (f, g) = (&faces[k.face], &faces[j.face]);
+            s.kind != Kind::Magnet && [(f.a, f.b), (f.b, f.a)].contains(&(g.a, g.b)) && f.frame.n.dot(g.frame.n).abs() < ALONG
+        };
+        if !kept.iter().any(|k| near(k) || across(k)) {
             kept.push(j);
         }
     }
@@ -524,7 +540,7 @@ pub fn build(p: &Pieces, joints: &[Joint], s: &Settings) -> Built {
     let mut sub: Vec<Vec<TriMesh>> = vec![vec![]; n];
     let mut pins = Vec::new();
     let mut seams: Vec<Seam> =
-        p.faces.par_iter().map(|f| Seam { keys: vec![], bridge: solid::bridge(&f.skin, f.frame.n) }).collect();
+        p.faces.par_iter().map(|f| Seam { keys: vec![], bridge: f.fill.clone().unwrap_or_else(|| solid::bridge(&f.skin, f.frame.n)) }).collect();
     for j in joints.iter().filter(|j| j.problem.is_none()) {
         let f = &p.faces[j.face];
         match s.kind {

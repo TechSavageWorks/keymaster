@@ -289,31 +289,38 @@ fn stretch(loops: &[Vec<DVec3>], count: usize, t: &[[u32; 3]]) -> Vec<DVec3> {
     p.split_off(fixed)
 }
 
-/// Keeps a curved face inside the model, and leaves no edge thinner than about a third of a right
+/// Which piece a triangle of the model goes to: above zero, below zero, or zero for one that is
+/// cut, or when nobody knows.
+pub type Side<'a> = &'a (dyn Fn(usize) -> i8 + Sync);
+
+/// Keeps a curved face inside the model, and leaves no edge thinner than about half of a right
 /// angle on either side: the further from the seam, the deeper it lies. Where the face would come
-/// out of the surface or run along just under it, it hangs lower, like a shallow cup.
-pub fn hold_inside(f: &mut Filled, loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh) {
-    /// Depth for every step away from the seam: the sine of the thinnest edge.
-    const SLOPE: f64 = 0.5;
-    const ROUNDS: usize = 60;
+/// out of the surface or run along just under it, it hangs lower, like a shallow cup. With `side`
+/// it also stays between the surfaces of both pieces, round folds that reach deep into the model.
+pub fn hold_inside(f: &mut Filled, loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh, side: Side) {
+    /// Depth for every step away from the seam: near it, which is the sine of the thinnest edge,
+    /// and further in, where a steep face would only make a deep bowl.
+    const SLOPE: (f64, f64) = (0.8, 0.35);
+    /// How far the steep stretch goes, as a share of the way round the face.
+    const STEEP: f64 = 0.03;
+    const ROUNDS: usize = 25;
+    /// Rounds after a face got more corners.
+    const AGAIN: usize = 12;
+    const FINER: usize = 8;
+    /// Furthest a corner goes to get past a fold, as a share of the way round the face.
+    const FURTHEST: f64 = 0.12;
     if f.extra.is_empty() || f.rough {
         return;
     }
     let mut p: Vec<DVec3> = loops.iter().flatten().copied().collect();
     let fixed = p.len();
     p.extend(&f.extra);
-    let mut nb: Vec<Vec<u32>> = vec![Vec::new(); f.extra.len()];
-    for t in &f.t {
-        for k in (0..3).filter(|&k| t[k] as usize >= fixed) {
-            nb[t[k] as usize - fixed].extend([t[(k + 1) % 3], t[(k + 2) % 3]]);
-        }
-    }
     let rim: Vec<(DVec3, DVec3)> = loops.iter().flat_map(|l| (0..l.len()).map(|i| (l[i], l[(i + 1) % l.len()]))).collect();
     let far = m.bounds().size().length();
-    // How far a point has to move, and where to.
-    let push = |q: DVec3| -> DVec3 {
+    let whole = loops.iter().map(|l| (0..l.len()).map(|i| l[i].distance(l[(i + 1) % l.len()])).sum::<f64>()).fold(0.0, f64::max);
+    // How far a point has to move, and where to. `n` is the way the face looks there.
+    let push = |q: DVec3, n: DVec3, sided: bool| -> DVec3 {
         let Some(h) = tree.nearest(m, q) else { return DVec3::ZERO };
-        let out = tree.winding(m, q) == 0;
         let deep = h.p.distance(q);
         let from_rim = rim
             .iter()
@@ -323,7 +330,13 @@ pub fn hold_inside(f: &mut Filled, loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh
                 q.distance(a + d * t)
             })
             .fold(f64::INFINITY, f64::min);
-        let need = from_rim * SLOPE;
+        let steep = from_rim.min(whole * STEEP);
+        let need = steep * SLOPE.0 + (from_rim - steep) * SLOPE.1;
+        let t = if sided { between(q, n, need, whole * FURTHEST, m, tree, side) } else { None };
+        if let Some(t) = t.filter(|t| *t != 0.0) {
+            return n * t;
+        }
+        let out = tree.winding(m, q) == 0;
         if !out && deep >= need {
             return DVec3::ZERO;
         }
@@ -334,20 +347,157 @@ pub fn hold_inside(f: &mut Filled, loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh
         }
         inward * if out { deep + need } else { need - deep }
     };
-    let first: Vec<DVec3> = f.extra.par_iter().map(|q| push(*q)).collect();
-    if first.iter().all(|d| *d == DVec3::ZERO) {
-        return;
+    // The way the plain face looks, for all that comes later: a folded one has no say in it.
+    let mut n = vec![DVec3::ZERO; p.len()];
+    for t in &f.t {
+        let [a, b, c] = t.map(|k| p[k as usize]);
+        t.iter().for_each(|&k| n[k as usize] += (b - a).cross(c - a));
     }
-    for round in 0..ROUNDS {
-        for (i, nb) in nb.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
-            p[fixed + i] = nb.iter().map(|&k| p[k as usize]).sum::<DVec3>() / nb.len() as f64;
+    n.iter_mut().for_each(|n| *n = n.normalize_or_zero());
+    let pushes = |p: &[DVec3], n: &[DVec3], sided: bool| -> Vec<DVec3> { (fixed..p.len()).into_par_iter().map(|k| push(p[k], n[k], sided)).collect() };
+    let settle = |t: &[[u32; 3]], p: &mut [DVec3], n: &[DVec3], rounds: usize, sided: bool| {
+        let mut nb: Vec<Vec<u32>> = vec![Vec::new(); p.len() - fixed];
+        for t in t {
+            for k in (0..3).filter(|&k| t[k] as usize >= fixed) {
+                nb[t[k] as usize - fixed].extend([t[(k + 1) % 3], t[(k + 2) % 3]]);
+            }
         }
-        // Between two walls there may be no room for all of it, so it settles halfway.
-        let part = if round + 1 < ROUNDS { 0.7 } else { 0.5 };
-        let by: Vec<DVec3> = p[fixed..].par_iter().map(|q| push(*q) * part).collect();
-        by.into_iter().enumerate().for_each(|(i, d)| p[fixed + i] += d);
+        for round in 0..rounds {
+            for (i, nb) in nb.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
+                p[fixed + i] = nb.iter().map(|&k| p[k as usize]).sum::<DVec3>() / nb.len() as f64;
+            }
+            // Between two walls there may be no room for all of it, so it settles halfway.
+            let part = if round + 1 < rounds { 0.7 } else { 0.5 };
+            let by = pushes(p, n, sided);
+            by.into_iter().enumerate().for_each(|(i, d)| p[fixed + i] += d * part);
+        }
+    };
+    if pushes(&p, &n, true).iter().any(|d| *d != DVec3::ZERO) {
+        settle(&f.t, &mut p, &n, ROUNDS, true);
+    }
+    // Between corners that are all inside it can still span a fold, so it gets more of them there.
+    let mut left = coming_out(&f.t, &p, loops, m, tree).0;
+    // What that can't solve goes to the nearest surface instead.
+    let mut sided = true;
+    for _ in 0..FINER {
+        let (mut t, mut q) = (f.t.clone(), p.clone());
+        if left <= 0.0 || !split_open(&mut t, &mut q, &mut n, loops, m, tree) {
+            break;
+        }
+        settle(&t, &mut q, &n, AGAIN, sided);
+        let now = coming_out(&t, &q, loops, m, tree).0;
+        if now >= left * 0.9 {
+            n.truncate(p.len());
+            if !sided {
+                break;
+            }
+            sided = false;
+            continue;
+        }
+        (f.t, p, left) = (t, q, now);
     }
     f.extra = p.split_off(fixed);
+}
+
+/// How far along `n` a spot has to go to lie inside the model with the surface of one piece
+/// behind it and that of the other ahead. `None` when no such place is within `reach`.
+fn between(q: DVec3, n: DVec3, need: f64, reach: f64, m: &TriMesh, tree: &Bvh, side: Side) -> Option<f64> {
+    let mut hits: Vec<(f64, usize)> = tree.through(m, q, n);
+    hits.extend(tree.through(m, q, -n).into_iter().map(|h| (-h.0, h.1)));
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut depth, mut from) = (0, None);
+    let mut best: Option<f64> = None;
+    for (t, tri) in hits {
+        let was = depth;
+        depth += if m.cross(tri).dot(n) < 0.0 { 1 } else { -1 };
+        if was <= 0 && depth > 0 {
+            from = Some((t, tri));
+        } else if let (true, true, Some((low, below))) = (was > 0, depth <= 0, from) {
+            if side(below) < 0 || side(tri) > 0 {
+                continue;
+            }
+            let edge = need.min((t - low) / 3.0);
+            // Under a slanted surface the nearest spot is what counts, not the way straight up.
+            let to = if low <= 0.0 && t >= 0.0 { 0.0 } else { 0.0f64.clamp(low + edge, t - edge) };
+            if to.abs() <= reach && best.is_none_or(|b| to.abs() < b.abs()) {
+                best = Some(to);
+            }
+        }
+    }
+    best
+}
+
+/// Bits of a face that come out of the model by less are left alone, in millimeters.
+const SPAN: f64 = 0.02;
+
+type Edge = (u32, u32);
+
+/// The area of a face that comes out of the model, and the edges to split there, longest first.
+fn coming_out(tris: &[[u32; 3]], p: &[DVec3], loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh) -> (f64, Vec<Edge>) {
+    let fixed: usize = loops.iter().map(|l| l.len()).sum();
+    let out = |q: DVec3| tree.winding(m, q) <= 0 && tree.nearest(m, q).is_some_and(|h| h.p.distance(q) > SPAN);
+    let bad: Vec<(f64, Option<(f64, Edge)>)> = tris
+        .par_iter()
+        .filter_map(|t| {
+            let q = t.map(|k| p[k as usize]);
+            let mut sides: Vec<(f64, Edge)> = (0..3)
+                .map(|k| (q[k].distance(q[(k + 1) % 3]), (t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3]))))
+                .filter(|(_, (a, b))| *b as usize >= fixed || !follow(loops, *a, *b))
+                .collect();
+            sides.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let open = sides.iter().find(|s| out((p[s.1 .0 as usize] + p[s.1 .1 as usize]) / 2.0));
+            let area = (q[1] - q[0]).cross(q[2] - q[0]).length() / 2.0;
+            let split = open.or(sides.first()).copied().filter(|s| s.0 > SPAN * 5.0);
+            (open.is_some() || out(q.iter().sum::<DVec3>() / 3.0)).then_some((area, split))
+        })
+        .collect();
+    let mut split: Vec<(f64, Edge)> = bad.iter().filter_map(|b| b.1).collect();
+    split.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    split.dedup();
+    (bad.iter().map(|b| b.0).sum(), split.into_iter().map(|s| s.1).collect())
+}
+
+/// Gives a face more corners where it comes out of the model. False when there is nothing to do.
+fn split_open(
+    tris: &mut Vec<[u32; 3]>, p: &mut Vec<DVec3>, n: &mut Vec<DVec3>, loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh) -> bool {
+    let from = p.len();
+    for _ in 0..3 {
+        let split = coming_out(tris, p, loops, m, tree).1;
+        let mut at: HashMap<Edge, Vec<usize>> = HashMap::new();
+        for (i, t) in tris.iter().enumerate() {
+            (0..3).for_each(|k| at.entry((t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3]))).or_default().push(i));
+        }
+        let mut done = vec![false; tris.len()];
+        for (a, b) in split {
+            let both = &at[&(a, b)];
+            if both.len() != 2 || both.iter().any(|&t| done[t]) {
+                continue;
+            }
+            let new = p.len() as u32;
+            p.push((p[a as usize] + p[b as usize]) / 2.0);
+            n.push((n[a as usize] + n[b as usize]).normalize_or_zero());
+            for &i in both {
+                done[i] = true;
+                let t = tris[i];
+                tris[i] = t.map(|k| if k == a { new } else { k });
+                tris.push(t.map(|k| if k == b { new } else { k }));
+            }
+        }
+    }
+    p.len() > from
+}
+
+/// Whether two corners follow each other on one of the loops.
+fn follow(loops: &[Vec<DVec3>], a: u32, b: u32) -> bool {
+    let (mut from, a, b) = (0, a.min(b), a.max(b));
+    for l in loops {
+        let n = l.len() as u32;
+        if b < from + n {
+            return a >= from && (b - a == 1 || b - a == n - 1);
+        }
+        from += n;
+    }
+    false
 }
 
 /// Every loop edge must be used once, forward, and every other edge by two triangles.
