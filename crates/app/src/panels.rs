@@ -940,7 +940,7 @@ impl App {
             Dialog::None => return,
             Dialog::Help => {
                 let r = Modal::new(Id::unique("help")).frame(frame(&ctx)).show(&ctx, |ui| {
-                    ui.set_width(560.0);
+                    ui.set_width(800.0);
                     ui.label(bold("How it works").size(18.0));
                     for (n, t) in [
                         ("1", "Open a model. Holes and inside-out surfaces are repaired for you."),
@@ -956,29 +956,34 @@ impl App {
                     }
                     ui.add_space(6.0);
                     ui.label(bold("Mouse and keyboard").size(15.0));
-                    Grid::new("keys").num_columns(2).spacing(vec2(24.0, 5.0)).show(ui, |ui| {
-                        for (k, t) in [
-                            ("Drag, or right-drag", "Turn the view"),
-                            ("Middle-drag, or Shift + right-drag", "Move the view"),
-                            ("Wheel", "Zoom to the pointer"),
-                            ("F", "Show everything"),
-                            ("X", "See through the parts to the keys"),
-                            ("C", "Show a cross section"),
-                            ("T", "Mark walls too thin to print"),
-                            ("1 to 6", "Choose a cutting tool"),
-                            ("Enter", "Cut"),
-                            ("Ctrl+click, Ctrl+J", "Choose more parts, combine them"),
-                            ("[ and ]", "Smaller or bigger part, or brush"),
-                            ("Shift while painting", "Erase"),
-                            ("Shift+click with Part", "Add a part, or take it out"),
-                            ("+ and -", "Grow or shrink what is painted"),
-                            ("Esc", "Clear what is set up"),
-                            ("Ctrl+Z, Ctrl+Y", "Undo, redo"),
-                            ("Ctrl+O, Ctrl+S", "Open, export"),
-                            ("Delete", "Remove the chosen parts"),
-                        ] {
-                            ui.label(bold(k).size(13.0));
-                            ui.label(t);
+                    let keys = [
+                        ("Drag, or right-drag", "Turn the view"),
+                        ("Middle-drag, or Shift + right-drag", "Move the view"),
+                        ("Wheel", "Zoom to the pointer"),
+                        ("F", "Show everything"),
+                        ("X", "See through the parts to the keys"),
+                        ("C", "Show a cross section"),
+                        ("T", "Mark walls too thin to print"),
+                        ("Ctrl+Z, Ctrl+Y", "Undo, redo"),
+                        ("Ctrl+O, Ctrl+S", "Open, export"),
+                        ("1 to 6", "Choose a cutting tool"),
+                        ("Enter", "Cut"),
+                        ("Esc", "Clear what is set up"),
+                        ("[ and ]", "Smaller or bigger part, or brush"),
+                        ("Shift+click with Part", "Add a part, or take it out"),
+                        ("Shift while painting", "Erase"),
+                        ("+ and -", "Grow or shrink what is painted"),
+                        ("Ctrl+click, Ctrl+J", "Choose more parts, combine them"),
+                        ("Delete", "Remove the chosen parts"),
+                    ];
+                    // Two columns, so the window fits on a small screen.
+                    let (left, right) = keys.split_at(keys.len().div_ceil(2));
+                    Grid::new("keys").num_columns(4).spacing(vec2(18.0, 5.0)).show(ui, |ui| {
+                        for (n, l) in left.iter().enumerate() {
+                            for (k, t) in [Some(l), right.get(n)].into_iter().flatten() {
+                                ui.label(bold(*k).size(13.0));
+                                ui.label(*t);
+                            }
                             ui.end_row();
                         }
                     });

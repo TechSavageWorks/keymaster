@@ -1,6 +1,6 @@
 # Development handoff
 
-- **Version:** 2.4.0: `parts::feet` and `stands` find what stands on the model inside a crease; `Natural::first` picks what a click offers first; a drawn seam that is nearly flat gets a flat face on the model's own face (`parts::level`), and `Surface::seam_field` works with distances, so seams stay in creases; painting only a surface (`Plan::peel`) can't be cut. 2.3.0: the thinnest wall that prints (`Material::thinnest`), shown by Thin spots (`thin::thin`, `thinview.rs`) and checked for every planned cut (`thin::layer`); a nozzle size; keys up to 1.5 times as long as wide; joints that were closed loops are offered once something else is cut off (`Was::Loop`). 2.2.4: pieces keep the joints found on the model they were cut from (`Part::places`, `Natural::of_piece`; the `leftover` example checks it). 2.2.3: a clicked part stays in place until it is cut (`App::peek`), and keys are checked by their own outline, so slots fit narrow cuts. 2.2.2 keeps a waiting update from being deleted.
+- **Version:** 2.5.0: `Areas` divides the surface where it folds and Fill, Grow and Shrink use it; `gaps.rs` finds missed spots; all tools share one painted selection (`paint_shown`); `cap::hold_inside` keeps curved cut faces inside the model; `cut_painted` cuts every ring of a painted area. 2.4.0: `parts::feet` and `stands` find what stands on the model inside a crease; `Natural::first` picks what a click offers first; a drawn seam that is nearly flat gets a flat face on the model's own face (`parts::level`), and `Surface::seam_field` works with distances, so seams stay in creases; painting only a surface (`Plan::peel`) can't be cut. 2.3.0: the thinnest wall that prints (`Material::thinnest`), shown by Thin spots (`thin::thin`, `thinview.rs`) and checked for every planned cut (`thin::layer`); a nozzle size; keys up to 1.5 times as long as wide; joints that were closed loops are offered once something else is cut off (`Was::Loop`). 2.2.4: pieces keep the joints found on the model they were cut from (`Part::places`, `Natural::of_piece`; the `leftover` example checks it). 2.2.3: a clicked part stays in place until it is cut (`App::peek`), and keys are checked by their own outline, so slots fit narrow cuts. 2.2.2 keeps a waiting update from being deleted.
 - **Approved by the owner:** publishing each version once its checks pass, and using the web address as a download page.
 - **Settings:** `%APPDATA%\Keymaster` (eframe's storage). Updates: `%LOCALAPPDATA%\Keymaster\updates`.
 
@@ -11,17 +11,19 @@
 - Nothing has been test printed yet. The resin and filament numbers in `joints.rs` come from printer makers' guides and our own judgment.
 - On the owner's robot model the wrists (4.5 and 5.2 mm wide) get a key in resin. In filament they stay bare, since the smallest peg there needs more wall than they have.
 - The thickness limits agree with seven well-made models the owner sent: walls of 0.8 mm and up in two filament robots, about 0.45 mm in a resin figure, gaps of 0.10 to 0.12 mm around resin keys, and keys one to three times as long as wide.
+- Automatic cuts of 99 areas on eight public sculpts: all closed, 98 with a key. Three curved faces still come out of the model, by up to 0.8 mm. Key gaps measured on four of them: 0.15 to 0.21 mm where 0.15 was set, the most at corners.
+- `tests/select.rs`: areas, growing, gaps and painted cuts.
 - Geometry tests: planes, limbs, curved seams, every key kind and shape, repair, file formats, damaged files, 60 random cuts.
 - By script and mouse: all six tools on the sample dragon; plane cuts on the Stanford dragon (871,306 triangles), Stanford bunny and Utah teapot. Every part came out closed.
 - `checks.yml` runs the real `Keymaster.exe` through `scripts/ci/smoke.txt` on Windows for every pull request.
 
 See through draws only the nearest skin as glass, and the keys solid behind it. Section hides one side of a plane and fills the cut with the stencil buffer, so it works on any closed part without changing it. Each part remembers its keys (`Part::keys`) for both.
 
-Speed on 4 cores with a million-triangle ball: repair 2.6 s, cut 0.3 s, keys 4.6 s.
+Speed on 4 cores with a million-triangle ball: repair 2.6 s, cut 0.3 s, keys 4.6 s. Reading the folds takes 2.6 s for 500,000 triangles and 5.5 s for 1.7 million, once per part, when Fill is first used.
 
 ## Known limits
 
-- Small parts without a crease around their foot, such as an ear blended into a smooth sculpt, are only found when they have a neck. Wheels sunk into a boot are not found either; take those with Outline.
+- Small parts without a crease around their foot, such as an ear blended into a smooth sculpt, are only found when they have a neck. Wheels sunk into a boot are not found either; take those with Paint > Fill. The Part tool does not use `Areas` yet; that is planned next.
 - A joint is only offered when one cut takes something off. Feet and a shield that both touch the base close a loop, so the legs are offered after the base is cut off, not before.
 - Thin spots looks for two faces of a wall, so thin wires and sharp edges are not marked. On models made of many overlapping layers it only judges the outside.
 - The Part tool can miss joints without a narrow spot, such as thick hips and knees, and can offer a cut a person wouldn't, such as across a snout. The preview shows it first; **Right where I click** and **Plane** cover the rest.
