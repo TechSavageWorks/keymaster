@@ -39,14 +39,14 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 ### Cutting
 
-- **Part:** Keymaster finds where the model naturally comes apart, on smooth sculpts and blocky robots alike. Point to see the part in color, click to take it, and press **Smaller part** or **Bigger part** to go from hand to forearm to arm. **Right where I click** cuts straight across that spot instead.
+- **Part:** Keymaster finds where the model naturally comes apart, on smooth sculpts and blocky robots alike. Point to see the part in color, click to take it, and press **Smaller part** or **Bigger part** to go from hand to forearm to arm, or from an ear to the whole head. **Right where I click** cuts straight across that spot instead.
 - **Plane:** slide and tilt a flat cut with handles or exact numbers, through **Everything it crosses** or **One spot only**.
 - **Slice:** draw a line across the view, like a knife seen edge on.
 - **Paint:** brush the area to cut off, on the surface, right through the model, or filled up to the nearest creases.
-- **Outline:** click points around an area. The line can follow creases and folds.
+- **Outline:** click points around an area. The line can follow creases and folds, and around something that stands on a flat face the cut comes out flat and flush.
 - **Printer:** pick your printer or type its size, and get the fewest cuts that fit. Tiny tips stay on their neighbor where there is room.
 - **Made of many blocks? No problem:** a cut goes through every overlapping piece at that spot, and the rest stays with what it is attached to.
-- **No peeled-off skins:** when a painted patch is only a skin, Keymaster says so and offers the whole part.
+- **No peeled-off skins:** when only the surface is painted, Keymaster says so and offers the whole part instead.
 - **Put parts back together:** choose the parts that belong together and press **Combine into one**. The cut and its keys close again.
 - **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves the parts away from each other. Nothing is cut until you press **Cut**.
 - **See through:** turns the parts to glass so the keys inside them show, before and after the cut.

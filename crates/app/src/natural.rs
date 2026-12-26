@@ -110,7 +110,8 @@ impl App {
             self.preview();
             return self.say("That is the body everything else sits on. Click something that sticks out of it, or choose “Right where I click”.", true);
         }
-        self.natural.choice = Some((list, 0));
+        let first = self.found().map_or(0, |f| f.parts.first(&list));
+        self.natural.choice = Some((list, first));
         self.set_part();
     }
 
@@ -149,7 +150,9 @@ impl App {
             };
             let s = &self.current()?.surf;
             let h = s.pick(o, d)?;
-            self.found()?.parts.at(h.p, s.m.normal(h.tri)).first().copied()
+            let f = &self.found()?.parts;
+            let l = f.at(h.p, s.m.normal(h.tri));
+            l.get(f.first(&l)).copied()
         };
         self.natural.hover = on();
         self.show_tint(self.natural.hover);

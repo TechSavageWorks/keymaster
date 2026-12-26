@@ -102,49 +102,67 @@ pub struct Plan {
     pub joints: Vec<Joint>,
     pub settings: Settings,
     pub rings: Vec<Vec<DVec3>>,
-    /// Average thickness of a painted piece that is only a skin.
-    pub thin: Option<f64>,
+    /// Average thickness of a painted piece that is only the surface peeled off.
+    pub peel: Option<f64>,
     /// Thickness of a layer the cut leaves that is too thin to print.
     pub layer: Option<f64>,
 }
 
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
-    let (field, only, flat) = match spec {
-        Spec::Plane { o, n, only } => (cut::plane_field(&s.m, *o, *n), (!only.is_empty()).then(|| (*o, *n, only.clone())), true),
+    // A plane through one spot of a seam.
+    let through = |r: &cut::Ring, o: DVec3, n: DVec3| (cut::plane_field(&s.m, o, n), Some((o, n, vec![r.p[0]])));
+    let run = |field: Vec<f64>, only: Option<(DVec3, DVec3, Vec<DVec3>)>, flat: bool| {
+        let rings = cut::rings(&s.m, &s.nb, &field);
+        let chosen: Option<Vec<usize>> = match &only {
+            Some((o, n, p)) => Some(cut::rings_near(&s.m, &rings, *o, *n, p)),
+            None if !flat => Some(seams(&rings)),
+            None => None,
+        };
+        let reach = match (only, spec) {
+            (Some(_), _) => cut::Reach::Here,
+            (None, Spec::Painted { .. }) => cut::Reach::Painted,
+            _ => cut::Reach::Everywhere,
+        };
+        let shown: Vec<Vec<DVec3>> = match &chosen {
+            Some(c) => c.iter().map(|&i| rings[i].p.clone()).collect(),
+            None => rings.iter().map(|r| r.p.clone()).collect(),
+        };
+        cut::cut_shells(&s.m, &s.nb, s.shells(), &field, chosen.as_deref(), flat, reach).map(|p| (p, shown))
+    };
+    let done = match spec {
+        Spec::Plane { o, n, only } => run(cut::plane_field(&s.m, *o, *n), (!only.is_empty()).then(|| (*o, *n, only.clone())), true),
         Spec::Painted { mask, smooth, flat } => {
             let f = s.seam_field(mask, *smooth);
+            let rings = cut::rings(&s.m, &s.nb, &f);
             // Whole shells painted leave no seam to lay a plane through.
-            let r = if *flat { cut::rings(&s.m, &s.nb, &f) } else { vec![] };
-            if let Some(r) = r.first() {
-                // Lay a plane through the longest seam.
-                let c = r.p.iter().sum::<DVec3>() / r.p.len() as f64;
-                let n = -keymaster_core::cap::loop_normal(&r.p).normalize_or(DVec3::Z);
-                (cut::plane_field(&s.m, c, n), Some((c, n, vec![r.p[0]])), true)
-            } else {
-                (f, None, false)
+            match rings.first() {
+                Some(r) if *flat => {
+                    let c = r.p.iter().sum::<DVec3>() / r.p.len() as f64;
+                    let (f, only) = through(r, c, -keymaster_core::cap::loop_normal(&r.p).normalize_or(DVec3::Z));
+                    run(f, only, true)
+                }
+                // A seam that is all but flat gets a flat face, which fits and glues best.
+                Some(r) => {
+                    let level = (seams(&rings).len() == 1).then(|| keymaster_core::parts::level(s, &r.p)).flatten();
+                    let flat = level.and_then(|(o, n)| {
+                        let (f, only) = through(r, o, n);
+                        run(f, only, true).ok()
+                    });
+                    let long = |l: &[DVec3]| (0..l.len()).map(|i| l[i].distance(l[(i + 1) % l.len()])).sum::<f64>();
+                    let same = |p: &(Pieces, Vec<Vec<DVec3>>)| {
+                        let [a, b] = [p.1.iter().map(|l| long(l)).sum::<f64>(), long(&r.p)];
+                        p.0.parts.len() == 2 && a < b * 1.25 && a > b * 0.75
+                    };
+                    match flat.filter(same) {
+                        Some(p) => Ok(p),
+                        None => run(f, None, false),
+                    }
+                }
+                None => run(f, None, false),
             }
         }
     };
-    let rings = cut::rings(&s.m, &s.nb, &field);
-    let chosen: Option<Vec<usize>> = match &only {
-        Some((o, n, p)) => Some(cut::rings_near(&s.m, &rings, *o, *n, p)),
-        // Crumbs where the brush just missed a triangle aren't seams.
-        None if !flat => {
-            let long = rings.first().map_or(0.0, |r| r.length);
-            Some((0..rings.len()).filter(|&i| rings[i].length > long * 0.04).collect())
-        }
-        None => None,
-    };
-    let reach = match (only, spec) {
-        (Some(_), _) => cut::Reach::Here,
-        (None, Spec::Painted { .. }) => cut::Reach::Painted,
-        _ => cut::Reach::Everywhere,
-    };
-    let shown = match &chosen {
-        Some(c) => c.iter().map(|&i| rings[i].p.clone()).collect(),
-        None => rings.iter().map(|r| r.p.clone()).collect(),
-    };
-    let pieces = cut::cut_shells(&s.m, &s.nb, s.shells(), &field, chosen.as_deref(), flat, reach).map_err(|e| match (e, spec) {
+    let (pieces, rings) = done.map_err(|e| match (e, spec) {
         (cut::CutError::Misses, Spec::Painted { mask, .. }) if mask.contains(&true) => "This is only a flat patch of the surface, so there is nothing to cut off. Paint all the way round, or take the whole part.".into(),
         (cut::CutError::Misses, Spec::Painted { .. }) => "Paint the area you want to cut off.".into(),
         _ => e.to_string(),
@@ -153,13 +171,24 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
     if pieces.parts.iter().any(|p| p.volume() < total * 1e-7) {
         return Err("This is only a flat patch of the surface, so there is nothing to cut off. Paint all the way round, or take the whole part.".into());
     }
-    let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-    let thin = match spec {
-        Spec::Painted { .. } => pieces.parts.iter().filter_map(skin).reduce(f64::min),
+    // A wing painted all over is thin too, but it comes off at a small face.
+    let area = |m: &TriMesh| (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum::<f64>();
+    let cut: f64 = pieces.faces.iter().map(|f| area(&f.skin)).sum();
+    let peel = match spec {
+        Spec::Painted { .. } => pieces.parts.iter().filter(|m| cut > area(m) * 0.25).filter_map(skin).reduce(f64::min),
         _ => None,
     };
+    // Nobody wants keys on a skin.
+    let joints = if peel.is_some() { vec![] } else { joints::place(&s.m, &s.tree, &pieces.faces, k) };
     let layer = keymaster_core::thin::layer(&s.m, &s.tree, &pieces.faces, k.thinnest);
-    Ok(Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: shown, thin, layer })
+    Ok(Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings, peel, layer })
+}
+
+/// The seams among the lines round a painted area. Crumbs where the brush just missed a triangle
+/// aren't any.
+fn seams(rings: &[cut::Ring]) -> Vec<usize> {
+    let long = rings.first().map_or(0.0, |r| r.length);
+    (0..rings.len()).filter(|&i| rings[i].length > long * 0.04).collect()
 }
 
 /// How thick a piece is when it is only a skin peeled off the surface, not something with a
@@ -239,7 +268,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings) 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![], thin: None, layer: None };
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![], peel: None, layer: None };
                     let (got, w) = finish(&p, &pl);
                     warnings.extend(w);
                     next.extend(got);

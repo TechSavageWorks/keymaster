@@ -21,6 +21,9 @@ pub struct Surface {
     shells: OnceLock<Shells>,
 }
 
+/// Neighbors whose directions agree less than this meet in a crease.
+const CREASED: f64 = 0.88;
+
 impl Surface {
     pub fn new(m: TriMesh) -> Surface {
         let (nb, tree) = rayon::join(|| m.neighbors(), || Bvh::new(&m));
@@ -159,7 +162,7 @@ impl Surface {
                 let mut c = self.m.v[v as usize].distance(self.m.v[w as usize]);
                 if snap {
                     let n = self.nb[t as usize][k];
-                    if n != NONE && self.m.normal(t as usize).dot(self.m.normal(n as usize)) < 0.88 {
+                    if n != NONE && self.m.normal(t as usize).dot(self.m.normal(n as usize)) < CREASED {
                         c *= CREASE;
                     }
                 }
@@ -342,50 +345,102 @@ impl Surface {
         Some(sum)
     }
 
-    /// Turns a painted area into a value per vertex whose zero line is the seam.
-    /// More `rounds` give a smoother line.
+    /// Turns a painted area into a value per vertex whose zero line is the seam: how far a vertex
+    /// is from the edge of the area, negative outside. More `rounds` give a smoother line. Where
+    /// the edge runs along a crease it stays there.
     pub fn seam_field(&self, painted: &[bool], rounds: usize) -> Vec<f64> {
-        let mut f: Vec<f64> = (0..self.m.v.len() as u32)
-            .into_par_iter()
-            .map(|v| {
-                let r = self.around(v);
-                let on = r.iter().filter(|&&t| painted[t as usize]).count();
-                if r.is_empty() { -1.0 } else { 2.0 * on as f64 / r.len() as f64 - 1.0 }
-            })
-            .collect();
-        // Only the neighborhood of the seam changes.
-        let mut near = vec![false; f.len()];
-        let mut band: Vec<u32> =
-            (0..f.len() as u32).filter(|&v| f[v as usize].abs() < 1.0).collect();
-        band.iter().for_each(|&v| near[v as usize] = true);
-        let mut from = 0;
-        for _ in 0..rounds {
-            let end = band.len();
-            for i in from..end {
-                for &t in self.around(band[i]) {
-                    for k in self.m.t[t as usize] {
-                        if !std::mem::replace(&mut near[k as usize], true) {
-                            band.push(k);
-                        }
+        let m = &self.m;
+        let mut lines: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut creased: HashMap<u32, usize> = HashMap::new();
+        for t in (0..m.t.len()).filter(|&t| painted[t]) {
+            for k in 0..3 {
+                let o = self.nb[t][k];
+                if o != NONE && !painted[o as usize] {
+                    let (a, b) = (m.t[t][k], m.t[t][(k + 1) % 3]);
+                    lines.entry(a).or_default().push(b);
+                    lines.entry(b).or_default().push(a);
+                    if m.normal(t).dot(m.normal(o as usize)) < CREASED {
+                        [a, b].into_iter().for_each(|v| *creased.entry(v).or_default() += 1);
                     }
                 }
             }
+        }
+        let far = m.bounds().size().length();
+        let mut f: Vec<f64> = (0..m.v.len() as u32)
+            .into_par_iter()
+            .map(|v| if self.around(v).first().is_some_and(|&t| painted[t as usize]) { far } else { -far })
+            .collect();
+        // Only the neighborhood of the seam changes. Each vertex learns from its neighbors which
+        // stretch of the edge is nearest.
+        let mut near: HashMap<u32, (f64, [u32; 2])> = lines.iter().map(|(&v, l)| (v, (0.0, [v, l[0]]))).collect();
+        let mut band: Vec<u32> = lines.keys().copied().collect();
+        band.sort_unstable();
+        let mut from = 0;
+        for _ in 0..rounds + 2 {
+            let end = band.len();
+            let mut next: Vec<u32> = Vec::new();
+            for &v in &band[from..end] {
+                for &t in self.around(v) {
+                    next.extend(m.t[t as usize].into_iter().filter(|k| !near.contains_key(k)));
+                }
+            }
+            next.sort_unstable();
+            next.dedup();
+            let found: Vec<(u32, (f64, [u32; 2]))> = next
+                .par_iter()
+                .filter_map(|&v| {
+                    let p = m.v[v as usize];
+                    let ends = self.around(v).iter().flat_map(|&t| m.t[t as usize]).filter_map(|k| near.get(&k)).flat_map(|n| n.1);
+                    ends.flat_map(|a| lines[&a].iter().map(move |&b| [a, b]))
+                        .map(|e| {
+                            let [a, b] = e.map(|k| m.v[k as usize]);
+                            let t = ((p - a).dot(b - a) / a.distance_squared(b).max(1e-300)).clamp(0.0, 1.0);
+                            (p.distance(a.lerp(b, t)), e)
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|n| (v, n))
+                })
+                .collect();
+            near.extend(found);
+            band.extend(next);
             from = end;
         }
+        near.iter().for_each(|(&v, n)| f[v as usize] = if n.0 == 0.0 { 0.0 } else { n.0 * f[v as usize].signum() });
+        // A corner of the edge is smoothed too; a stretch along a crease is where it should be.
+        band.retain(|v| creased.get(v).is_none_or(|n| *n < 2));
+        // Weights that keep a straight line straight however the triangles lie.
+        let weights: Vec<Vec<(u32, f64)>> = band
+            .par_iter()
+            .map(|&v| {
+                let p = m.v[v as usize];
+                let mut w: Vec<(u32, f64)> = Vec::new();
+                for &t in self.around(v) {
+                    let c = m.t[t as usize];
+                    let k = c.iter().position(|&x| x == v).unwrap();
+                    let (a, b) = (c[(k + 1) % 3], c[(k + 2) % 3]);
+                    let (u, q) = (m.v[a as usize] - p, m.v[b as usize] - p);
+                    let half = (u.angle_between(q) / 2.0).tan().clamp(0.0, 1e3);
+                    for (x, l) in [(a, u.length()), (b, q.length())] {
+                        let part = if half.is_finite() && l > 1e-12 { half / l } else { 0.0 };
+                        match w.iter_mut().find(|y| y.0 == x) {
+                            Some(y) => y.1 += part,
+                            None => w.push((x, part)),
+                        }
+                    }
+                }
+                let all: f64 = w.iter().map(|x| x.1).sum();
+                w.iter_mut().for_each(|x| x.1 /= all.max(1e-300));
+                w.retain(|x| near.contains_key(&x.0));
+                w
+            })
+            .collect();
         for _ in 0..rounds.max(1) {
             let next: Vec<f64> = band
                 .par_iter()
-                .map(|&v| {
-                    let (mut s, mut n) = (0.0, 0.0);
-                    for &t in self.around(v) {
-                        for k in self.m.t[t as usize] {
-                            if k != v {
-                                s += f[k as usize];
-                                n += 1.0;
-                            }
-                        }
-                    }
-                    0.4 * f[v as usize] + 0.6 * s / n
+                .zip(&weights)
+                .map(|(&v, w)| {
+                    let own = f[v as usize];
+                    own + 0.6 * w.iter().map(|&(k, w)| (f[k as usize] - own) * w).sum::<f64>()
                 })
                 .collect();
             band.iter().zip(next).for_each(|(&v, x)| f[v as usize] = x);
@@ -393,15 +448,19 @@ impl Surface {
         f
     }
 
-    /// Splits triangles until none of the picked ones has an edge longer than `longest`.
+    /// Splits triangles until none has an edge longer than `longest` says for it.
     /// Returns `None` when nothing had to change. `painted` follows along.
-    pub fn refine(&self, pick: impl Fn(&TriMesh, usize) -> bool, longest: f64, painted: &mut Vec<bool>) -> Option<TriMesh> {
+    pub fn refine(&self, longest: impl Fn(&TriMesh, usize) -> f64, painted: &mut Vec<bool>) -> Option<TriMesh> {
         let mut m: Option<TriMesh> = None;
         for _ in 0..12 {
             let cur = m.as_ref().unwrap_or(&self.m);
             let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
             let mut v = Vec::new();
-            for i in (0..cur.t.len()).filter(|&i| pick(cur, i)) {
+            for i in 0..cur.t.len() {
+                let longest = longest(cur, i);
+                if longest == f64::INFINITY {
+                    continue;
+                }
                 let t = cur.t[i];
                 // Longest edge only, so triangles stay well shaped.
                 let k = (0..3)
