@@ -50,7 +50,9 @@ Many models are dozens of closed shells pushed into each other. A flat cut at on
 
 `picks::Picks` is what the Part tool offers. It lists the joints of `Natural`, cut flat, and the areas of `Areas`, cut round their fold, small to large. An area brings what hangs on it (`with_ends`) and the shells it touches, and where both say the same the better cut stands. Behind a faint fold a click takes the joint round it first, so a face brings its head. A change there needs the click pictures on many models, by eye, and a real cut of what is new.
 
-`areas::Areas` divides the surface into small patches with borders in the folds, then joins them, least firm border first, into a tree. `divide(level)` picks the areas for Fill. A leftover takes its areas over (`came_from`), so a cut changes nothing about the other parts. Judge a change there by eye, on sculpted and blocky models. `cut_painted` cuts every ring of the painted area, leaving crumbs with their neighbor, and `cap::hold_inside` keeps the curved face inside the model, between the surfaces of both pieces.
+`areas::Areas` divides the surface into small patches with borders in the folds, then joins them, least firm border first, into a tree. `divide(level)` picks the areas for Fill. A leftover takes its areas over (`came_from`), so a cut changes nothing about the other parts. Judge a change there by eye, on sculpted and blocky models. `cut_painted` cuts every ring of the painted area, leaving crumbs with their neighbor, and `cap::hold_inside` keeps the curved face inside the model, between the surfaces of both pieces. `cap::fitted` prefers the plainest face that fits.
+
+What is painted, the yellow line and the real cut must agree (owner's rule, 2026-12-26). `Plan::edge` says where the cut leaves the paint, and the view paints that.
 
 `recess` and `seat` work on finished `Pieces`, before the keys are placed. `recess` puts a wall and a new floor in both parts, `CutFace::fill` closes the room between them again, and keys start from the floor. Keys between the same two parts all point one way, or the parts can't go together.
 
