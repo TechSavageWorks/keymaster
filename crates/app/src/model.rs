@@ -142,6 +142,13 @@ fn dabbed(p: &Pieces) -> bool {
 }
 
 fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
+    if let Spec::Painted { mask, smooth, flat, shift } = spec {
+        let mut mask = mask.to_vec();
+        if let Some(finer) = s.held(&mut mask) {
+            let spec = Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
+            return plan_all(&Arc::new(finer), &spec, k).map(|p| Plan { surf: s.clone(), ..p });
+        }
+    }
     // A plane through one spot of a seam.
     let through = |r: &cut::Ring, o: DVec3, n: DVec3| (cut::plane_field(&s.m, o, n), Some((o, n, vec![r.p[0]])));
     let run = |field: Vec<f64>, only: Option<(DVec3, DVec3, Vec<DVec3>)>, flat: bool| {
@@ -173,7 +180,7 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
                 }
                 // A seam that is all but flat gets a flat face, which fits and glues best.
                 Some(r) => {
-                    let level = (seams(&rings).len() == 1).then(|| keymaster_core::parts::level(s, &r.p)).flatten();
+                    let level = (seams(&rings).len() == 1).then(|| keymaster_core::parts::level(s, &r.p, mask)).flatten();
                     let flat = level.and_then(|(o, n)| {
                         let (f, only) = through(r, o, n);
                         run(f, only, true).ok()
@@ -206,7 +213,7 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
     let area = |m: &TriMesh| (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum::<f64>();
     let cut: f64 = pieces.faces.iter().map(|f| area(&f.skin)).sum();
     let peel = match spec {
-        Spec::Painted { .. } => pieces.parts.iter().filter(|m| cut > area(m) * 0.25).filter_map(skin).reduce(f64::min),
+        Spec::Painted { .. } => pieces.parts.iter().filter(|m| cut > area(m) * 0.33).filter_map(skin).reduce(f64::min),
         _ => None,
     };
     let layer = keymaster_core::thin::layer(&s.m, &s.tree, &pieces.faces, k.thinnest);
@@ -255,6 +262,7 @@ pub fn finish(from: &Part, plan: &Plan) -> (Vec<Part>, Vec<String>) {
             p.spread = from.spread + plan_spread(&plan.pieces, i);
             p.seams = seams.clone();
             p.places = places.clone();
+            p.surf.came_from(&from.surf);
             p
         })
         .collect();
@@ -671,5 +679,43 @@ mod tests {
         let p = plan(&s, &paint(&|c| c.z > 25.0), &Settings::default()).unwrap();
         assert!(!p.stray && p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
         assert!(plan(&s, &paint(&|_| false), &Settings::default()).is_err());
+    }
+
+    /// A strip of large triangles has all its corners on the edge of the paint. It goes where it is
+    /// painted all the same, at every smoothness, and so does a strip left bare.
+    #[test]
+    fn a_narrow_strip_of_large_triangles_follows_the_paint() {
+        // A square column with a belt 4 mm high round its middle, two triangles to a side.
+        let mut m = TriMesh::default();
+        let z = [0.0, 20.0, 24.0, 60.0];
+        for z in z {
+            m.v.extend([(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)].map(|(x, y)| DVec3::new(x, y, z)));
+        }
+        for l in 0..3u32 {
+            for k in 0..4u32 {
+                let (a, b) = (l * 4 + k, l * 4 + (k + 1) % 4);
+                m.t.extend([[a, b, b + 4], [a, b + 4, a + 4]]);
+            }
+        }
+        m.t.extend([[0, 2, 1], [0, 3, 2], [12, 13, 14], [12, 14, 15]]);
+        assert!(m.health().closed() && m.volume() > 0.0);
+        let s = Arc::new(Surface::new(m));
+        let front = |c: DVec3| c.y < 0.01 && c.z > 20.0 && c.z < 24.0;
+        for (smooth, above) in [(1, false), (14, false), (29, false), (60, false), (1, true), (14, true), (29, true), (60, true)] {
+            // Everything below the belt and its front, or everything above it but its front.
+            let on = |c: DVec3| if above { c.z > 20.0 && !front(c) } else { c.z < 20.0 || front(c) };
+            let mask: Vec<bool> = (0..s.m.t.len()).map(|t| on(s.m.centroid(t))).collect();
+            let p = plan(&s, &Spec::Painted { mask: Arc::new(mask), smooth, flat: false, shift: 0.0 }, &Settings { recess: 0.0, ..Default::default() }).unwrap();
+            assert_eq!(p.pieces.parts.len(), 2);
+            assert!(p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
+            assert!((p.pieces.parts.iter().map(|m| m.volume()).sum::<f64>() - s.m.volume()).abs() < 1e-3);
+            // Just under the surface in the middle of the front and of the sides of the belt.
+            for q in [DVec3::new(10.0, 0.01, 22.0), DVec3::new(10.0, 19.99, 22.5), DVec3::new(0.01, 12.0, 22.5)] {
+                let holds = |i: usize| keymaster_core::bvh::Bvh::new(&p.pieces.parts[i]).winding(&p.pieces.parts[i], q) != 0;
+                let i = (0..2).find(|&i| holds(i)).expect("in one of them");
+                let painted = if q.y < 1.0 { !above } else { above };
+                assert_eq!(p.pieces.positive[i], painted, "smooth {smooth} above {above} at {q}");
+            }
+        }
     }
 }

@@ -1059,11 +1059,48 @@ impl Line {
 }
 
 /// The plane of a drawn seam that is nearly flat, moved onto the face right beside it if there is
-/// one. An ear drawn round by hand then comes off flush with the helmet, without a rim.
-pub fn level(s: &Surface, ring: &[DVec3]) -> Option<(DVec3, DVec3)> {
+/// one. An ear drawn round by hand then comes off flush with the helmet, without a rim. The
+/// painted area lies in front of the plane. None where a flat face would give away something
+/// that is painted, or take something that isn't.
+pub fn level(s: &Surface, ring: &[DVec3], painted: &[bool]) -> Option<(DVec3, DVec3)> {
+    /// How much surface may change sides, against what is painted, and how far from the plane it
+    /// may lie, against the width of the face.
+    const MUCH: f64 = 0.06;
+    const FAR: f64 = 0.07;
     let l = Line::new((0..ring.len()).map(|i| [ring[i], ring[(i + 1) % ring.len()]])).filter(|l| l.off < l.width * 0.06)?;
     let flat = |at: DVec3| flush(s, at, l.n, l.width * l.width, l.width * 0.1, 0.0);
-    Some(flat(l.mid).unwrap_or((l.mid, l.n)))
+    let (o, n) = flat(l.mid).unwrap_or((l.mid, l.n));
+    let (much, far, n) = beside(s, painted, (o, n));
+    (much < MUCH && far < l.width * FAR).then_some((o, n))
+}
+
+/// How much surface a plane at the edge of a painted area puts on the wrong side, against what is
+/// painted, how far from the plane that lies, and the plane turned so that the paint is in front.
+fn beside(s: &Surface, painted: &[bool], (o, n): (DVec3, DVec3)) -> (f64, f64, DVec3) {
+    let m = &s.m;
+    let area = |t: usize| m.cross(t).length() / 2.0;
+    let edge: Vec<usize> = (0..m.t.len()).filter(|&t| painted[t] && s.nb[t].iter().any(|&o| o != NOTHING && !painted[o as usize])).collect();
+    let own: f64 = (0..m.t.len()).filter(|&t| painted[t]).map(area).sum();
+    // What lies between the edge and the plane hangs together with the edge.
+    let wrong = |n: DVec3| {
+        let off = |t: usize| ((m.centroid(t) - o).dot(n) > 0.0) != painted[t];
+        let mut seen = std::collections::HashSet::new();
+        let (mut sum, mut far) = (0.0, 0.0f64);
+        let mut stack: Vec<usize> = edge.iter().copied().chain(edge.iter().flat_map(|&t| s.nb[t]).filter(|&o| o != NOTHING).map(|o| o as usize)).collect();
+        while let Some(t) = stack.pop() {
+            if off(t) && seen.insert(t) {
+                sum += area(t);
+                far = far.max((m.centroid(t) - o).dot(n).abs());
+                if sum > own {
+                    break;
+                }
+                stack.extend(s.nb[t].iter().filter(|&&o| o != NOTHING).map(|&o| o as usize));
+            }
+        }
+        (sum / own.max(1e-12), far)
+    };
+    let (a, b) = (wrong(n), wrong(-n));
+    if a.0 <= b.0 { (a.0, a.1, n) } else { (b.0, b.1, -n) }
 }
 
 /// Where something stands on the model with a crease all the way around its foot, such as an ear on

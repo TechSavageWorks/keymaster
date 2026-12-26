@@ -2,8 +2,10 @@
 
 use crate::app::{App, Taken, Tool};
 use crate::model::{guarded, Done};
+use crate::render::GpuMesh;
 use eframe::egui::{Pos2, Rect};
 use keymaster_core::glam::DVec3;
+use keymaster_core::mesh::TriMesh;
 use keymaster_core::parts::{Natural, Neck};
 use keymaster_core::picks::Picks;
 use keymaster_core::select::Surface;
@@ -51,6 +53,8 @@ pub struct Parts {
     pub hover: Option<usize>,
     /// Surface and part tinted on the graphics card.
     tint: Option<(usize, usize)>,
+    /// The same part by itself, to show it on top of a planned cut.
+    pub over: Option<GpuMesh>,
 }
 
 impl App {
@@ -224,10 +228,14 @@ impl App {
         self.show_tint(self.natural.hover);
     }
 
+    /// Whether the part under the pointer is the one being cut off already.
+    pub fn pointed_is_taken(&self) -> bool {
+        self.natural.hover.is_some() && self.natural.hover == self.natural.choice.as_ref().map(|(l, i)| l[*i])
+    }
+
     /// Rings round the part under the pointer, unless that one is already being cut.
     pub fn pointed_rings(&self) -> &[Vec<DVec3>] {
-        let taken = self.natural.choice.as_ref().map(|(l, i)| l[*i]);
-        match (self.found(), self.natural.hover.filter(|h| Some(*h) != taken)) {
+        match (self.found(), self.natural.hover.filter(|_| !self.pointed_is_taken())) {
             (Some(f), Some(h)) => f.joint(h).map_or(&[], |k| &k.rings),
             _ => &[],
         }
@@ -245,6 +253,7 @@ impl App {
         if self.natural.tint == want {
             return;
         }
+        self.natural.over = None;
         if let Some((k, _)) = self.natural.tint.take() {
             if Some(k) != want.map(|w| w.0) {
                 let n = self.parts.iter().find(|p| Arc::as_ptr(&p.surf) as usize == k).map(|p| p.mesh().t.len());
@@ -258,9 +267,19 @@ impl App {
         }
         if let (Some((k, i)), Some(f), Some(p)) = (want, self.found(), self.current()) {
             let on = f.mask(&p.surf, i);
+            let m = &p.surf.m;
+            // Triangles at the joint are colored up to it, all others whole: an arm hangs lower than
+            // the waist and still comes off with the chest.
+            let crossed = f.joint(i).map_or(vec![], |j| crossed(m, &on, j));
             if let Some(g) = self.gpu.get(&k) {
-                self.render.paint_all(g, &on, &[], &[]);
+                self.render.paint_part(g, &on, &crossed);
             }
+            let own: Vec<usize> = (0..on.len()).filter(|&t| on[t]).collect();
+            let part = TriMesh::from_shared(&m.v, own.iter().map(|&t| m.t[t]).collect());
+            let g = self.render.upload(&part, None);
+            let there: Vec<usize> = crossed.iter().filter_map(|t| own.binary_search(t).ok()).collect();
+            self.render.paint_part(&g, &vec![true; part.t.len()], &there);
+            self.natural.over = Some(g);
             self.natural.tint = want;
         }
     }
@@ -308,4 +327,27 @@ impl App {
         self.use_tool(Tool::Part);
         self.take_part(at + n * 1e-3, -n);
     }
+}
+
+/// The triangles of a part that the cut at its joint goes through, in order.
+fn crossed(m: &TriMesh, on: &[bool], j: &Neck) -> Vec<usize> {
+    let ends: Vec<[DVec3; 2]> = j.rings.iter().flat_map(|r| (0..r.len()).map(|i| [r[i], r[(i + 1) % r.len()]])).collect();
+    let near = m.bounds().size().max_element() * 1e-4;
+    let above = |p: DVec3| (p - j.at()).dot(j.n);
+    (0..on.len())
+        .filter(|&t| {
+            let c = m.tri(t);
+            let h = c.map(above);
+            if !on[t] || h.iter().all(|h| *h >= 0.0) || h.iter().all(|h| *h < 0.0) {
+                return false;
+            }
+            // Where the plane goes through the triangle, a ring of this joint does too.
+            let cut: Vec<DVec3> = (0..3).filter(|&k| (h[k] < 0.0) != (h[(k + 1) % 3] < 0.0)).map(|k| c[k].lerp(c[(k + 1) % 3], h[k] / (h[k] - h[(k + 1) % 3]))).collect();
+            let mid = cut.iter().sum::<DVec3>() / cut.len().max(1) as f64;
+            ends.iter().any(|[a, b]| {
+                let by = ((mid - *a).dot(*b - *a) / a.distance_squared(*b).max(1e-300)).clamp(0.0, 1.0);
+                mid.distance(a.lerp(*b, by)) < near
+            })
+        })
+        .collect()
 }

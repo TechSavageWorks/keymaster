@@ -36,7 +36,13 @@ struct FrameData {
     view: [f32; 4],
     cut: [f32; 4],
     mid: [f32; 4],
+    aim: [f32; 4],
+    warn: [f32; 4],
+    lasso: [[f32; 4]; LASSO / 2],
 }
+
+/// Most corners of a frame being drawn that the graphics card is told about.
+pub const LASSO: usize = 128;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -46,6 +52,7 @@ struct ItemData {
     paint: [f32; 4],
     look: [f32; 4],
     until: [f32; 4],
+    act: [f32; 4],
 }
 
 #[repr(C)]
@@ -86,13 +93,24 @@ pub struct Item<'a> {
     pub mesh: &'a GpuMesh,
     pub offset: DVec3,
     pub color: [f32; 4],
-    /// Color of painted triangles; also the highlight color.
+    /// Color of painted triangles.
     pub paint: [f32; 4],
     /// How strongly the whole mesh takes the highlight color, 0 to 1.
     pub glow: f32,
     pub kind: ItemKind,
-    /// Color painted triangles only up to this plane: its normal, toward the color, and distance.
+    /// Color the triangles a part is cut at only up to this plane: its normal, toward the color, and
+    /// distance. With no normal, painted triangles aren't colored at all.
     pub until: Option<(DVec3, f64)>,
+    pub act: Act,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Act {
+    Still,
+    /// The frame being drawn picks from it.
+    Framed,
+    /// Drawn over something else, and only where it is painted.
+    Over,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -117,6 +135,10 @@ pub struct View {
     pub cut: Option<(DVec3, f64)>,
     /// Middle and half size of everything shown.
     pub mid: (DVec3, f64),
+    /// Colors of what is pointed at, to paint and to erase, and whether it is erasing.
+    pub aim: ([[f32; 4]; 2], bool),
+    /// Corners of the frame being drawn, in pixels.
+    pub lasso: Vec<[f32; 2]>,
 }
 
 struct Target {
@@ -325,10 +347,16 @@ impl Renderer {
     /// Colors all triangles.
     pub fn paint_all(&self, g: &GpuMesh, on: &[bool], marked: &[usize], over: &[usize]) {
         let mut data: Vec<f32> = on.iter().flat_map(|&o| [o as u8 as f32; 3]).collect();
-        // Under the pointer: lighter than paint, or paint about to change.
-        over.iter().for_each(|&t| data[t * 3..t * 3 + 3].fill(if on[t] { 0.75 } else { 0.4 }));
         // Told apart in the shader.
         marked.iter().for_each(|&t| data[t * 3..t * 3 + 3].fill(2.0));
+        over.iter().for_each(|&t| data[t * 3..t * 3 + 3].fill(if on[t] { 4.0 } else { 3.0 }));
+        self.rs.queue.write_buffer(&g.paint, 0, bytemuck::cast_slice(&data));
+    }
+
+    /// Colors a part: all of its triangles whole, but those it is cut at only up to the plane.
+    pub fn paint_part(&self, g: &GpuMesh, on: &[bool], cut: &[usize]) {
+        let mut data: Vec<f32> = on.iter().flat_map(|&o| [o as u8 as f32; 3]).collect();
+        cut.iter().for_each(|&t| data[t * 3..t * 3 + 3].fill(5.0));
         self.rs.queue.write_buffer(&g.paint, 0, bytemuck::cast_slice(&data));
     }
 
@@ -380,7 +408,18 @@ impl Renderer {
         self.resize([v.size[0].max(1), v.size[1].max(1)]);
         let (d, q) = (&self.rs.device, &self.rs.queue);
         let ext = |p: DVec3| [p.x as f32, p.y as f32, p.z as f32, 0.0];
+        let mut lasso = [[0.0; 4]; LASSO / 2];
+        let corners = v.lasso.len().min(LASSO);
+        for k in 0..corners {
+            // Evenly spread where there are too many.
+            let p = v.lasso[k * v.lasso.len() / corners];
+            lasso[k / 2][k % 2 * 2..k % 2 * 2 + 2].copy_from_slice(&p);
+        }
+        let with = |c: [f32; 4], w: f32| [c[0], c[1], c[2], w];
         q.write_buffer(&self.frame, 0, bytemuck::bytes_of(&FrameData {
+            aim: with(v.aim.0[0], v.aim.1 as u8 as f32),
+            warn: with(v.aim.0[1], corners as f32),
+            lasso,
             clip: v.clip.as_mat4().to_cols_array(),
             eye: ext(v.eye),
             right: ext(v.right),
@@ -390,12 +429,13 @@ impl Renderer {
             mid: [v.mid.0.x as f32, v.mid.0.y as f32, v.mid.0.z as f32, v.mid.1 as f32],
         }));
         let mut raw = vec![0u8; self.stride as usize * (items.len() + 1)];
-        let data = std::iter::once(ItemData { move_by: [0.0; 4], color: v.sky[0], paint: v.sky[1], look: [0.0; 4], until: [0.0; 4] })
+        let data = std::iter::once(ItemData { move_by: [0.0; 4], color: v.sky[0], paint: v.sky[1], look: [0.0; 4], until: [0.0; 4], act: [0.0; 4] })
             .chain(items.iter().map(|i| ItemData {
                 move_by: ext(i.offset),
                 color: i.color,
                 paint: i.paint,
                 until: i.until.map_or([0.0, 0.0, 0.0, -1.0], |(n, d)| [n.x as f32, n.y as f32, n.z as f32, d as f32]),
+                act: [(i.act == Act::Framed) as u8 as f32, (i.act == Act::Over) as u8 as f32, 0.0, 0.0],
                 look: match i.kind {
                     ItemKind::Part => [i.glow, 0.0, 1.0, 1.0 - v.sky[0][1]],
                     // A key shares its skin with the part it belongs to; this puts it in front.

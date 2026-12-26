@@ -16,6 +16,8 @@ pub struct Palette {
     pub soft: Color32,
     pub good: Color32,
     pub bad: Color32,
+    /// Taking paint away.
+    pub erase: Color32,
     pub sky: [Color32; 2],
     pub grid: Color32,
 }
@@ -33,6 +35,7 @@ const DARK: Palette = Palette {
     soft: Color32::from_rgb(66, 55, 28),
     good: Color32::from_rgb(94, 205, 140),
     bad: Color32::from_rgb(255, 130, 116),
+    erase: Color32::from_rgb(255, 92, 122),
     sky: [Color32::from_rgb(52, 58, 69), Color32::from_rgb(24, 26, 32)],
     grid: Color32::from_rgb(92, 100, 116),
 };
@@ -50,6 +53,7 @@ const LIGHT: Palette = Palette {
     soft: Color32::from_rgb(253, 236, 194),
     good: Color32::from_rgb(20, 122, 66),
     bad: Color32::from_rgb(190, 48, 34),
+    erase: Color32::from_rgb(222, 40, 84),
     sky: [Color32::from_rgb(226, 231, 239), Color32::from_rgb(190, 197, 209)],
     grid: Color32::from_rgb(140, 148, 164),
 };
@@ -152,6 +156,11 @@ pub fn heading(ui: &mut Ui, t: &str) {
 
 /// One-of-a-few choice as joined buttons filling the row.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, options: &[(T, &str)]) -> bool {
+    segmented_in(ui, id, value, options, of(ui).accent)
+}
+
+/// The same, with another color round the choice that is on.
+pub fn segmented_in<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, options: &[(T, &str)], col: Color32) -> bool {
     let p = of(ui);
     let mut changed = false;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
@@ -163,8 +172,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, opti
         let on = *value == *v;
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *label));
         if on {
-            ui.painter().rect_filled(r, 6.0, p.soft);
-            ui.painter().rect_stroke(r, 6.0, Stroke::new(1.0, p.accent), StrokeKind::Inside);
+            ui.painter().rect_filled(r, 6.0, p.panel.lerp_to_gamma(col, 0.22));
+            ui.painter().rect_stroke(r, 6.0, Stroke::new(1.0, col), StrokeKind::Inside);
         } else if resp.hovered() {
             ui.painter().rect_filled(r, 6.0, p.hover);
         }

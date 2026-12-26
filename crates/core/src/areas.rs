@@ -6,8 +6,9 @@
 //! the folds, and everything is measured between those. The same numbers then work for a robot
 //! made of boxes and for a scanned figure.
 
-use crate::mesh::NONE;
+use crate::mesh::{TriMesh, NONE};
 use crate::select::Surface;
+use crate::shells::tolerance;
 use glam::DVec3;
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -36,12 +37,16 @@ const LARGEST: f64 = 0.6;
 pub struct Areas {
     /// The patch each triangle is in.
     pub patch: Vec<u32>,
+    /// How many patches there are. On a piece some may have no triangles left.
+    count: u32,
     /// Patches first, then everything they were joined into. What an area is part of comes later
     /// in the list than the area.
     nodes: Arc<Vec<Node>>,
     /// Where patches meet.
     borders: Vec<(u32, u32, Border)>,
+    /// How much surface there is, and how much there was when the folds were read.
     all: f64,
+    read: f64,
 }
 
 #[derive(Clone)]
@@ -211,7 +216,7 @@ impl Areas {
             }
             next.push(both);
         }
-        Areas { patch, nodes: Arc::new(nodes), borders, all }
+        Areas { patch, count: starts.len() as u32, nodes: Arc::new(nodes), borders, all, read: all }
     }
 
     /// Whether both were read from the same surface, however its triangles were divided since.
@@ -221,14 +226,14 @@ impl Areas {
 
     /// How much surface every patch has.
     pub fn sizes(&self, s: &Surface) -> Vec<f64> {
-        let mut out = vec![0.0; self.patch.iter().max().map_or(0, |p| *p as usize + 1)];
+        let mut out = vec![0.0; self.count as usize];
         self.patch.iter().enumerate().for_each(|(t, p)| out[*p as usize] += s.m.cross(t).length() / 2.0);
         out
     }
 
     /// The patches next to every patch.
     pub fn beside_each(&self) -> Vec<Vec<u32>> {
-        let mut out = vec![Vec::new(); self.patch.iter().max().map_or(0, |p| *p as usize + 1)];
+        let mut out = vec![Vec::new(); self.count as usize];
         for (a, b, _) in &self.borders {
             out[*a as usize].push(*b);
             out[*b as usize].push(*a);
@@ -245,7 +250,91 @@ impl Areas {
 
     /// The same areas on a surface with other triangles.
     pub fn on(&self, patch: Vec<u32>) -> Areas {
-        Areas { patch, nodes: self.nodes.clone(), borders: self.borders.clone(), all: self.all }
+        Areas { patch, count: self.count, nodes: self.nodes.clone(), borders: self.borders.clone(), all: self.all, read: self.read }
+    }
+
+    /// The same areas on a piece of the surface, so that cutting one part off changes nothing about
+    /// the others. The faces of the cut become areas of their own. Returns `None` for a piece so
+    /// small that its folds are worth reading again, more finely.
+    pub fn on_piece(&self, from: &Surface, s: &Surface) -> Option<Areas> {
+        /// Share of the surface that was read the first time.
+        const LEFT: f64 = 0.4;
+        let area: Vec<f64> = (0..s.m.t.len()).into_par_iter().map(|t| s.m.cross(t).length() / 2.0).collect();
+        let all: f64 = area.iter().sum();
+        if all < self.read * LEFT {
+            return None;
+        }
+        // Most triangles are still the same.
+        let key = |m: &TriMesh, t: usize| {
+            let v = m.tri(t).map(|p| (p + 0.0).to_array().map(f64::to_bits));
+            let k = (0..3).min_by_key(|&k| v[k]).unwrap_or(0);
+            [v[k], v[(k + 1) % 3], v[(k + 2) % 3]]
+        };
+        let was: HashMap<_, u32> = (0..from.m.t.len()).map(|t| (key(&from.m, t), self.patch[t])).collect();
+        let near = tolerance(&from.m.bounds());
+        let mut patch: Vec<u32> = (0..s.m.t.len())
+            .into_par_iter()
+            .map(|t| {
+                was.get(&key(&s.m, t)).copied().unwrap_or_else(|| {
+                    let c = s.m.centroid(t);
+                    let on = from.tree.nearest(&from.m, c).filter(|h| h.p.distance(c) < near && from.m.normal(h.tri).dot(s.m.normal(t)) > 0.9);
+                    on.map_or(NONE, |h| self.patch[h.tri])
+                })
+            })
+            .collect();
+        // Areas joined from patches come after the patches, so those make room for the new ones.
+        let old = self.count;
+        let mut count = old;
+        for t in 0..patch.len() {
+            if patch[t] != NONE {
+                continue;
+            }
+            patch[t] = count;
+            let mut left = vec![t];
+            while let Some(t) = left.pop() {
+                for &o in s.nb[t].iter().filter(|o| **o != NONE) {
+                    if patch[o as usize] == NONE {
+                        patch[o as usize] = count;
+                        left.push(o as usize);
+                    }
+                }
+            }
+            count += 1;
+        }
+        let new = count - old;
+        let mut nodes: Vec<Node> = self.nodes[..old as usize].to_vec();
+        nodes.resize(count as usize, Node { up: NONE, area: 0.0, held: 0.0 });
+        nodes.extend_from_slice(&self.nodes[old as usize..]);
+        for n in &mut nodes {
+            n.area = 0.0;
+            n.up = if n.up == NONE || n.up < old { n.up } else { n.up + new };
+        }
+        patch.iter().zip(&area).for_each(|(p, a)| nodes[*p as usize].area += a);
+        for i in 0..nodes.len() {
+            let Node { up, area, .. } = nodes[i];
+            if up != NONE {
+                nodes[up as usize].area += area;
+            }
+        }
+        // Borders that are still there, and those of the new faces.
+        let mut there: HashMap<(u32, u32), Border> = HashMap::new();
+        for t in 0..patch.len() {
+            for k in (0..3).filter(|&k| s.nb[t][k] != NONE) {
+                let o = s.nb[t][k] as usize;
+                if patch[t] < patch[o] {
+                    let long = s.m.v[s.m.t[t][k] as usize].distance(s.m.v[s.m.t[t][(k + 1) % 3] as usize]);
+                    let (a, b) = (s.m.normal(t), s.m.normal(o));
+                    let inward = (b - a).dot(s.m.centroid(o) - s.m.centroid(t)) < 0.0;
+                    let fold = if inward { (a.dot(b).clamp(-1.0, 1.0).acos() - SLIGHT).clamp(0.0, DEEP) } else { 0.0 };
+                    // Seen from one side only, and the first time from both.
+                    there.entry((patch[t], patch[o])).or_default().add(Border { long: long * 2.0, fold: long * 2.0 * fold });
+                }
+            }
+        }
+        let mut borders: Vec<(u32, u32, Border)> = self.borders.iter().filter(|(a, b, _)| there.remove(&(*a, *b)).is_some()).copied().collect();
+        borders.extend(there.into_iter().map(|((a, b), e)| (a, b, e)));
+        borders.sort_unstable_by_key(|(a, b, _)| (*a, *b));
+        Some(Areas { patch, count, nodes: Arc::new(nodes), borders, all, read: self.read })
     }
 
     /// Divides the model where areas stand apart most clearly, each weighed by its size. `level`
@@ -277,8 +366,7 @@ impl Areas {
                 NONE
             };
         }
-        let patches = self.patch.iter().max().map_or(0, |p| *p as usize + 1);
-        (0..patches).map(|p| if to[p] == NONE { p as u32 } else { to[p] }).collect()
+        (0..self.count as usize).map(|p| if to[p] == NONE { p as u32 } else { to[p] }).collect()
     }
 }
 
