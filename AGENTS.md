@@ -8,8 +8,8 @@ Read [DEVELOPMENT_HANDOFF.md](DEVELOPMENT_HANDOFF.md) next, then [docs/REPOSITOR
 
 ## Layout
 
-- `crates/core` (`keymaster-core`): all geometry, no interface. `mesh` (triangles, welding, health), `bvh` (rays, inside tests), `cut` (splitting along a field), `cap` (filling cut faces), `joints` (placing, checking and building keys), `select` (limbs, painting, outlines), `parts` (finding arms, heads and tails by themselves), `shells` (which closed shells touch), `repair`, `solid` (booleans through `manifold-rust`, closing cuts again), `thin` (walls too thin to print), `fit` (printers), `io` (STL, OBJ, 3MF, ZIP).
-- `crates/app` (`Keymaster.exe`): egui on wgpu, Direct3D 12 on Windows. `app` (state and actions), `panels` (everything around the 3D view), `viewport` (3D view, handles, mouse), `render` and `scene.wgsl`, `model` (background jobs), `natural` (the Part tool), `thinview` (Thin spots), `theme`, `update`, `script`.
+- `crates/core` (`keymaster-core`): all geometry, no interface. `mesh` (triangles, welding, health), `bvh` (rays, inside tests), `cut` (splitting along a field), `cap` (filling cut faces), `joints` (placing, checking and building keys), `select` (limbs, painting, outlines), `areas` (dividing the surface where it folds), `gaps` (spots missed while painting), `parts` (finding arms, heads and tails by themselves), `shells` (which closed shells touch), `repair`, `solid` (booleans through `manifold-rust`, closing cuts again), `thin` (walls too thin to print), `fit` (printers), `io` (STL, OBJ, 3MF, ZIP).
+- `crates/app` (`Keymaster.exe`): egui on wgpu, Direct3D 12 on Windows. `app` (state and actions), `panels` (everything around the 3D view), `viewport` (3D view, handles, mouse), `render` and `scene.wgsl`, `model` (background jobs), `natural` (the Part tool), `folds` (Fill), `thinview` (Thin spots), `theme`, `update`, `script`.
 - `scripts/make_icon.py` draws the icon; `logo` in `panels.rs` draws the same mark. `scripts/third_party.py` writes `docs/THIRD_PARTY.md`; run it when `Cargo.lock` changes.
 - `index.html` and `CNAME`: the download page at keymaster.techsavage3d.com, served by GitHub Pages from the root of `main`.
 
@@ -47,6 +47,8 @@ A cut is a number at every vertex (a field): the seam is where it crosses zero, 
 Many models are dozens of closed shells pushed into each other. A flat cut at one spot takes every ring in that cross section (`rings_at`), and `Gather` then joins pieces that touch, firmest contact first, never across the cut. `Reach` says how shells the cut misses pick a side. Never hand them out by distance alone: that once gave a hand the robot's legs.
 
 `parts::Natural` finds what a click means. It fills the model with cells, follows lines from every tip to the thickest spot, and keeps the narrow places the model gets larger past. Each is squared up, mirrored where the model is symmetric, and tried with a real cut before it is offered. What stands on the model inside a crease (`feet`) comes off flush at its foot. Pieces inherit the joints as `Place`s, so a leftover is never judged on its own. A change there needs the `parts`, `apart` and `leftover` examples on smooth and blocky models, by eye.
+
+`areas::Areas` divides the surface into small patches with borders in the folds, then joins them, least firm border first, into a tree. `divide(level)` picks the areas for Fill. Judge a change there by eye, on sculpted and blocky models. `cut_painted` cuts every ring of the painted area, leaving crumbs with their neighbor, and `cap::hold_inside` keeps the curved face inside the model.
 
 `joints::place` finds the roomiest spots on each face, `check_all` measures the wall around each key, and `build` carves the keys with exact booleans. It also returns a `Seam` per face; parts carry these so `solid::rejoin` can close the cut. It fills key gaps before the parts meet, because booleans on two faces that agree only up to rounding go wrong.
 

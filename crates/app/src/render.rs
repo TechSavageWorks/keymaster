@@ -323,8 +323,12 @@ impl Renderer {
     }
 
     /// Colors all triangles.
-    pub fn paint_all(&self, g: &GpuMesh, on: &[bool]) {
-        let data: Vec<f32> = on.iter().flat_map(|&o| [o as u8 as f32; 3]).collect();
+    pub fn paint_all(&self, g: &GpuMesh, on: &[bool], marked: &[usize], over: &[usize]) {
+        let mut data: Vec<f32> = on.iter().flat_map(|&o| [o as u8 as f32; 3]).collect();
+        // Under the pointer: lighter than paint, or paint about to change.
+        over.iter().for_each(|&t| data[t * 3..t * 3 + 3].fill(if on[t] { 0.75 } else { 0.4 }));
+        // Told apart in the shader.
+        marked.iter().for_each(|&t| data[t * 3..t * 3 + 3].fill(2.0));
         self.rs.queue.write_buffer(&g.paint, 0, bytemuck::cast_slice(&data));
     }
 

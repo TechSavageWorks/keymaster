@@ -64,11 +64,7 @@ impl App {
             self.thin.on ^= true;
         }
         if hit(Modifiers::NONE, Key::Escape) {
-            self.placing_key = false;
-            if let Some(p) = &mut self.paint {
-                p.stops.clear();
-                p.line.clear();
-            }
+            self.clear();
         }
         if hit(Modifiers::NONE, Key::Backspace) && self.tool == Tool::Outline {
             self.outline_back();
@@ -84,11 +80,17 @@ impl App {
                 self.use_tool(t);
             }
         }
+        for (k, out) in [(Key::Plus, true), (Key::Equals, true), (Key::Minus, false)] {
+            if hit(Modifiers::NONE, k) && self.tool.painting() {
+                self.grow_paint(out);
+            }
+        }
         for (k, by) in [(Key::OpenBracket, 1.0 / 1.15), (Key::CloseBracket, 1.15)] {
             if hit(Modifiers::NONE, k) && self.tool == Tool::Part {
                 self.resize_part(by > 1.0);
             } else if hit(Modifiers::NONE, k) {
-                self.prefs.brush_size = (self.prefs.brush_size * by).clamp(0.2, 60.0);
+                let size = if self.prefs.brush == BrushKind::Fill { &mut self.prefs.fill_size } else { &mut self.prefs.brush_size };
+                *size = (*size * by).clamp(0.2, 60.0);
             }
         }
     }
@@ -426,7 +428,7 @@ impl App {
         if !self.prefs.whole {
             return hint(ui, "Click a narrow spot such as a wrist. Keymaster cuts the straightest way across it.");
         }
-        hint(ui, "Point at an arm, a head or a tail to see what comes off, then click. Fine-tune the cut with the handles.");
+        hint(ui, "Point at an arm, a head or a tail to see what comes off, then click. Shift+click adds another part. Switch to Paint to touch up the edge.");
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 8.0) / 2.0;
             for (bigger, i, l, tip) in [(false, icon::MINUS, "Smaller part", "Just the hand, not the whole arm  ( [ )"), (true, icon::PLUS, "Bigger part", "The whole arm, not just the hand  ( ] )")] {
@@ -506,14 +508,22 @@ impl App {
 
     fn paint_settings(&mut self, ui: &mut Ui) {
         hint(ui, "Paint the whole area to cut off, back and front. Hold Shift to erase and the right mouse button to turn the view.");
-        segmented(ui, "brush", &mut self.prefs.brush, &[(BrushKind::Surface, "Surface"), (BrushKind::Ball, "Through"), (BrushKind::Fill, "Fill")]);
+        segmented(ui, "brush", &mut self.prefs.brush, &[(BrushKind::Surface, "Surface"), (BrushKind::Ball, "Through"), (BrushKind::Fill, "Fill"), (BrushKind::Box, "Box"), (BrushKind::Lasso, "Lasso")]);
         match self.prefs.brush {
             BrushKind::Fill => {
-                hint(ui, "One click paints up to the nearest creases. To cut off a whole arm or head, use Part.");
+                hint(ui, "Point at the model to see what a click paints. Drag to paint more.");
                 ui.horizontal(|ui| {
-                    ui.label("Stop at folds over");
-                    slider(ui, &mut self.prefs.crease, 5.0..=90.0, "°");
+                    ui.label("Brush");
+                    slider(ui, &mut self.prefs.fill_size, 0.2..=60.0, " mm");
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Area size").on_hover_text("Low for a single plate or finger, high for a whole arm");
+                    slider(ui, &mut self.prefs.area_size, 0.0..=100.0, " %");
+                });
+            }
+            BrushKind::Box | BrushKind::Lasso => {
+                hint(ui, "Drag around what to paint. The right mouse button turns the view.");
+                segmented(ui, "behind", &mut self.prefs.behind, &[(false, "Only what I see"), (true, "Behind it too")]);
             }
             k => {
                 hint(ui, if k == BrushKind::Ball { "Paints everything inside the brush, also layers behind." } else { "Paints only the surface under the pointer." });
@@ -523,15 +533,36 @@ impl App {
                 });
             }
         }
+        self.gap_settings(ui);
         self.seam_settings(ui);
+    }
+
+    fn gap_settings(&mut self, ui: &mut Ui) {
+        let Some(n) = self.paint.as_ref().filter(|p| p.any()).map(|p| p.missed.1) else { return };
+        ui.horizontal(|ui| {
+            let l = if n > 0 { format!("Fill gaps ({n})") } else { "Fill gaps".into() };
+            if ui.add_enabled(n > 0 && self.busy.is_none(), Button::new(l)).on_hover_text("Paints missed spots that are all but surrounded by paint").clicked() {
+                self.fill_gaps();
+            }
+            ui.label("up to");
+            let mut wide = self.prefs.gap_width;
+            let r = number(ui, &mut wide, 0.1..=50.0, 0.1, "mm").on_hover_text("Widest gap to fill. Small holes with paint all round them are always filled.");
+            if r.changed() {
+                self.prefs.gap_width = wide;
+                self.look_over(false);
+            }
+        });
     }
 
     fn seam_settings(&mut self, ui: &mut Ui) {
         let painted = self.paint.as_ref().is_some_and(|p| p.any());
         ui.add_enabled_ui(painted, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Clear").clicked() {
-                    self.change_mask(|_| false);
+                if ui.button(format!("{}  Grow", icon::PLUS)).on_hover_text("Take the areas next to it too, one step at a time  ( + )").clicked() {
+                    self.grow_paint(true);
+                }
+                if ui.button(format!("{}  Shrink", icon::MINUS)).on_hover_text("One step back  ( - )").clicked() {
+                    self.grow_paint(false);
                 }
                 if ui.button("Swap sides").on_hover_text("Paint what isn't painted, and the other way round").clicked() {
                     self.change_mask(|m| !m);
@@ -686,6 +717,7 @@ impl App {
 
     fn go(&mut self, ui: &mut Ui) {
         let pal = theme::of(ui);
+        let missed = self.paint.as_ref().map_or(0, |p| p.missed.1);
         let (text, col) = if let Some(b) = self.busy {
             (format!("{b}…"), pal.muted)
         } else if self.parts.is_empty() {
@@ -699,6 +731,7 @@ impl App {
             ("Checking the cut…".into(), pal.muted)
         } else {
             match &self.ready {
+                _ if missed > 0 && self.blocked() => (format!("{} still unpainted, marked in red. Fill {}, then look again.", if missed == 1 { "One spot is".into() } else { format!("{missed} spots are") }, if missed == 1 { "it" } else { "them" }), pal.bad),
                 Some(Err(e)) => (e.clone(), pal.bad),
                 Some(Ok(r)) => {
                     let p = &r.plan;
@@ -723,7 +756,7 @@ impl App {
                     } else if bare > 0 {
                         (format!("{n} parts, {good} {}. {bare} of {faces} cut faces are too small for one.", if good == 1 { "key" } else { "keys" }), pal.muted)
                     } else {
-                        (format!("Not cut yet. Press Cut to make {n} parts, held in line by {good} {}.", if good == 1 { "key" } else { "keys" }), pal.good)
+                        (format!("{} Press Cut to make {n} parts, held in line by {good} {}.", if p.stray { "Loose patches of paint are left out." } else { "Not cut yet." }, if good == 1 { "key" } else { "keys" }), pal.good)
                     }
                 }
                 None => (
@@ -747,20 +780,25 @@ impl App {
             ui.set_min_size(two);
             ui.add(Label::new(RichText::new(text).color(col).size(13.0)).wrap());
         });
-        let skin = match &self.ready {
-            Some(Ok(r)) => r.plan.peel.is_some(),
-            Some(Err(_)) => self.paint.as_ref().is_some_and(|p| p.any()),
-            None => false,
-        };
-        if skin && self.tool.painting() && !self.checking() && self.busy.is_none() {
+        if self.blocked() {
             // The way on where there is nothing worth cutting.
-            if primary(ui, icon::HAND_POINTING, "Take the whole part instead", true).clicked() {
+            if missed > 0 {
+                if primary(ui, icon::PAINT_BUCKET, &if missed == 1 { "Fill the gap".into() } else { format!("Fill {missed} gaps") }, true).clicked() {
+                    self.fill_gaps();
+                }
+            } else if primary(ui, icon::HAND_POINTING, "Take the whole part instead", true).clicked() {
                 self.whole_part_instead();
             }
         }
-        if primary(ui, icon::SCISSORS, "Cut", self.can_cut()).on_hover_text("Enter").clicked() {
-            self.cut();
-        }
+        ui.horizontal(|ui| {
+            let clear = Button::new(format!("{}  Clear", icon::X)).min_size(vec2(84.0, 42.0)).corner_radius(9);
+            if ui.add_enabled(self.can_clear(), clear).on_hover_text("Start this cut over  (Esc)").clicked() {
+                self.clear();
+            }
+            if primary(ui, icon::SCISSORS, "Cut", self.can_cut()).on_hover_text("Enter").clicked() {
+                self.cut();
+            }
+        });
     }
 
     // ---- Over the 3D view
@@ -902,7 +940,7 @@ impl App {
             Dialog::None => return,
             Dialog::Help => {
                 let r = Modal::new(Id::unique("help")).frame(frame(&ctx)).show(&ctx, |ui| {
-                    ui.set_width(560.0);
+                    ui.set_width(800.0);
                     ui.label(bold("How it works").size(18.0));
                     for (n, t) in [
                         ("1", "Open a model. Holes and inside-out surfaces are repaired for you."),
@@ -918,26 +956,34 @@ impl App {
                     }
                     ui.add_space(6.0);
                     ui.label(bold("Mouse and keyboard").size(15.0));
-                    Grid::new("keys").num_columns(2).spacing(vec2(24.0, 5.0)).show(ui, |ui| {
-                        for (k, t) in [
-                            ("Drag, or right-drag", "Turn the view"),
-                            ("Middle-drag, or Shift + right-drag", "Move the view"),
-                            ("Wheel", "Zoom to the pointer"),
-                            ("F", "Show everything"),
-                            ("X", "See through the parts to the keys"),
-                            ("C", "Show a cross section"),
-                            ("T", "Mark walls too thin to print"),
-                            ("1 to 6", "Choose a cutting tool"),
-                            ("Enter", "Cut"),
-                            ("Ctrl+click, Ctrl+J", "Choose more parts, combine them"),
-                            ("[ and ]", "Smaller or bigger part, or brush"),
-                            ("Shift while painting", "Erase"),
-                            ("Ctrl+Z, Ctrl+Y", "Undo, redo"),
-                            ("Ctrl+O, Ctrl+S", "Open, export"),
-                            ("Delete", "Remove the chosen parts"),
-                        ] {
-                            ui.label(bold(k).size(13.0));
-                            ui.label(t);
+                    let keys = [
+                        ("Drag, or right-drag", "Turn the view"),
+                        ("Middle-drag, or Shift + right-drag", "Move the view"),
+                        ("Wheel", "Zoom to the pointer"),
+                        ("F", "Show everything"),
+                        ("X", "See through the parts to the keys"),
+                        ("C", "Show a cross section"),
+                        ("T", "Mark walls too thin to print"),
+                        ("Ctrl+Z, Ctrl+Y", "Undo, redo"),
+                        ("Ctrl+O, Ctrl+S", "Open, export"),
+                        ("1 to 6", "Choose a cutting tool"),
+                        ("Enter", "Cut"),
+                        ("Esc", "Clear what is set up"),
+                        ("[ and ]", "Smaller or bigger part, or brush"),
+                        ("Shift+click with Part", "Add a part, or take it out"),
+                        ("Shift while painting", "Erase"),
+                        ("+ and -", "Grow or shrink what is painted"),
+                        ("Ctrl+click, Ctrl+J", "Choose more parts, combine them"),
+                        ("Delete", "Remove the chosen parts"),
+                    ];
+                    // Two columns, so the window fits on a small screen.
+                    let (left, right) = keys.split_at(keys.len().div_ceil(2));
+                    Grid::new("keys").num_columns(4).spacing(vec2(18.0, 5.0)).show(ui, |ui| {
+                        for (n, l) in left.iter().enumerate() {
+                            for (k, t) in [Some(l), right.get(n)].into_iter().flatten() {
+                                ui.label(bold(*k).size(13.0));
+                                ui.label(*t);
+                            }
                             ui.end_row();
                         }
                     });

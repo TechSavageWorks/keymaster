@@ -3,6 +3,7 @@
 
 mod app;
 mod camera;
+mod folds;
 mod model;
 mod natural;
 mod panels;

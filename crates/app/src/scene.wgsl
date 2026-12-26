@@ -49,7 +49,9 @@ fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     let back = normalize(cross(frame.right.xyz, frame.up.xyz));
     let key = normalize(frame.right.xyz * -0.45 + frame.up.xyz * 0.65 + back * 0.75);
     let fill = normalize(frame.right.xyz * 0.8 + frame.up.xyz * -0.1 + back * 0.5);
-    var c = mix(item.color.rgb, item.paint.rgb, i.paint * item.paint.a * step(item.until.w, dot(i.world, item.until.xyz)));
+    // Missed spots stand out from the paint round them.
+    let tint = select(item.paint.rgb, vec3(0.90, 0.10, 0.12), i.paint > 1.5);
+    var c = mix(item.color.rgb, tint, min(i.paint, 1.0) * item.paint.a * step(item.until.w, dot(i.world, item.until.xyz)));
     if (!front) { c = mix(c, vec3(0.55, 0.16, 0.12), 0.6); }
     let sky = 0.5 + 0.5 * n.z;
     let wrap = max(dot(n, key) * 0.8 + 0.2, 0.0);

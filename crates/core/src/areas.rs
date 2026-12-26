@@ -1,0 +1,346 @@
+//! What belongs together on a surface, read from how it folds: a tree from small patches up to
+//! the whole model, in which arms, plates, ears and hair are branches of their own.
+//!
+//! A single triangle says nothing: on a fine sculpt every fold is spread over many edges that
+//! hardly bend. So the surface is divided into patches of one size first, with their borders in
+//! the folds, and everything is measured between those. The same numbers then work for a robot
+//! made of boxes and for a scanned figure.
+
+use crate::mesh::NONE;
+use crate::select::Surface;
+use glam::DVec3;
+use rayon::prelude::*;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+/// About how many patches a model is divided into.
+const PATCHES: f64 = 14_000.0;
+/// How far directions are evened out first, in patches, so the grain of a scan is not a fold.
+const EVEN: f64 = 0.35;
+/// How much way a full turn inward is worth, in patches, when looking for the nearest patch.
+const FOLD_WAY: f64 = 1.5;
+/// Folds slighter than this, in radians, count as smooth; sharper than `DEEP` they are all alike.
+const SLIGHT: f64 = 0.12;
+const DEEP: f64 = 1.3;
+/// What a border counts for that has no fold at all.
+const PLAIN: f64 = 0.12;
+/// How much more firmly large areas stand than small ones of the same shape.
+const BY_SIZE: f64 = 0.2;
+/// How firmly a closed shell stands apart from the others.
+const ALONE: f64 = 3.0;
+/// The smallest and largest share of the model a brush offers as one area.
+const SMALLEST: f64 = 0.0004;
+const LARGEST: f64 = 0.6;
+
+pub struct Areas {
+    /// The patch each triangle is in.
+    pub patch: Vec<u32>,
+    /// Patches first, then everything they were joined into. What an area is part of comes later
+    /// in the list than the area.
+    nodes: Vec<Node>,
+    /// Where patches meet.
+    borders: Vec<(u32, u32, Border)>,
+    all: f64,
+}
+
+#[derive(Clone)]
+struct Node {
+    /// What it was joined into.
+    up: u32,
+    area: f64,
+    /// How firmly the firmest border inside it stood.
+    held: f64,
+}
+
+/// How long a border is, and that times how far the surface folds inward along it.
+#[derive(Clone, Copy, Default)]
+struct Border {
+    long: f64,
+    fold: f64,
+}
+
+impl Border {
+    fn add(&mut self, o: Border) {
+        self.long += o.long;
+        self.fold += o.fold;
+    }
+
+    /// How firmly it keeps two areas apart: by its fold, and by how narrow the place is where they
+    /// meet next to the smaller of them.
+    fn firm(&self, a: f64, b: f64, all: f64) -> f64 {
+        let small = a.min(b);
+        (PLAIN + self.fold / self.long.max(1e-12)) * (small / (self.long * self.long).max(1e-12)).sqrt() * (small / all).powf(BY_SIZE)
+    }
+}
+
+/// Nearest or least first.
+#[derive(PartialEq)]
+struct Item(f64, u32, u32);
+impl Eq for Item {}
+impl PartialOrd for Item {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Item {
+    fn cmp(&self, o: &Self) -> Ordering {
+        o.0.total_cmp(&self.0).then(o.1.cmp(&self.1)).then(o.2.cmp(&self.2))
+    }
+}
+
+impl Areas {
+    pub fn new(s: &Surface) -> Areas {
+        let m = &s.m;
+        let count = m.t.len();
+        let area: Vec<f64> = (0..count).into_par_iter().map(|t| m.cross(t).length() / 2.0).collect();
+        let mid: Vec<DVec3> = (0..count).into_par_iter().map(|t| m.centroid(t)).collect();
+        let all = area.iter().sum::<f64>().max(1e-300);
+        let size = (all / PATCHES).sqrt();
+        let beside = |t: usize| s.nb[t].iter().filter(|o| **o != NONE).map(|o| *o as usize);
+
+        let mut way: Vec<DVec3> = (0..count).into_par_iter().map(|t| m.normal(t)).collect();
+        let edge = (all / count.max(1) as f64).sqrt() * 1.5;
+        let rounds = if edge < size * 0.5 { (size * EVEN / edge).powi(2).ceil().min(40.0) as usize } else { 0 };
+        for _ in 0..rounds {
+            way = (0..count).into_par_iter().map(|t| beside(t).fold(way[t] * area[t], |n, o| n + way[o] * area[o]).normalize_or(way[t])).collect();
+        }
+        // How far the surface turns between two neighbors, less than zero where it folds inward.
+        let turn = |a: usize, b: usize| {
+            let by = way[a].dot(way[b]).clamp(-1.0, 1.0).acos();
+            if (way[b] - way[a]).dot(mid[b] - mid[a]) < 0.0 { -by } else { by }
+        };
+        // Way and fold from one triangle to the next. Folds are far across, so patches end there.
+        let step = |a: usize, b: usize| {
+            let t = turn(a, b);
+            (mid[a].distance(mid[b]) + size * FOLD_WAY * if t < 0.0 { -t } else { t * 0.4 }, (-t).max(0.0))
+        };
+
+        // Starts one patch apart, then every triangle goes with the nearest.
+        let reach = size * 0.9;
+        let mut starts = Vec::new();
+        let mut far = vec![f64::INFINITY; count];
+        let mut heap = BinaryHeap::new();
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_unstable_by_key(|&t| (t as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        for t in order {
+            if far[t] <= reach {
+                continue;
+            }
+            starts.push(t);
+            far[t] = 0.0;
+            heap.push(Item(0.0, t as u32, 0));
+            while let Some(Item(d, t, _)) = heap.pop() {
+                if d > far[t as usize] {
+                    continue;
+                }
+                for o in beside(t as usize) {
+                    let to = d + step(t as usize, o).0;
+                    if to <= reach && to < far[o] {
+                        far[o] = to;
+                        heap.push(Item(to, o as u32, 0));
+                    }
+                }
+            }
+        }
+        far.fill(f64::INFINITY);
+        let mut patch = vec![NONE; count];
+        let mut folded = vec![0.0f64; count];
+        for (i, &t) in starts.iter().enumerate() {
+            far[t] = 0.0;
+            patch[t] = i as u32;
+            heap.push(Item(0.0, t as u32, 0));
+        }
+        while let Some(Item(d, t, _)) = heap.pop() {
+            let t = t as usize;
+            if d > far[t] {
+                continue;
+            }
+            for o in beside(t) {
+                let (by, fold) = step(t, o);
+                if d + by < far[o] {
+                    far[o] = d + by;
+                    patch[o] = patch[t];
+                    folded[o] = folded[t] + fold;
+                    heap.push(Item(d + by, o as u32, 0));
+                }
+            }
+        }
+
+        let mut nodes = vec![Node { up: NONE, area: 0.0, held: 0.0 }; starts.len()];
+        (0..count).for_each(|t| nodes[patch[t] as usize].area += area[t]);
+        let mut next: Vec<HashMap<u32, Border>> = vec![HashMap::new(); starts.len()];
+        for t in 0..count {
+            for k in (0..3).filter(|&k| s.nb[t][k] != NONE) {
+                let o = s.nb[t][k] as usize;
+                if patch[o] != patch[t] {
+                    let long = m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize]);
+                    // All the way from one middle to the other, so a groove counts too.
+                    let fold = (folded[t] + folded[o] + (-turn(t, o)).max(0.0) - SLIGHT).clamp(0.0, DEEP);
+                    next[patch[t] as usize].entry(patch[o]).or_default().add(Border { long, fold: long * fold });
+                }
+            }
+        }
+        let mut borders: Vec<(u32, u32, Border)> = next.iter().enumerate().flat_map(|(a, n)| n.iter().map(move |(b, e)| (a as u32, *b, *e))).filter(|(a, b, _)| a < b).collect();
+        borders.sort_unstable_by_key(|(a, b, _)| (*a, *b));
+
+        // The least firm border gives way first, over and over.
+        for (a, b, e) in &borders {
+            heap.push(Item(e.firm(nodes[*a as usize].area, nodes[*b as usize].area, all), *a, *b));
+        }
+        while let Some(Item(firm, a, b)) = heap.pop() {
+            let [na, nb] = [a, b].map(|i| nodes[i as usize].clone());
+            if na.up != NONE || nb.up != NONE {
+                continue;
+            }
+            let id = nodes.len() as u32;
+            nodes[a as usize].up = id;
+            nodes[b as usize].up = id;
+            let own = na.area + nb.area;
+            nodes.push(Node { up: NONE, area: own, held: firm.max(na.held).max(nb.held) });
+            let [mut both, less] = [a, b].map(|i| std::mem::take(&mut next[i as usize]));
+            less.into_iter().for_each(|(o, e)| both.entry(o).or_default().add(e));
+            both.remove(&a);
+            both.remove(&b);
+            for (&o, &e) in &both {
+                let there = &mut next[o as usize];
+                there.remove(&a);
+                there.remove(&b);
+                there.insert(id, e);
+                heap.push(Item(e.firm(own, nodes[o as usize].area, all), id, o));
+            }
+            next.push(both);
+        }
+        Areas { patch, nodes, borders, all }
+    }
+
+    /// The same areas on a surface with other triangles.
+    pub fn on(&self, patch: Vec<u32>) -> Areas {
+        Areas { patch, nodes: self.nodes.clone(), borders: self.borders.clone(), all: self.all }
+    }
+
+    /// Divides the model where areas stand apart most clearly, each weighed by its size. `level`
+    /// runs from 0, small details, to 1, whole parts; a higher one only ever joins areas.
+    /// Gives the area of every patch.
+    pub fn divide(&self, level: f64) -> Vec<u32> {
+        let weight = 0.7 + 0.9 * level.clamp(0.0, 1.0);
+        let mut below = vec![0.0; self.nodes.len()];
+        let mut whole = vec![false; self.nodes.len()];
+        for (i, n) in self.nodes.iter().enumerate() {
+            let share = n.area / self.all;
+            let round = if n.up == NONE { ALONE * n.held } else { self.nodes[n.up as usize].held };
+            let stands = (round / n.held.max(0.01)).max(1.0).ln();
+            let own = if (SMALLEST..=LARGEST).contains(&share) { stands * share.powf(weight) } else { 0.0 };
+            whole[i] = share < SMALLEST || (own >= below[i] && share <= LARGEST);
+            if n.up != NONE {
+                below[n.up as usize] += f64::max(own, below[i]);
+            }
+        }
+        // From the top down, the first that is better whole.
+        let mut to = vec![NONE; self.nodes.len()];
+        for i in (0..self.nodes.len()).rev() {
+            let up = self.nodes[i].up;
+            to[i] = if up != NONE && to[up as usize] != NONE {
+                to[up as usize]
+            } else if whole[i] {
+                i as u32
+            } else {
+                NONE
+            };
+        }
+        let patches = self.patch.iter().max().map_or(0, |p| *p as usize + 1);
+        (0..patches).map(|p| if to[p] == NONE { p as u32 } else { to[p] }).collect()
+    }
+}
+
+impl Surface {
+    /// The areas under a brush: the one that was hit, and others it covers a fair part of.
+    /// `division` comes from `Areas::divide`.
+    pub fn areas_under(&self, division: &[u32], hit: usize, brush: &[usize], r: f64) -> Vec<u32> {
+        let areas = self.areas();
+        let of = |t: usize| division[areas.patch[t] as usize];
+        let mut size: HashMap<u32, f64> = HashMap::new();
+        let mut all = 0.0;
+        for &t in brush {
+            let a = (self.m.cross(t).length() / 2.0).min(r * r);
+            *size.entry(of(t)).or_default() += a;
+            all += a;
+        }
+        let mut out: Vec<u32> = size.into_iter().filter(|(_, a)| *a > all * 0.2).map(|(i, _)| i).chain([of(hit)]).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Every triangle of these areas.
+    pub fn in_areas(&self, division: &[u32], which: &[u32]) -> Vec<usize> {
+        let areas = self.areas();
+        (0..self.m.t.len()).into_par_iter().filter(|&t| which.contains(&division[areas.patch[t] as usize])).collect()
+    }
+
+    /// One step from a painted area to the one next to it that belongs to it most. An area that
+    /// is only partly painted is finished first. `None` where nothing is left to add.
+    pub fn next_area(&self, division: &[u32], on: &[bool]) -> Option<Vec<usize>> {
+        /// One step adds at least this much of the painted area, so a press always shows.
+        const STEP: f64 = 0.1;
+        let area = |t: usize| self.m.cross(t).length() / 2.0;
+        let own: f64 = (0..on.len()).filter(|&t| on[t]).map(area).sum();
+        let (mut now, mut out, mut added) = (on.to_vec(), Vec::new(), 0.0);
+        // A narrow rim may be all there is next to the paint; then what is behind it comes too.
+        for _ in 0..4 {
+            let Some(more) = self.beside(division, &now, own * STEP - added) else { break };
+            added += more.iter().map(|&t| area(t)).sum::<f64>();
+            more.iter().for_each(|&t| now[t] = true);
+            out.extend(more);
+            if added >= own * STEP {
+                break;
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// The areas next to the paint, the one that belongs to it most first, until they add up to
+    /// `least`.
+    fn beside(&self, division: &[u32], on: &[bool], least: f64) -> Option<Vec<usize>> {
+        let areas = self.areas();
+        let mut size = vec![(0.0, 0.0); division.len()];
+        for t in 0..on.len() {
+            let a = self.m.cross(t).length() / 2.0;
+            let s = &mut size[areas.patch[t] as usize];
+            s.0 += a;
+            s.1 += if on[t] { a } else { 0.0 };
+        }
+        let painted = |p: u32| size[p as usize].1 > size[p as usize].0 * 0.5;
+        let own: f64 = size.iter().map(|s| s.1).sum();
+        // What each area next to the paint still has to give, and its border with the paint.
+        let mut found: HashMap<u32, (f64, f64, Border)> = HashMap::new();
+        for (p, s) in size.iter().enumerate() {
+            let f = found.entry(division[p]).or_default();
+            f.0 += s.0 - s.1;
+            f.1 += s.1;
+        }
+        for (a, b, e) in &areas.borders {
+            for (a, b) in [(a, b), (b, a)] {
+                if painted(*a) && !painted(*b) {
+                    found.entry(division[*b as usize]).or_default().2.add(*e);
+                }
+            }
+        }
+        found.retain(|_, f| f.0 > (f.0 + f.1) * 0.02 && (f.2.long > 0.0 || f.1 > 0.0));
+        let mut order: Vec<(f64, u32, f64)> = found
+            .iter()
+            .map(|(&i, f)| (if f.1 > (f.0 + f.1) * 0.02 { 0.0 } else { f.2.firm(own, f.0, areas.all) }, i, f.0))
+            .collect();
+        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut added = 0.0;
+        let mut take: HashSet<u32> = HashSet::new();
+        for (_, i, more) in order {
+            if added >= least {
+                break;
+            }
+            added += more;
+            take.insert(i);
+        }
+        let out: Vec<usize> = (0..on.len()).into_par_iter().filter(|&t| !on[t] && take.contains(&division[areas.patch[t] as usize])).collect();
+        (!out.is_empty()).then_some(out)
+    }
+}

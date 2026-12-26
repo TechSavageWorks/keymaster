@@ -1,9 +1,11 @@
 //! Keymaster's geometry engine: no interface code, no graphics.
 
+pub mod areas;
 pub mod bvh;
 pub mod cap;
 pub mod cut;
 pub mod fit;
+pub mod gaps;
 pub mod io;
 pub mod joints;
 pub mod mesh;

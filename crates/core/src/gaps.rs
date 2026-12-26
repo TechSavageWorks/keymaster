@@ -1,0 +1,372 @@
+//! Finishing a painted area: spots that were missed, growing, shrinking and picking by a frame
+//! drawn on the screen.
+
+use crate::bvh::Bvh;
+use crate::cap;
+use crate::cut::{cut_shells, plane_field, rings, rings_near, CutError, Reach};
+use crate::mesh::{TriMesh, NONE};
+use crate::select::Surface;
+use glam::{DVec2, DVec3};
+use rayon::prelude::*;
+use std::collections::HashMap;
+
+/// Enclosed areas up to this share of what is painted count as missed, whatever their shape.
+const HOLE: f64 = 0.1;
+
+impl Surface {
+    /// Unpainted spots that are all but surrounded by paint: strips and slivers up to `width`
+    /// wide, open ends or not. With `holes`, also anything fully enclosed that is small next to
+    /// the painted area. What is left of the model is never among them.
+    pub fn gaps(&self, painted: &[bool], width: f64, holes: bool) -> Vec<usize> {
+        let mut on = painted.to_vec();
+        for t in self.narrow_gaps(painted, width) {
+            on[t] = true;
+        }
+        if holes {
+            for t in self.holes(&on) {
+                on[t] = true;
+            }
+        }
+        (0..on.len()).filter(|&t| on[t] && !painted[t]).collect()
+    }
+
+    /// Separate spots in a list of triangles.
+    pub fn spots(&self, tris: &[usize]) -> usize {
+        let mut left: std::collections::HashSet<usize> = tris.iter().copied().collect();
+        let mut n = 0;
+        while let Some(&t) = left.iter().next() {
+            n += 1;
+            left.remove(&t);
+            let mut stack = vec![t];
+            while let Some(t) = stack.pop() {
+                stack.extend(self.nb[t].iter().filter(|&&o| o != NONE && left.remove(&(o as usize))).map(|&o| o as usize));
+            }
+        }
+        n
+    }
+
+    /// The painted area without anything but its largest connected piece, if there is more to it.
+    pub fn largest_area(&self, on: &[bool]) -> Option<Vec<bool>> {
+        let mut seen: Vec<bool> = on.iter().map(|o| !o).collect();
+        let mut best: (f64, Vec<usize>) = (0.0, vec![]);
+        let mut pieces = 0;
+        for first in 0..on.len() {
+            if std::mem::replace(&mut seen[first], true) {
+                continue;
+            }
+            pieces += 1;
+            let (mut list, mut i) = (vec![first], 0);
+            while i < list.len() {
+                for &o in self.nb[list[i]].iter().filter(|o| **o != NONE) {
+                    if !std::mem::replace(&mut seen[o as usize], true) {
+                        list.push(o as usize);
+                    }
+                }
+                i += 1;
+            }
+            let size = self.area(&list);
+            if size > best.0 {
+                best = (size, list);
+            }
+        }
+        (pieces > 1).then(|| {
+            let mut out = vec![false; on.len()];
+            best.1.into_iter().for_each(|t| out[t] = true);
+            out
+        })
+    }
+
+    fn holes(&self, on: &[bool]) -> Vec<usize> {
+        let area = |t: usize| self.m.cross(t).length() / 2.0;
+        let all: f64 = (0..on.len()).filter(|&t| on[t]).map(area).sum();
+        let mut seen = on.to_vec();
+        let mut found: Vec<(f64, Vec<usize>)> = Vec::new();
+        for first in 0..on.len() {
+            if std::mem::replace(&mut seen[first], true) {
+                continue;
+            }
+            let mut spot = vec![first];
+            let (mut i, mut size, mut touches) = (0, 0.0, false);
+            while i < spot.len() {
+                let t = spot[i];
+                i += 1;
+                size += area(t);
+                for &o in self.nb[t].iter().filter(|o| **o != NONE) {
+                    touches |= on[o as usize];
+                    if !std::mem::replace(&mut seen[o as usize], true) {
+                        spot.push(o as usize);
+                    }
+                }
+            }
+            // A separate block nothing was painted on wasn't missed.
+            if touches {
+                found.push((size, spot));
+            }
+        }
+        // The largest is the rest of the model, even where nearly all of it is painted.
+        let rest = (0..found.len()).max_by(|&a, &b| found[a].0.total_cmp(&found[b].0));
+        found.into_iter().enumerate().filter(|(i, (size, _))| Some(*i) != rest && *size < all * HOLE).flat_map(|(_, f)| f.1).collect()
+    }
+
+    /// The spots worth filling to make the edge of the paint shorter, where every bit of area
+    /// costs something. That fills strips narrower than `width` and leaves open surface alone.
+    fn narrow_gaps(&self, on: &[bool], width: f64) -> Vec<usize> {
+        const MOST: usize = 300_000;
+        let m = &self.m;
+        let mid = |t: usize| m.tri(t).iter().sum::<DVec3>() / 3.0;
+        // Only what lies near the paint, by way along the surface.
+        let mut far: HashMap<usize, (f64, u32)> = HashMap::new();
+        let mut line: std::collections::VecDeque<usize> = Default::default();
+        let next_to_paint = |t: usize| !on[t] && self.nb[t].iter().any(|&o| o != NONE && on[o as usize]);
+        for t in (0..on.len()).into_par_iter().filter(|&t| next_to_paint(t)).collect::<Vec<_>>() {
+            far.insert(t, (0.0, 0));
+            line.push_back(t);
+        }
+        while let Some(t) = line.pop_front() {
+            let (d, steps) = far[&t];
+            for &o in self.nb[t].iter().filter(|o| **o != NONE && !on[**o as usize]) {
+                let o = o as usize;
+                let to = (d + mid(t).distance(mid(o)), steps + 1);
+                if (to.0 <= width || to.1 <= 3) && far.get(&o).is_none_or(|f| to.0 < f.0 * 0.999) {
+                    far.insert(o, to);
+                    line.push_back(o);
+                }
+            }
+            if far.len() > MOST {
+                return vec![];
+            }
+        }
+        let mut open: Vec<usize> = far.into_keys().collect();
+        open.sort_unstable();
+        let place: HashMap<usize, usize> = open.iter().enumerate().map(|(i, &t)| (t, i)).collect();
+        let (paint, rest) = (open.len(), open.len() + 1);
+        let mut flow = Flow::new(open.len() + 2);
+        for (i, &t) in open.iter().enumerate() {
+            // A strip of this width saves its two long sides and costs its area.
+            flow.join(i, rest, m.cross(t).length() / 2.0 * 2.0 / width.max(1e-9));
+            for k in (0..3).filter(|&k| self.nb[t][k] != NONE) {
+                let o = self.nb[t][k] as usize;
+                let edge = m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize]);
+                match place.get(&o) {
+                    Some(&j) if i < j => flow.join(i, j, edge),
+                    Some(_) => {}
+                    None if on[o] => flow.join(paint, i, edge),
+                    None => flow.join(i, rest, edge),
+                }
+            }
+        }
+        let fill = flow.cut(paint, rest);
+        open.into_iter().enumerate().filter(|(i, _)| fill[*i]).map(|(_, t)| t).collect()
+    }
+
+    /// The painted area with its edge moved outward, along the surface. Large triangles at the
+    /// edge are divided first; then there is a new mesh too.
+    pub fn grow(&self, painted: &[bool], by: f64) -> (Option<TriMesh>, Vec<bool>) {
+        let mut on = painted.to_vec();
+        let Some(paint) = Painted::new(&self.m, painted) else { return (None, on) };
+        let finer = self.refine(
+            |m, t| {
+                let [a, b, c] = m.tri(t);
+                let long = a.distance(b).max(b.distance(c)).max(c.distance(a));
+                let near = || paint.far((a + b + c) / 3.0) < by + long;
+                if long > by * 0.5 && near() { by * 0.5 } else { f64::INFINITY }
+            },
+            &mut on,
+        );
+        let own;
+        let nb = match &finer {
+            Some(m) => {
+                own = m.neighbors();
+                &own
+            }
+            None => &self.nb,
+        };
+        let m = finer.as_ref().unwrap_or(&self.m);
+        let mut line: Vec<usize> = (0..on.len()).filter(|&t| on[t]).collect();
+        while let Some(t) = line.pop() {
+            for &o in nb[t].iter().filter(|o| **o != NONE) {
+                let o = o as usize;
+                if !on[o] && paint.far(m.tri(o).iter().sum::<DVec3>() / 3.0) <= by {
+                    on[o] = true;
+                    line.push(o);
+                }
+            }
+        }
+        (finer, on)
+    }
+
+    /// The same surface with every triangle a plane crosses divided along it.
+    pub fn divided(&self, o: DVec3, n: DVec3, painted: &[bool]) -> (TriMesh, Vec<bool>) {
+        let m = &self.m;
+        let up: Vec<f64> = m.v.par_iter().map(|p| (*p - o).dot(n)).collect();
+        let near = m.bounds().size().length() * 1e-6;
+        let mut out = TriMesh { v: m.v.clone(), t: Vec::with_capacity(m.t.len()) };
+        let mut on = Vec::with_capacity(m.t.len());
+        let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
+        for (i, t) in m.t.iter().enumerate() {
+            let e = [0, 1, 2].map(|k| {
+                let (a, b) = (t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3]));
+                let (ha, hb) = (up[a as usize], up[b as usize]);
+                // Not where it only just passes a corner.
+                (ha.abs() > near && hb.abs() > near && (ha > 0.0) != (hb > 0.0)).then(|| {
+                    *mids.entry((a, b)).or_insert_with(|| {
+                        out.v.push(m.v[a as usize].lerp(m.v[b as usize], ha / (ha - hb)));
+                        out.v.len() as u32 - 1
+                    })
+                })
+            });
+            crate::select::split(t, e, &out.v, &mut out.t);
+            on.resize(out.t.len(), painted[i]);
+        }
+        (out, on)
+    }
+
+    /// The area a flat cut would take off, on a surface divided along it. Through `spots` alone,
+    /// or through everything the plane crosses.
+    pub fn cut_area(&self, o: DVec3, n: DVec3, spots: &[DVec3], painted: &[bool]) -> Result<(TriMesh, Vec<bool>, Vec<bool>), CutError> {
+        let field = plane_field(&self.m, o, n);
+        let all = rings(&self.m, &self.nb, &field);
+        let chosen = (!spots.is_empty()).then(|| rings_near(&self.m, &all, o, n, spots));
+        let reach = if chosen.is_some() { Reach::Here } else { Reach::Everywhere };
+        let cut = cut_shells(&self.m, &self.nb, self.shells(), &field, chosen.as_deref(), true, reach)?;
+        let (m, painted) = self.divided(o, n, painted);
+        let side = |up: bool| {
+            let mut all = TriMesh { v: vec![], t: vec![] };
+            for (p, _) in cut.parts.iter().zip(&cut.positive).filter(|(_, u)| **u == up) {
+                let at = all.v.len() as u32;
+                all.v.extend(&p.v);
+                all.t.extend(p.t.iter().map(|t| t.map(|k| k + at)));
+            }
+            let tree = Bvh::new(&all);
+            (all, tree)
+        };
+        let [off, rest] = [side(true), side(false)];
+        let taken = (0..m.t.len())
+            .into_par_iter()
+            .map(|t| {
+                let p = m.tri(t).iter().sum::<DVec3>() / 3.0;
+                let far = |s: &(TriMesh, Bvh)| s.1.nearest(&s.0, p).map_or(f64::INFINITY, |h| h.p.distance(p));
+                let [a, b] = [far(&off), far(&rest)];
+                // On both where blocks touch; then the side of the plane says it.
+                if (a - b).abs() < 1e-7 { (p - o).dot(n) > 0.0 } else { a < b }
+            })
+            .collect();
+        Ok((m, painted, taken))
+    }
+
+    /// Triangles inside an outline drawn on the screen. `flat` puts a point on the screen. With
+    /// `seen`, which gives the ray that shows a point, only what isn't hidden behind anything.
+    pub fn framed(&self, outline: &[DVec2], flat: impl Fn(DVec3) -> Option<DVec2> + Sync, seen: Option<Sight>) -> Vec<usize> {
+        let m = &self.m;
+        let near = m.bounds().size().length() * 1e-5;
+        (0..m.t.len())
+            .into_par_iter()
+            .filter(|&t| {
+                let [a, b, c] = m.tri(t);
+                let mid = (a + b + c) / 3.0;
+                if !flat(mid).is_some_and(|p| cap::inside(p, outline)) {
+                    return false;
+                }
+                let Some(ray) = seen else { return true };
+                [mid, mid.lerp(a, 0.7), mid.lerp(b, 0.7), mid.lerp(c, 0.7)].into_iter().any(|p| {
+                    let Some((o, d)) = ray(p) else { return false };
+                    d.dot(m.normal(t)) < 0.0 && self.pick(o, d).is_some_and(|h| h.tri == t || h.p.distance(p) < near)
+                })
+            })
+            .collect()
+    }
+}
+
+/// The ray that shows a point, or `None` for a point that is cut away.
+pub type Sight<'a> = &'a (dyn Fn(DVec3) -> Option<(DVec3, DVec3)> + Sync);
+
+/// The painted triangles alone, to measure from.
+struct Painted {
+    m: TriMesh,
+    tree: Bvh,
+}
+
+impl Painted {
+    fn new(m: &TriMesh, on: &[bool]) -> Option<Painted> {
+        let t: Vec<[u32; 3]> = m.t.iter().zip(on).filter(|(_, on)| **on).map(|(t, _)| *t).collect();
+        if t.is_empty() {
+            return None;
+        }
+        let m = TriMesh { v: m.v.clone(), t };
+        let tree = Bvh::new(&m);
+        Some(Painted { m, tree })
+    }
+    fn far(&self, p: DVec3) -> f64 {
+        self.tree.nearest(&self.m, p).map_or(f64::INFINITY, |h| h.p.distance(p))
+    }
+}
+
+/// The cheapest way to separate two nodes, by filling every way between them until none is left.
+struct Flow {
+    /// Where each link goes and what still fits through it. Links come in pairs, there and back.
+    links: Vec<(usize, f64)>,
+    at: Vec<Vec<usize>>,
+}
+
+impl Flow {
+    fn new(nodes: usize) -> Flow {
+        Flow { links: vec![], at: vec![vec![]; nodes] }
+    }
+
+    fn join(&mut self, a: usize, b: usize, room: f64) {
+        for (from, to) in [(a, b), (b, a)] {
+            self.at[from].push(self.links.len());
+            self.links.push((to, room));
+        }
+    }
+
+    /// Steps from the start to every node that can still be reached.
+    fn steps(&self, from: usize) -> Vec<u32> {
+        let mut far = vec![NONE; self.at.len()];
+        far[from] = 0;
+        let mut line = std::collections::VecDeque::from([from]);
+        while let Some(i) = line.pop_front() {
+            for &l in &self.at[i] {
+                let (to, room) = self.links[l];
+                if room > 1e-9 && far[to] == NONE {
+                    far[to] = far[i] + 1;
+                    line.push_back(to);
+                }
+            }
+        }
+        far
+    }
+
+    /// Which nodes stay with the start.
+    fn cut(&mut self, from: usize, to: usize) -> Vec<bool> {
+        loop {
+            let far = self.steps(from);
+            if far[to] == NONE {
+                return far.into_iter().map(|f| f != NONE).collect();
+            }
+            let mut next = vec![0usize; self.at.len()];
+            let mut way: Vec<usize> = Vec::new();
+            loop {
+                let i = way.last().map_or(from, |&l| self.links[l].0);
+                if i == to {
+                    let least = way.iter().map(|&l| self.links[l].1).fold(f64::INFINITY, f64::min);
+                    for &l in &way {
+                        self.links[l].1 -= least;
+                        self.links[l ^ 1].1 += least;
+                    }
+                    way.clear();
+                    continue;
+                }
+                match self.at[i].get(next[i]) {
+                    Some(&l) if self.links[l].1 > 1e-9 && far[self.links[l].0] == far[i] + 1 => way.push(l),
+                    Some(_) => next[i] += 1,
+                    None => match way.pop() {
+                        // A dead end. The link that led here is passed over from now on.
+                        Some(l) => next[self.links[l ^ 1].0] += 1,
+                        None => break,
+                    },
+                }
+            }
+        }
+    }
+}
