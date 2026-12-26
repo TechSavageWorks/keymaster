@@ -21,6 +21,8 @@ pub enum Drag {
     Tilt { axis: DVec3, last: f64 },
     Key(usize),
     Slice(Pos2),
+    /// A box or lasso over what to paint.
+    Frame { erase: bool },
 }
 
 const HANDLE: f32 = 74.0;
@@ -87,15 +89,7 @@ impl App {
 
     /// Moves the start of a ray past what the section hides. `None` when all of it is hidden.
     pub fn into_view(&self, o: DVec3, d: DVec3) -> Option<DVec3> {
-        let Some((n, at)) = self.section.map(|s| s.plane()) else { return Some(o) };
-        let (out, toward) = (o.dot(n) - at, -d.dot(n));
-        if out <= 0.0 {
-            Some(o)
-        } else if toward > 1e-9 {
-            Some(o + d * (out / toward))
-        } else {
-            None
-        }
+        into_view(self.section, o, d)
     }
 
     fn in_view(&self, p: DVec3) -> bool {
@@ -140,6 +134,7 @@ impl App {
         if self.cam.step(dt) {
             ui.ctx().request_repaint();
         }
+        self.view = rect;
         self.mouse(ui, &resp, rect);
         let idle = self.drag == Drag::None && self.busy.is_none() && !self.placing_key;
         self.point_at_part(rect, idle);
@@ -202,7 +197,7 @@ impl App {
                 until: match tint {
                     Some((o, n)) if self.selected == Some(p.id) => Some((n, n.dot(o + self.part_offset(p)))),
                     // Paint from another tool would look like a part being pointed at.
-                    _ if self.tool == Tool::Part => Some((DVec3::ZERO, 1.0)),
+                    _ if self.tool == Tool::Part && !self.paint_shown() => Some((DVec3::ZERO, 1.0)),
                     _ => None,
                 },
             });
@@ -387,6 +382,19 @@ impl App {
             let hot = self.drag == Drag::Key(i) || self.hover.is_some_and(|h| h.distance(p) < 10.0);
             paint.circle(p, if hot { 7.0 } else { 5.0 }, pal.text, Stroke::new(2.0, pal.bg));
         }
+        if let Drag::Frame { erase } = self.drag {
+            let col = if erase { pal.bad } else { pal.accent };
+            let mut line = self.frame.clone();
+            line.extend(self.frame.first().copied());
+            if self.prefs.brush == BrushKind::Box && self.frame.len() == 4 {
+                paint.rect_filled(Rect::from_two_pos(self.frame[0], self.frame[2]), 0.0, col.gamma_multiply(0.12));
+            }
+            if self.prefs.behind {
+                paint.extend(Shape::dashed_line(&line, Stroke::new(2.0, col), 7.0, 5.0));
+            } else {
+                paint.add(Shape::line(line, Stroke::new(2.0, col)));
+            }
+        }
         if let Drag::Slice(from) = self.drag {
             if let Some(to) = self.hover {
                 paint.line_segment([from, to], Stroke::new(2.5, pal.accent));
@@ -395,14 +403,8 @@ impl App {
             }
         }
         if let Some(h) = self.hover {
-            if self.tool == Tool::Paint && self.prefs.brush != BrushKind::Fill && !matches!(self.drag, Drag::Orbit | Drag::Pan) {
-                if let Some((o, d)) = self.seen_ray(rect, h) {
-                    if let Some(hit) = self.current().and_then(|p| p.surf.pick(o, d).map(|x| x.p + self.part_offset(p))) {
-                        let r = (self.prefs.brush_size / self.cam.pixel(rect, hit)) as f32;
-                        paint.circle_stroke(h, r + 1.0, Stroke::new(1.0, pal.bg));
-                        paint.circle_stroke(h, r, Stroke::new(1.8, pal.accent));
-                    }
-                }
+            if self.tool == Tool::Paint && !self.prefs.brush.frame() && !matches!(self.drag, Drag::Orbit | Drag::Pan) {
+                self.brush_shape(paint, rect, h, pal);
             }
         }
         if self.tool == Tool::Outline {
@@ -411,6 +413,52 @@ impl App {
                 paint.circle(p, if hot { 8.0 } else { 5.0 }, if i == 0 { pal.accent } else { pal.text }, Stroke::new(2.0, pal.bg));
             }
         }
+    }
+
+    pub fn brush(&self) -> f64 {
+        if self.prefs.brush == BrushKind::Fill { self.prefs.fill_size } else { self.prefs.brush_size }
+    }
+
+    /// What the brush covers: a ring lying on the surface, or a ball that reaches through it.
+    fn brush_shape(&self, paint: &Painter, rect: Rect, at: Pos2, pal: &theme::Palette) {
+        let Some((o, d)) = self.seen_ray(rect, at) else { return };
+        let Some(p) = self.current() else { return };
+        let Some(h) = p.surf.pick(o, d) else { return };
+        let (c, n, r) = (h.p + self.part_offset(p), p.surf.m.normal(h.tri), self.brush());
+        let round = |axis: DVec3, r: f64| -> Vec<Pos2> { ring(axis, c, r).iter().filter_map(|q| self.cam.project(rect, *q)).collect() };
+        let draw = |l: Vec<Pos2>, w: f32, col: Color32| {
+            paint.add(Shape::line(l.clone(), Stroke::new(w + 1.6, pal.bg.gamma_multiply(0.7))));
+            paint.add(Shape::line(l, Stroke::new(w, col)));
+        };
+        let name = match self.prefs.brush {
+            BrushKind::Ball => {
+                let back = (self.cam.eye() - c).normalize_or(self.cam.back());
+                let side = round(back, r);
+                paint.add(Shape::convex_polygon(side.clone(), pal.accent.gamma_multiply(0.16), Stroke::NONE));
+                // Lines round it make it a ball rather than a disc.
+                let u = (self.cam.up() + back * 0.35).normalize();
+                for axis in [u, u.cross(back).normalize_or(self.cam.right())] {
+                    paint.extend(Shape::dashed_line(&round(axis, r), Stroke::new(1.2, pal.accent), 5.0, 4.0));
+                }
+                draw(side, 1.8, pal.accent);
+                "Through"
+            }
+            k => {
+                draw(round(n, r), 2.0, pal.accent);
+                // A pin standing on the surface shows which way it faces.
+                let pin: Vec<Pos2> = [c, c + n * r.max(self.cam.pixel(rect, c) * 14.0) * 0.6].iter().filter_map(|q| self.cam.project(rect, *q)).collect();
+                draw(pin, 1.6, pal.accent);
+                match k {
+                    BrushKind::Fill if self.reading_folds() => "Reading the folds…",
+                    BrushKind::Fill => "Fill",
+                    _ => "Surface",
+                }
+            }
+        };
+        let text = at + vec2(16.0, 18.0);
+        let own = paint.layout_no_wrap(name.into(), FontId::proportional(12.0), pal.text);
+        paint.rect_filled(Rect::from_min_size(text, own.size()).expand2(vec2(6.0, 3.0)), 5.0, pal.panel.gamma_multiply(0.9));
+        paint.galley(text, own, pal.text);
     }
 
     fn stop_dots(&self, rect: Rect) -> Vec<Pos2> {
@@ -493,8 +541,12 @@ impl App {
         let Some(pos) = resp.interact_pointer_pos().or(self.hover) else { return };
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
 
+        self.read_folds();
+        let over = self.hover.filter(|h| rect.contains(*h) && self.drag == Drag::None).and_then(|h| self.seen_ray(rect, h));
+        self.show_fill(over);
+
         // Painting starts on the press itself, everything else once the pointer moves.
-        if self.tool == Tool::Paint && self.busy.is_none() && !mods.command && self.also.is_empty() && resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) && self.drag == Drag::None {
+        if self.tool == Tool::Paint && self.busy.is_none() && !self.prefs.brush.frame() && !mods.command && self.also.is_empty() && resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) && self.drag == Drag::None {
             if let Some((o, d)) = self.seen_ray(rect, pos) {
                 if self.current().is_some_and(|p| !p.pin && p.surf.pick(o, d).is_some()) && self.part_at(rect, pos).is_some_and(|h| Some(h.0) == self.selected) {
                     self.begin_paint();
@@ -511,12 +563,12 @@ impl App {
             Drag::Orbit => self.cam.orbit(delta),
             Drag::Pan => self.cam.pan(delta, rect),
             Drag::Paint { erase } => {
-                if delta != Vec2::ZERO && self.prefs.brush != BrushKind::Fill {
+                if delta != Vec2::ZERO {
                     // Fill the gaps of a quick stroke.
                     let from = pos - delta;
                     let step = self
                         .current()
-                        .map_or(8.0, |p| (self.prefs.brush_size / self.cam.pixel(rect, p.bounds.center())) as f32 * 0.4)
+                        .map_or(8.0, |p| (self.brush() / self.cam.pixel(rect, p.bounds.center())) as f32 * 0.4)
                         .max(3.0);
                     let n = ((delta.length() / step).ceil() as usize).clamp(1, 24);
                     for i in 1..=n {
@@ -565,17 +617,33 @@ impl App {
                 }
             }
             Drag::Slice(_) => {}
+            Drag::Frame { .. } => match self.prefs.brush {
+                BrushKind::Box => {
+                    let r = Rect::from_two_pos(origin, pos);
+                    self.frame = vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+                }
+                _ if self.frame.last().is_none_or(|l| l.distance(pos) > 3.0) => self.frame.push(pos),
+                _ => {}
+            },
         }
         if self.drag != Drag::None && !ui.input(|i| i.pointer.any_down()) {
             let was = std::mem::replace(&mut self.drag, Drag::None);
             match was {
                 Drag::Slice(from) => self.slice(rect, from, pos),
-                Drag::Paint { .. } | Drag::Slide { .. } | Drag::Tilt { .. } => self.preview(),
+                Drag::Paint { erase } => {
+                    self.look_over(!erase);
+                    self.preview();
+                }
+                Drag::Slide { .. } | Drag::Tilt { .. } => self.preview(),
+                Drag::Frame { erase } => {
+                    let line = std::mem::take(&mut self.frame);
+                    self.paint_frame(rect, line, erase);
+                }
                 _ => {}
             }
         }
         if (std::mem::take(&mut self.press) || resp.clicked()) && self.busy.is_none() {
-            self.click(rect, pos, mods.command);
+            self.click(rect, pos, mods);
         }
         if resp.double_clicked() && self.tool == Tool::Plane && self.busy.is_none() {
             // Bring the plane to the spot.
@@ -635,11 +703,14 @@ impl App {
         if self.tool == Tool::Slice {
             return Drag::Slice(p);
         }
+        if self.tool == Tool::Paint && self.prefs.brush.frame() && !mods.command && self.also.is_empty() && self.current().is_some_and(|p| !p.pin) {
+            return Drag::Frame { erase: mods.shift };
+        }
         Drag::Orbit
     }
 
-    fn click(&mut self, rect: Rect, p: Pos2, more: bool) {
-        if more {
+    fn click(&mut self, rect: Rect, p: Pos2, mods: Modifiers) {
+        if mods.command {
             if let Some((id, ..)) = self.part_at(rect, p) {
                 self.choose_also(id);
             }
@@ -652,7 +723,7 @@ impl App {
             }
             return;
         }
-        if self.pulled() && self.tool.painting() {
+        if self.pulled() && self.paint_shown() {
             // Back together first: there is nothing to draw on while it is apart.
             self.peek = false;
             return;
@@ -673,6 +744,7 @@ impl App {
             self.select(Some(id));
         }
         match self.tool {
+            Tool::Part if same && mods.shift => self.take_part_too(o, d),
             Tool::Part => self.take_part(o, d),
             Tool::Outline if same => self.outline_click(o, d, false),
             _ => {}
@@ -719,6 +791,7 @@ impl App {
         // Point it up, so the first piece is the upper one.
         let n = if n.z < -1e-6 { -n } else { n };
         let c = self.current().map_or(DVec3::ZERO, |p| p.bounds.center());
+        self.drop_paint();
         self.plane = Some((c - n * (c - o).dot(n), n));
         self.only.clear();
         self.preview();
@@ -859,3 +932,16 @@ fn plane_frame(b: &Aabb, o: DVec3, n: DVec3, off: DVec3, c: Color32, out: &mut V
     }
 }
 
+
+/// Moves the start of a ray to where the section leaves something to see.
+pub fn into_view(section: Option<Section>, o: DVec3, d: DVec3) -> Option<DVec3> {
+    let Some((n, at)) = section.map(|s| s.plane()) else { return Some(o) };
+    let (out, toward) = (o.dot(n) - at, -d.dot(n));
+    if out <= 0.0 {
+        Some(o)
+    } else if toward > 1e-9 {
+        Some(o + d * (out / toward))
+    } else {
+        None
+    }
+}

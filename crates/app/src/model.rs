@@ -95,6 +95,8 @@ pub enum Spec {
     },
 }
 
+const PATCH: &str = "This is only a flat patch of the surface, so there is nothing to cut off. Paint all the way round, or take the whole part.";
+
 /// A checked cut, waiting for the person to press Cut.
 pub struct Plan {
     pub surf: Arc<Surface>,
@@ -106,18 +108,41 @@ pub struct Plan {
     pub peel: Option<f64>,
     /// Thickness of a layer the cut leaves that is too thin to print.
     pub layer: Option<f64>,
+    /// Only the largest painted area is cut off. The others are just patches.
+    pub stray: bool,
 }
 
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
+    let all = plan_all(s, spec, k);
+    // A patch painted elsewhere by accident shouldn't stand in the way of the rest.
+    if let (Spec::Painted { mask, smooth, flat }, false) = (spec, matches!(&all, Ok(p) if p.peel.is_none() && !dabbed(&p.pieces))) {
+        if let Some(mask) = s.largest_area(mask).filter(|_| mask.contains(&false)) {
+            let main = Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat };
+            if let Some(p) = plan_all(s, &main, k).ok().filter(|p| p.peel.is_none()) {
+                return Ok(Plan { stray: true, ..p });
+            }
+        }
+    }
+    all
+}
+
+/// Whether something else than the main part would come off that is only a dab of paint: hardly
+/// more surface outside than its cut face has.
+fn dabbed(p: &Pieces) -> bool {
+    let area = |m: &TriMesh| (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum::<f64>();
+    let most = p.parts.iter().zip(&p.positive).filter(|x| *x.1).map(|x| x.0.volume()).fold(0.0, f64::max);
+    (0..p.parts.len()).filter(|&i| p.positive[i] && p.parts[i].volume() < most * 0.1).any(|i| {
+        let cut: f64 = p.faces.iter().filter(|f| f.a == i || f.b == i).map(|f| area(&f.skin)).sum();
+        cut > 0.0 && area(&p.parts[i]) - cut < cut * 1.2
+    })
+}
+
+fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
     // A plane through one spot of a seam.
     let through = |r: &cut::Ring, o: DVec3, n: DVec3| (cut::plane_field(&s.m, o, n), Some((o, n, vec![r.p[0]])));
     let run = |field: Vec<f64>, only: Option<(DVec3, DVec3, Vec<DVec3>)>, flat: bool| {
         let rings = cut::rings(&s.m, &s.nb, &field);
-        let chosen: Option<Vec<usize>> = match &only {
-            Some((o, n, p)) => Some(cut::rings_near(&s.m, &rings, *o, *n, p)),
-            None if !flat => Some(seams(&rings)),
-            None => None,
-        };
+        let chosen: Option<Vec<usize>> = only.as_ref().map(|(o, n, p)| cut::rings_near(&s.m, &rings, *o, *n, p));
         let reach = match (only, spec) {
             (Some(_), _) => cut::Reach::Here,
             (None, Spec::Painted { .. }) => cut::Reach::Painted,
@@ -129,6 +154,7 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
         };
         cut::cut_shells(&s.m, &s.nb, s.shells(), &field, chosen.as_deref(), flat, reach).map(|p| (p, shown))
     };
+    let along = |f: Vec<f64>| cut::cut_painted(s, &f).map(|(p, r)| (p, r.into_iter().map(|r| r.p).collect::<Vec<_>>()));
     let done = match spec {
         Spec::Plane { o, n, only } => run(cut::plane_field(&s.m, *o, *n), (!only.is_empty()).then(|| (*o, *n, only.clone())), true),
         Spec::Painted { mask, smooth, flat } => {
@@ -155,21 +181,22 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
                     };
                     match flat.filter(same) {
                         Some(p) => Ok(p),
-                        None => run(f, None, false),
+                        None => along(f),
                     }
                 }
-                None => run(f, None, false),
+                None => along(f),
             }
         }
     };
     let (pieces, rings) = done.map_err(|e| match (e, spec) {
-        (cut::CutError::Misses, Spec::Painted { mask, .. }) if mask.contains(&true) => "This is only a flat patch of the surface, so there is nothing to cut off. Paint all the way round, or take the whole part.".into(),
+        (cut::CutError::Misses, Spec::Painted { mask, .. }) if mask.contains(&true) => PATCH.into(),
         (cut::CutError::Misses, Spec::Painted { .. }) => "Paint the area you want to cut off.".into(),
+        (cut::CutError::StillJoined, Spec::Painted { .. }) => "The paint doesn't go all the way round yet. Turn the model and paint the sides you missed, or take the whole part.".into(),
         _ => e.to_string(),
     })?;
     let total: f64 = s.m.volume();
     if pieces.parts.iter().any(|p| p.volume() < total * 1e-7) {
-        return Err("This is only a flat patch of the surface, so there is nothing to cut off. Paint all the way round, or take the whole part.".into());
+        return Err(PATCH.into());
     }
     // A wing painted all over is thin too, but it comes off at a small face.
     let area = |m: &TriMesh| (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum::<f64>();
@@ -181,7 +208,7 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
     // Nobody wants keys on a skin.
     let joints = if peel.is_some() { vec![] } else { joints::place(&s.m, &s.tree, &pieces.faces, k) };
     let layer = keymaster_core::thin::layer(&s.m, &s.tree, &pieces.faces, k.thinnest);
-    Ok(Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings, peel, layer })
+    Ok(Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings, peel, layer, stray: false })
 }
 
 /// The seams among the lines round a painted area. Crumbs where the brush just missed a triangle
@@ -268,7 +295,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings) 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![], peel: None, layer: None };
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![], peel: None, layer: None, stray: false };
                     let (got, w) = finish(&p, &pl);
                     warnings.extend(w);
                     next.extend(got);
@@ -319,8 +346,14 @@ pub enum Done {
     Update(Box<crate::update::State>),
     /// The natural parts of a surface, or nothing where the search failed.
     Parts(Arc<Surface>, Option<Arc<crate::natural::Found>>),
+    /// The surface that was being read is known now.
+    Folds,
     /// The walls of a surface thinner than this many millimeters.
     Thin(Arc<Surface>, f64, Option<crate::thinview::Found>),
+    /// The paint on a surface was changed by a button or a frame. With a finer mesh, the paint is on that.
+    Painted { on: Arc<Surface>, finer: Option<Arc<Surface>>, mask: Vec<bool> },
+    /// Slivers to close in the paint as it was at this count of changes, then spots that look missed.
+    Missed { on: Arc<Surface>, changes: u64, close: Vec<usize>, missed: Vec<usize>, spots: usize },
 }
 
 pub fn load(paths: Vec<PathBuf>, first_color: usize) -> Done {
@@ -610,5 +643,20 @@ mod tests {
             assert_eq!((p.pieces.parts.len(), p.joints.len()), (2, 0));
             assert!(plan(&s, &spec(vec![true; 24]), &Settings::default()).is_err());
         }
+    }
+
+    /// An accidental dab elsewhere doesn't stop the cut, and a flat patch alone is explained.
+    #[test]
+    fn a_stray_dab_is_left_out() {
+        let s = Surface::new(box_mesh(DVec3::ZERO, DVec3::new(10.0, 10.0, 40.0)));
+        let mut none = vec![false; s.m.t.len()];
+        let s = Arc::new(Surface::new(s.refine(|_, _| 1.0, &mut none).unwrap()));
+        let paint = |f: &dyn Fn(DVec3) -> bool| Spec::Painted { mask: Arc::new((0..s.m.t.len()).map(|t| f(s.m.centroid(t))).collect()), smooth: 14, flat: false };
+        let dab = |c: DVec3| c.distance(DVec3::new(5.0, 0.0, 8.0)) < 2.5;
+        let p = plan(&s, &paint(&|c| c.z > 25.0 || dab(c)), &Settings::default()).unwrap();
+        assert!(p.stray && p.pieces.parts.len() == 2);
+        let p = plan(&s, &paint(&|c| c.z > 25.0), &Settings::default()).unwrap();
+        assert!(!p.stray && p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
+        assert!(plan(&s, &paint(&|_| false), &Settings::default()).is_err());
     }
 }

@@ -50,7 +50,7 @@ pub fn step(a: &mut App) {
     }
     s.frames += 1;
     // Let work finish and the picture settle between steps.
-    let settled = a.busy.is_none() && !a.finding_parts() && !a.finding_thin() && !a.checking() && s.shot.is_none() && s.frames > 8;
+    let settled = a.busy.is_none() && !a.finding_parts() && !a.finding_thin() && !a.reading_folds() && !a.checking() && !a.paint.as_ref().is_some_and(|p| p.looking) && s.shot.is_none() && s.frames > 8;
     if settled {
         s.frames = 0;
         if let Some(l) = s.steps.pop_front() {
@@ -81,22 +81,58 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         // Rays: from a point, along a direction, in model space.
         "limb" => a.across_limb(v(1), v(4)),
         "part" => a.take_part(v(1), v(4)),
+        "part-too" => a.take_part_too(v(1), v(4)),
         "bigger" => a.resize_part(true),
         "smaller" => a.resize_part(false),
         // Where the pointer would be, in points.
         "point" if w.len() == 3 => a.pointer = Some(eframe::egui::pos2(n(1) as f32, n(2) as f32)),
         "whole" => a.whole_part_instead(),
-        "crease" => {
+        "area-size" => {
             a.prefs.brush = crate::app::BrushKind::Fill;
-            a.prefs.crease = n(1);
+            a.prefs.area_size = n(1);
         }
         "anywhere" => a.prefs.whole = n(1) == 0.0,
         "resin" => {
             a.prefs.suit(n(1) > 0.0);
             a.refresh_keys();
         }
-        "dab" => a.dab(v(1), v(4), false),
+        "dab" => {
+            a.folds.done.clear();
+            a.dab(v(1), v(4), false)
+        },
+        // The next touch of a stroke.
+        "drag" => a.dab(v(1), v(4), false),
         "stroke" => a.begin_paint(),
+        // One touch of a stroke with the pointer at this place, in points.
+        "touch" => {
+            let (o, d) = a.cam.ray(a.view, eframe::egui::pos2(n(1) as f32, n(2) as f32));
+            a.dab(o, d, false);
+        }
+        "fill-size" => a.prefs.fill_size = n(1),
+        // The end of a stroke.
+        "lift" => {
+            a.look_over(true);
+            a.preview();
+        }
+        "fill-gaps" => a.fill_gaps(),
+        "grow" => a.grow_paint(n(1) >= 0.0),
+        "clear" => a.clear(),
+        "painted" => {
+            let t = a.paint.as_ref().map_or("nothing painted".into(), |p| format!("{} painted, {} spots missed", p.mask.iter().filter(|m| **m).count(), p.missed.1));
+            s.note(&format!("  {t}"));
+        }
+        // The kind of brush, by its place in the row.
+        "brush-kind" => {
+            use crate::app::BrushKind::*;
+            a.prefs.brush = [Surface, Ball, Fill, Box, Lasso][(n(1) as usize).min(4)];
+        }
+        // Corners of a box in points, then 1 to take what is behind as well.
+        "box" => {
+            use eframe::egui::{pos2, Rect};
+            let r = Rect::from_two_pos(pos2(n(1) as f32, n(2) as f32), pos2(n(3) as f32, n(4) as f32));
+            a.prefs.behind = n(5) > 0.0;
+            a.paint_frame(a.view, vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], false);
+        }
         "preview" => a.preview(),
         "point" => a.outline_click(v(1), v(4), false),
         "close" => a.outline_click(DVec3::ZERO, DVec3::X, true),

@@ -146,6 +146,41 @@ pub fn cut_but_tips(
     Ok(Some(cut_shells(m, nb, s.shells(), &field, Some(&chosen), true, Reach::Everywhere).unwrap_or(whole)))
 }
 
+/// Cuts along the edge of a painted area. Crumbs the paint leaves or misses at one short ring
+/// stay with their neighbor instead of coming off. Also gives the rings that were cut.
+pub fn cut_painted(s: &Surface, field: &[f64]) -> Result<(Pieces, Vec<Ring>), CutError> {
+    /// A piece smaller than this share of the whole is a crumb.
+    const CRUMB: f64 = 5e-6;
+    /// So is one up to this share, at a ring that is short next to the longest.
+    const SMALL: f64 = 2e-3;
+    const SHORT: f64 = 0.04;
+    let (m, nb) = (&s.m, &s.nb);
+    let cut = |chosen: Option<&[usize]>| cut_within(m, nb, s.shells(), field, chosen, false, Reach::Painted, Some(&s.tree));
+    let all = rings(m, nb, field);
+    let whole = cut(None)?;
+    let (total, long) = (m.volume(), all.first().map_or(0.0, |r| r.length));
+    let mut keep = vec![true; all.len()];
+    for (i, p) in whole.parts.iter().enumerate() {
+        let mut on = whole.faces.iter().filter(|f| f.a == i || f.b == i);
+        let (Some(f), None) = (on.next(), on.next()) else { continue };
+        let volume = p.volume();
+        let at = f.frame.at(f.outline[0][0], f.height(f.outline[0][0]));
+        let near = |r: &Ring| r.p.iter().map(|q| q.distance_squared(at)).fold(f64::INFINITY, f64::min);
+        if volume > total * SMALL || f.outline.len() != 1 {
+            continue;
+        }
+        if let Some(r) = (0..all.len()).min_by(|&a, &b| near(&all[a]).total_cmp(&near(&all[b]))) {
+            keep[r] = volume > total * CRUMB && all[r].length > long * SHORT;
+        }
+    }
+    let chosen: Vec<usize> = (0..all.len()).filter(|&i| keep[i]).collect();
+    let less = (chosen.len() < all.len() && !chosen.is_empty()).then(|| cut(Some(&chosen)).ok()).flatten();
+    Ok(match less {
+        Some(p) => (p, all.into_iter().zip(keep).filter(|r| r.1).map(|r| r.0).collect()),
+        None => (whole, all),
+    })
+}
+
 /// Every closed line where the field changes sign, longest first.
 pub fn rings(m: &TriMesh, nb: &[[u32; 3]], field: &[f64]) -> Vec<Ring> {
     let scale = m.bounds().size().max_element();
@@ -323,6 +358,14 @@ pub fn cut(
 pub fn cut_shells(
     m: &TriMesh, nb: &[[u32; 3]], shells: &Shells, field: &[f64], chosen: Option<&[usize]>, flat: bool, reach: Reach,
 ) -> Result<Pieces, CutError> {
+    cut_within(m, nb, shells, field, chosen, flat, reach, None)
+}
+
+/// [`cut_shells`], where curved faces keep inside the model when its tree is given.
+#[allow(clippy::too_many_arguments)]
+fn cut_within(
+    m: &TriMesh, nb: &[[u32; 3]], shells: &Shells, field: &[f64], chosen: Option<&[usize]>, flat: bool, reach: Reach, tree: Option<&Bvh>,
+) -> Result<Pieces, CutError> {
     if nb.iter().any(|n| n.contains(&NONE)) {
         return Err(CutError::OpenMesh);
     }
@@ -455,7 +498,10 @@ pub fn cut_shells(
         let ids: Vec<u32> = group.iter().flat_map(|&r| ring_verts[r].iter().copied()).collect();
         let c = outer.iter().sum::<DVec3>() / outer.len() as f64;
         let frame = Frame::new(c, cap::loop_normal(&loops[0]));
-        let filled = cap::fill(&loops, &frame, !flat);
+        let mut filled = cap::fill(&loops, &frame, !flat);
+        if let Some(tree) = tree.filter(|_| !flat) {
+            cap::hold_inside(&mut filled, &loops, m, tree);
+        }
         if filled.rough {
             out.warnings.push("One cut face folds over itself. Try moving the cut a little.".into());
         }

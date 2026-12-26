@@ -1,5 +1,6 @@
 //! Choosing part of a surface: brush, crease fill, drawn outlines and rings round a limb.
 
+use crate::areas::Areas;
 use crate::bvh::{closest_on_tri, Bvh, Hit};
 use crate::cap::{self, Frame};
 use crate::cut::{nearest_ring, plane_rings, section, Ring};
@@ -19,10 +20,11 @@ pub struct Surface {
     at: Vec<u32>,
     round: Vec<u32>,
     shells: OnceLock<Shells>,
+    areas: OnceLock<Areas>,
 }
 
 /// Neighbors whose directions agree less than this meet in a crease.
-const CREASED: f64 = 0.88;
+pub(crate) const CREASED: f64 = 0.88;
 
 impl Surface {
     pub fn new(m: TriMesh) -> Surface {
@@ -42,12 +44,41 @@ impl Surface {
                 next[k as usize] += 1;
             }
         }
-        Surface { m, nb, tree, at, round, shells: OnceLock::new() }
+        Surface { m, nb, tree, at, round, shells: OnceLock::new(), areas: OnceLock::new() }
     }
 
     /// The closed shells the model is made of. Worked out once, when first needed.
     pub fn shells(&self) -> &Shells {
         self.shells.get_or_init(|| Shells::new(&self.m, &self.nb))
+    }
+
+    /// What belongs together on it. Takes seconds on a large model, once.
+    pub fn areas(&self) -> &Areas {
+        self.areas.get_or_init(|| Areas::new(self))
+    }
+
+    pub fn areas_known(&self) -> bool {
+        self.areas.get().is_some()
+    }
+
+    /// The surface after some of its triangles were divided. What was found out about it stays.
+    pub fn divided_into(&self, m: TriMesh) -> Surface {
+        let s = Surface::new(m);
+        if let Some(a) = self.areas.get() {
+            let patch = (0..s.m.t.len()).into_par_iter().map(|t| self.tree.nearest(&self.m, s.m.centroid(t)).map_or(0, |h| a.patch[h.tri])).collect();
+            let _ = s.areas.set(a.on(patch));
+        }
+        s
+    }
+
+    /// `refine`, with a new surface as the answer.
+    pub fn refined(&self, longest: impl Fn(&TriMesh, usize) -> f64, painted: &mut Vec<bool>) -> Option<Surface> {
+        let Some(a) = self.areas.get() else { return self.refine(longest, painted).map(Surface::new) };
+        let mut both: Vec<(bool, u32)> = painted.iter().copied().zip(a.patch.iter().copied()).collect();
+        let s = Surface::new(self.refine(longest, &mut both)?);
+        *painted = both.iter().map(|b| b.0).collect();
+        let _ = s.areas.set(a.on(both.into_iter().map(|b| b.1).collect()));
+        Some(s)
     }
 
     pub fn around(&self, v: u32) -> &[u32] {
@@ -82,19 +113,10 @@ impl Surface {
         out
     }
 
-    /// Everything reachable without crossing an edge sharper than `angle` degrees.
-    pub fn fill_to_creases(&self, tri: usize, angle: f64) -> Vec<usize> {
-        let limit = angle.to_radians().cos();
-        self.flood_from(tri, |t, k, n| {
-            let _ = k;
-            self.m.normal(t).dot(self.m.normal(n)) >= limit
-        })
-    }
-
-    fn flood_from(&self, tri: usize, pass: impl Fn(usize, usize, usize) -> bool) -> Vec<usize> {
+    fn flood_from(&self, from: &[usize], pass: impl Fn(usize, usize, usize) -> bool) -> Vec<usize> {
         let mut seen = vec![false; self.m.t.len()];
-        seen[tri] = true;
-        let mut out = vec![tri];
+        from.iter().for_each(|&t| seen[t] = true);
+        let mut out = from.to_vec();
         let mut i = 0;
         while i < out.len() {
             let t = out[i];
@@ -200,7 +222,7 @@ impl Surface {
             }
         }
         let total: f64 = {
-            let shell = self.flood_from(*starts.first()?, |_, _, _| true);
+            let shell = self.flood_from(&[*starts.first()?], |_, _, _| true);
             self.area(&shell)
         };
         let mut best: Option<(f64, Vec<usize>)> = None;
@@ -209,7 +231,7 @@ impl Surface {
             if seen.contains(&s) {
                 continue;
             }
-            let side = self.flood_from(s, |t, k, _| {
+            let side = self.flood_from(&[s], |t, k, _| {
                 let (a, b) = (self.m.t[t][k], self.m.t[t][(k + 1) % 3]);
                 !walls.contains(&(a.min(b), a.max(b)))
             });
@@ -445,12 +467,58 @@ impl Surface {
                 .collect();
             band.iter().zip(next).for_each(|(&v, x)| f[v as usize] = x);
         }
+        let mut all: Vec<u32> = near.keys().copied().collect();
+        all.sort_unstable();
+        self.drop_crumbs(&mut f, &all);
         f
+    }
+
+    /// Smoothing can leave specks of one side in the other, and the paint can miss a triangle. They
+    /// go with what is round them, so the cut makes no crumbs of its own.
+    fn drop_crumbs(&self, f: &mut [f64], band: &[u32]) {
+        /// Largest speck, against the whole surface.
+        const SPECK: f64 = 2e-5;
+        let m = &self.m;
+        let around = |v: u32| self.around(v).iter().copied();
+        let own = |v: u32| around(v).map(|t| m.cross(t as usize).length() / 6.0).sum::<f64>();
+        let most = (0..m.t.len()).into_par_iter().map(|t| m.cross(t).length() / 2.0).sum::<f64>() * SPECK;
+        let mut seen: HashSet<u32> = HashSet::new();
+        for &first in band {
+            if !seen.insert(first) {
+                continue;
+            }
+            let side = f[first as usize] >= 0.0;
+            let (mut speck, mut i, mut size, mut edge) = (vec![first], 0, 0.0, false);
+            while i < speck.len() && size <= most {
+                size += own(speck[i]);
+                for k in around(speck[i]).flat_map(|t| m.t[t as usize]) {
+                    if (f[k as usize] >= 0.0) != side {
+                        edge = true;
+                    } else if seen.insert(k) {
+                        speck.push(k);
+                    }
+                }
+                i += 1;
+            }
+            if i == speck.len() && size <= most && edge {
+                speck.iter().for_each(|&v| f[v as usize] = if side { -f[v as usize].max(1e-9) } else { -f[v as usize] });
+            } else {
+                // A large side was looked at only in part; the rest of it needs no second look.
+                let mut left: Vec<u32> = speck.split_off(i.min(speck.len()));
+                while let Some(v) = left.pop() {
+                    for k in around(v).flat_map(|t| m.t[t as usize]) {
+                        if (f[k as usize] >= 0.0) == side && seen.insert(k) {
+                            left.push(k);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Splits triangles until none has an edge longer than `longest` says for it.
     /// Returns `None` when nothing had to change. `painted` follows along.
-    pub fn refine(&self, longest: impl Fn(&TriMesh, usize) -> f64, painted: &mut Vec<bool>) -> Option<TriMesh> {
+    pub fn refine<T: Copy>(&self, longest: impl Fn(&TriMesh, usize) -> f64, painted: &mut Vec<T>) -> Option<TriMesh> {
         let mut m: Option<TriMesh> = None;
         for _ in 0..12 {
             let cur = m.as_ref().unwrap_or(&self.m);
@@ -500,7 +568,7 @@ impl Surface {
     }
 }
 
-fn split(t: &[u32; 3], e: [Option<u32>; 3], v: &[DVec3], out: &mut Vec<[u32; 3]>) {
+pub(crate) fn split(t: &[u32; 3], e: [Option<u32>; 3], v: &[DVec3], out: &mut Vec<[u32; 3]>) {
     let n = e.iter().flatten().count();
     let turn = |k: usize| ([t[k], t[(k + 1) % 3], t[(k + 2) % 3]], [e[k], e[(k + 1) % 3], e[(k + 2) % 3]]);
     match n {

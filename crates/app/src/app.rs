@@ -6,7 +6,7 @@ use crate::render::{GpuMesh, Renderer};
 use crate::update;
 use eframe::egui::{self, Context, Pos2, ViewportCommand};
 use keymaster_core::bvh::closest_on_tri;
-use keymaster_core::glam::{DAffine3, DVec3};
+use keymaster_core::glam::{DAffine3, DVec2, DVec3};
 use keymaster_core::joints::{self, Kind, Settings, Shape};
 use keymaster_core::mesh::{Aabb, TriMesh};
 use keymaster_core::select::Surface;
@@ -32,6 +32,10 @@ impl Tool {
     pub fn planar(self) -> bool {
         matches!(self, Tool::Plane | Tool::Part | Tool::Slice)
     }
+    /// Tools whose cut carries over to the painting tools and back.
+    pub fn picking(self) -> bool {
+        matches!(self, Tool::Part | Tool::Slice)
+    }
     pub fn painting(self) -> bool {
         matches!(self, Tool::Paint | Tool::Outline)
     }
@@ -42,6 +46,15 @@ pub enum BrushKind {
     Surface,
     Ball,
     Fill,
+    /// Frames drawn on the screen: two corners, or a free line.
+    Box,
+    Lasso,
+}
+
+impl BrushKind {
+    pub fn frame(self) -> bool {
+        matches!(self, BrushKind::Box | BrushKind::Lasso)
+    }
 }
 
 /// Everything remembered between runs. Unknown or missing fields fall back to defaults.
@@ -69,7 +82,14 @@ pub struct Prefs {
     pub magnet_height: f64,
     pub brush: BrushKind,
     pub brush_size: f64,
-    pub crease: f64,
+    /// Fill starts from everything this close to the pointer.
+    pub fill_size: f64,
+    /// How much Fill takes at once: 0 for small details, 100 for whole parts.
+    pub area_size: f64,
+    /// Widest gap the Fill gaps button closes.
+    pub gap_width: f64,
+    /// Box and Lasso also take what is hidden behind.
+    pub behind: bool,
     pub smooth: f64,
     pub flat: bool,
     pub snap: bool,
@@ -108,7 +128,10 @@ impl Default for Prefs {
             magnet_height: k.magnet_height,
             brush: BrushKind::Surface,
             brush_size: 6.0,
-            crease: 30.0,
+            fill_size: 1.0,
+            area_size: 55.0,
+            gap_width: 4.0,
+            behind: false,
             smooth: 14.0,
             flat: false,
             snap: true,
@@ -181,11 +204,22 @@ pub struct Paint {
     /// Corners clicked with the outline tool.
     pub stops: Vec<u32>,
     pub line: Vec<u32>,
+    /// Counts changes, so an answer about older paint is known to be stale.
+    pub changes: u64,
+    /// Presses of Grow that Shrink takes back exactly.
+    pub grown: usize,
+    growing: bool,
+    /// Being looked over for missed spots.
+    pub looking: bool,
+    /// Triangles that look missed, and how many spots they make up.
+    pub missed: (Vec<usize>, usize),
+    /// They are marked on the model.
+    marked: bool,
 }
 
 impl Paint {
     fn new(s: &Arc<Surface>) -> Paint {
-        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], stops: vec![], line: vec![] }
+        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, looking: false, missed: Default::default(), marked: false }
     }
     pub fn any(&self) -> bool {
         self.mask.iter().any(|m| *m)
@@ -258,6 +292,7 @@ pub struct App {
     /// Cut only at these spots on it. Empty cuts everything the plane crosses.
     pub only: Vec<DVec3>,
     pub natural: crate::natural::Parts,
+    pub folds: crate::folds::Folds,
     pub paint: Option<Paint>,
     /// Cuts for the printer tool, along each axis.
     pub grid: [usize; 3],
@@ -286,6 +321,10 @@ pub struct App {
     pub update: update::State,
     last_check: f64,
     pub drag: crate::viewport::Drag,
+    /// The frame being drawn with Box or Lasso.
+    pub frame: Vec<Pos2>,
+    /// Where the 3D view is on the screen.
+    pub view: egui::Rect,
     pub hover: Option<Pos2>,
     pub scale: f64,
     /// Stands in for the mouse in scripts.
@@ -297,6 +336,27 @@ pub struct App {
 
 /// Longest edge at the rim of the brush, against its radius.
 const RIM: f64 = 0.12;
+/// Gaps up to this share of the model's size are closed after each stroke.
+const SLIVER: f64 = 0.005;
+/// How far one press of Grow or Shrink moves the edge, against the model's size.
+const GROW: f64 = 0.01;
+
+/// Whether a line on the screen runs through a triangle or lies inside it.
+fn crosses(line: &[DVec2], t: [DVec2; 3]) -> bool {
+    let (lo, hi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
+    let side = |a: DVec2, b: DVec2, p: DVec2| (b - a).perp_dot(p - a) > 0.0;
+    (0..line.len()).any(|i| {
+        let (a, b) = (line[i], line[(i + 1) % line.len()]);
+        if a.max(b).cmplt(lo).any() || a.min(b).cmpgt(hi).any() {
+            return false;
+        }
+        let meets = |k: usize| {
+            let (c, d) = (t[k], t[(k + 1) % 3]);
+            side(a, b, c) != side(a, b, d) && side(c, d, a) != side(c, d, b)
+        };
+        (0..3).any(meets) || keymaster_core::cap::inside(a, &t)
+    })
+}
 
 impl App {
     pub fn new(cc: &eframe::CreationContext) -> Result<App, String> {
@@ -323,6 +383,7 @@ impl App {
             plane: None,
             only: vec![],
             natural: Default::default(),
+            folds: Default::default(),
             paint: None,
             grid: [0; 3],
             spread: 0.0,
@@ -344,6 +405,8 @@ impl App {
             update: update::State::Idle,
             last_check: f64::NEG_INFINITY,
             drag: crate::viewport::Drag::None,
+            frame: vec![],
+            view: egui::Rect::NOTHING,
             hover: None,
             scale: 100.0,
             pointer: None,
@@ -408,7 +471,7 @@ impl App {
 
     pub fn poll(&mut self) {
         while let Ok(d) = self.jobs.1.try_recv() {
-            if !matches!(d, Done::Update(_) | Done::Parts(..) | Done::Thin(..)) {
+            if !matches!(d, Done::Update(_) | Done::Parts(..) | Done::Thin(..) | Done::Folds | Done::Missed { .. }) {
                 self.busy = None;
             }
             match d {
@@ -477,6 +540,9 @@ impl App {
                 Done::Failed(e) => self.say(e, true),
                 Done::Update(s) => self.update = *s,
                 Done::Parts(s, f) => self.parts_found(s, f),
+                Done::Folds => self.folds_read(),
+                Done::Painted { on, finer, mask } => self.painted(on, finer, mask),
+                Done::Missed { on, changes, close, missed, spots } => self.missed(on, changes, close, (missed, spots)),
                 Done::Thin(s, l, f) => self.thin_found(Arc::as_ptr(&s) as usize, l, f),
             }
         }
@@ -535,6 +601,7 @@ impl App {
             let keys = self.key_meshes(&plan);
             Ready { plan, pieces, keys }
         }));
+        self.mark_missed();
     }
 
     fn key_meshes(&self, plan: &Plan) -> Vec<GpuMesh> {
@@ -568,7 +635,7 @@ impl App {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.paint.as_ref().is_some_and(|p| self.tool.painting() && !p.undo.is_empty()) || !self.undo.is_empty()
+        self.paint.as_ref().is_some_and(|p| (self.tool.painting() || self.tool.picking()) && !p.undo.is_empty()) || !self.undo.is_empty()
     }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
@@ -578,15 +645,22 @@ impl App {
         if self.busy.is_some() {
             return;
         }
-        if self.tool.painting() {
+        if self.tool.painting() || self.tool.picking() {
             if let Some((s, mask)) = self.paint.as_mut().and_then(|p| p.undo.pop()) {
+                if self.tool.picking() {
+                    self.natural.choice = None;
+                    self.plane = None;
+                    self.only.clear();
+                }
                 let p = self.paint.as_mut().unwrap();
+                p.grown = p.grown.saturating_sub(1);
                 p.stops.clear();
                 p.line.clear();
                 p.surf = s.clone();
                 p.mask = mask;
                 self.replace_surface(s);
                 self.repaint_mask();
+                self.look_over(false);
                 self.preview();
                 return;
             }
@@ -697,6 +771,12 @@ impl App {
             self.ready = None;
         }
         self.natural.choice = None;
+        // What was picked goes along, to be painted on.
+        if let (true, true, Some((o, n))) = (t.painting(), was.picking(), self.plane) {
+            let only = std::mem::take(&mut self.only);
+            self.plane = None;
+            self.add_to_paint(vec![(o, n, only)], None);
+        }
         if t == Tool::Plane && self.plane.is_none() {
             self.only.clear();
             self.center_plane(None);
@@ -720,8 +800,8 @@ impl App {
         self.peek = false;
         let settings = self.prefs.settings(self.swap);
         let spec = match self.tool {
-            t if t.planar() => self.plane.map(|(o, n)| Spec::Plane { o, n, only: self.only.clone() }),
-            t if t.painting() => self.paint.as_ref().filter(|p| p.any()).map(|p| Spec::Painted {
+            t if t.planar() && !self.paint_shown() => self.plane.map(|(o, n)| Spec::Plane { o, n, only: self.only.clone() }),
+            _ if self.paint_shown() => self.paint.as_ref().filter(|p| p.any()).map(|p| Spec::Painted {
                 mask: Arc::new(p.mask.clone()),
                 smooth: self.prefs.smooth as usize,
                 flat: self.prefs.flat,
@@ -985,7 +1065,7 @@ impl App {
     // ---- Painting
 
     /// Paint for the current part, started if need be.
-    fn paint_on(&mut self) -> Option<&mut Paint> {
+    pub fn paint_on(&mut self) -> Option<&mut Paint> {
         let s = self.current().filter(|p| !p.pin)?.surf.clone();
         if self.paint.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.surf, &s)) {
             self.paint = Some(Paint::new(&s));
@@ -994,9 +1074,11 @@ impl App {
     }
 
     pub fn begin_paint(&mut self) {
+        self.folds.done.clear();
         if let Some(p) = self.paint_on() {
             let s = (p.surf.clone(), p.mask.clone());
             p.undo.push(s);
+            p.grown = 0;
             if p.undo.len() > 30 {
                 p.undo.remove(0);
             }
@@ -1007,15 +1089,16 @@ impl App {
     fn replace_surface(&mut self, s: Arc<Surface>) {
         let id = self.selected;
         if let Some(p) = self.parts.iter_mut().find(|p| Some(p.id) == id) {
-            p.surf = s;
+            let was = std::mem::replace(&mut p.surf, s.clone());
+            self.keep_parts(&was, &s);
         }
         self.trim_gpu();
     }
 
     fn refine(&mut self, longest: impl Fn(&TriMesh, usize) -> f64) -> bool {
         let Some(p) = self.paint_on() else { return false };
-        let Some(m) = p.surf.clone().refine(longest, &mut p.mask) else { return false };
-        let s = Arc::new(Surface::new(m));
+        let Some(s) = p.surf.clone().refined(longest, &mut p.mask) else { return false };
+        let s = Arc::new(s);
         p.surf = s.clone();
         self.replace_surface(s);
         self.repaint_mask();
@@ -1027,17 +1110,21 @@ impl App {
         let Some(p) = &self.paint else { return };
         let key = Arc::as_ptr(&p.surf) as usize;
         let g = self.gpu.entry(key).or_insert_with(|| self.render.upload(&p.surf.m, Some(&p.surf.nb)));
-        self.render.paint_all(g, &p.mask);
+        // What is lit up belongs to the surface in hand, which may just have been divided.
+        let over: &[usize] = if self.folds.tris.last().is_some_and(|t| *t < p.mask.len()) { &self.folds.tris } else { &[] };
+        self.render.paint_all(g, &p.mask, if p.marked { &p.missed.0 } else { &[] }, over);
     }
 
     /// One touch of the brush. `eye` and `dir` are a ray in the part's own space.
     pub fn dab(&mut self, eye: DVec3, dir: DVec3, erase: bool) {
-        let r = self.prefs.brush_size;
         let kind = self.prefs.brush;
-        let crease = self.prefs.crease;
+        if kind == BrushKind::Fill {
+            return self.dab_areas(eye, dir, erase);
+        }
+        let r = self.prefs.brush_size;
         let Some(p) = self.paint_on() else { return };
         let Some(mut hit) = p.surf.pick(eye, dir) else { return };
-        if kind != BrushKind::Fill {
+        {
             let at = hit.p;
             // Only coarse triangles need splitting; dense sculpts skip the search.
             let under = p.surf.tree.in_sphere(&p.surf.m, at, r);
@@ -1065,10 +1152,32 @@ impl App {
         let mut tris = match kind {
             BrushKind::Surface => p.surf.brush(&hit, r, true),
             BrushKind::Ball => p.surf.brush(&hit, r, false),
-            BrushKind::Fill => p.surf.fill_to_creases(hit.tri, crease),
+            BrushKind::Fill | BrushKind::Box | BrushKind::Lasso => return,
         };
         tris.retain(|&t| p.mask[t] == erase);
+        self.dab_on(tris, erase);
+    }
+
+    /// One touch of Fill.
+    fn dab_areas(&mut self, eye: DVec3, dir: DVec3, erase: bool) {
+        let Some(s) = self.paint_on().map(|p| p.surf.clone()) else { return };
+        if !s.areas_known() {
+            return self.read_folds();
+        }
+        let mut under = self.fill_at(&s, eye, dir);
+        under.retain(|a| !self.folds.done.contains(a));
+        let Some(d) = self.division(&s).filter(|_| !under.is_empty()) else { return };
+        let mut tris = s.in_areas(&d, &under);
+        self.folds.done.extend(under);
+        let Some(p) = &self.paint else { return };
+        tris.retain(|&t| p.mask[t] == erase);
+        self.dab_on(tris, erase);
+    }
+
+    fn dab_on(&mut self, tris: Vec<usize>, erase: bool) {
+        let Some(p) = self.paint.as_mut().filter(|_| !tris.is_empty()) else { return };
         tris.iter().for_each(|&t| p.mask[t] = !erase);
+        p.changes += 1;
         if tris.len() > 20_000 {
             self.repaint_mask();
         } else if let Some(g) = self.gpu.get(&(Arc::as_ptr(&p.surf) as usize)) {
@@ -1083,8 +1192,255 @@ impl App {
             p.stops.clear();
             p.line.clear();
         }
+        self.look_over(false);
         self.repaint_mask();
         self.preview();
+    }
+
+    /// Looks for missed spots in the background once the paint has changed. With `close`, slivers
+    /// too thin to hit with the pointer are painted right away.
+    pub fn look_over(&mut self, close: bool) {
+        let wide = self.prefs.gap_width;
+        let Some(size) = self.current().map(|p| p.bounds.size().length()) else { return };
+        let (tx, ctx) = self.sender();
+        let Some(p) = &mut self.paint else { return };
+        p.changes += 1;
+        p.missed = Default::default();
+        p.marked = false;
+        p.looking = p.any();
+        if !p.looking {
+            return;
+        }
+        let (on, changes, mut mask) = (p.surf.clone(), p.changes, p.mask.clone());
+        std::thread::spawn(move || {
+            let found = guarded(|| {
+                let slivers = if close { on.gaps(&mask, size * SLIVER, false) } else { vec![] };
+                slivers.iter().for_each(|&t| mask[t] = true);
+                let missed = on.gaps(&mask, wide, true);
+                let spots = on.spots(&missed);
+                (slivers, missed, spots)
+            });
+            let (close, missed, spots) = found.unwrap_or_default();
+            let _ = tx.send(Done::Missed { on, changes, close, missed, spots });
+            ctx.request_repaint();
+        });
+    }
+
+    fn missed(&mut self, on: Arc<Surface>, changes: u64, close: Vec<usize>, missed: (Vec<usize>, usize)) {
+        let Some(p) = self.paint.as_mut().filter(|p| Arc::ptr_eq(&p.surf, &on) && p.changes == changes) else { return };
+        p.looking = false;
+        p.missed = missed;
+        if !close.is_empty() {
+            close.iter().for_each(|&t| p.mask[t] = true);
+            self.repaint_mask();
+            self.preview();
+        }
+        self.mark_missed();
+    }
+
+    /// Whether the painted area is what would be cut off. The Part and Slice tools show it too,
+    /// until something is picked with them.
+    pub fn paint_shown(&self) -> bool {
+        self.tool.painting() || (self.tool.picking() && self.plane.is_none() && self.paint.as_ref().is_some_and(|p| p.any()))
+    }
+
+    /// A new pick takes the place of the paint. Undo brings that back.
+    pub fn drop_paint(&mut self) {
+        if self.paint.as_ref().is_some_and(|p| p.any()) {
+            self.begin_paint();
+            if let Some(p) = &mut self.paint {
+                p.mask.fill(false);
+            }
+            self.look_over(false);
+            self.repaint_mask();
+        }
+    }
+
+    /// Turns flat cuts into painted area. Alone they replace what is painted. With a spot, the
+    /// last one is added, or taken out where that spot is painted already.
+    pub fn add_to_paint(&mut self, cuts: Vec<(DVec3, DVec3, Vec<DVec3>)>, toggle: Option<DVec3>) {
+        let fresh = toggle.is_none() || cuts.len() > 1;
+        self.change_paint("Selecting", move |s, mut mask| {
+            if fresh {
+                mask.fill(false);
+            }
+            let last = cuts.len() - 1;
+            let mut finer: Option<Surface> = None;
+            for (i, (o, n, only)) in cuts.into_iter().enumerate() {
+                let on = finer.as_ref().unwrap_or(s);
+                let Ok((m, was, taken)) = on.cut_area(o, n, &only, &mask) else { continue };
+                let next = Surface::new(m);
+                let spot = toggle.filter(|_| i == last).and_then(|p| next.tree.nearest(&next.m, p));
+                let erase = spot.is_some_and(|h| was[h.tri]);
+                mask = was.iter().zip(&taken).map(|(w, t)| if *t { !erase } else { *w }).collect();
+                finer = Some(next);
+            }
+            (finer.map(|s| s.m), mask)
+        });
+    }
+
+    /// Nothing can be cut as painted, so what was missed is worth pointing out.
+    pub fn blocked(&self) -> bool {
+        self.paint_shown() && !self.checking() && self.busy.is_none() && match &self.ready {
+            Some(Ok(r)) => r.plan.peel.is_some(),
+            Some(Err(_)) => self.paint.as_ref().is_some_and(|p| p.any()),
+            None => false,
+        }
+    }
+
+    fn mark_missed(&mut self) {
+        let mark = self.blocked();
+        if let Some(p) = self.paint.as_mut().filter(|p| p.marked != (mark && !p.missed.0.is_empty())) {
+            p.marked ^= true;
+            self.repaint_mask();
+        }
+    }
+
+    /// Changes the paint in the background: gets the surface and what is painted.
+    fn change_paint(&mut self, what: &'static str, f: impl FnOnce(&Surface, Vec<bool>) -> (Option<TriMesh>, Vec<bool>) + Send + 'static) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(p) = self.paint_on() else { return };
+        let (on, mask) = (p.surf.clone(), p.mask.clone());
+        self.work(what, move || {
+            let (finer, mask) = f(&on, mask);
+            Done::Painted { finer: finer.map(|m| Arc::new(on.divided_into(m))), mask, on }
+        });
+    }
+
+    fn painted(&mut self, on: Arc<Surface>, finer: Option<Arc<Surface>>, mask: Vec<bool>) {
+        if !self.paint.as_ref().is_some_and(|p| Arc::ptr_eq(&p.surf, &on)) {
+            return;
+        }
+        let grown = self.paint.as_mut().map_or(0, |p| if std::mem::take(&mut p.growing) { p.grown + 1 } else { 0 });
+        self.begin_paint();
+        if let Some(p) = &mut self.paint {
+            p.grown = grown;
+            p.mask = mask;
+            if let Some(s) = finer {
+                p.surf = s.clone();
+                self.replace_surface(s);
+            }
+        }
+        self.look_over(false);
+        self.repaint_mask();
+        self.preview();
+    }
+
+    pub fn fill_gaps(&mut self) {
+        let wide = self.prefs.gap_width;
+        self.change_paint("Filling gaps", move |s, mut mask| {
+            s.gaps(&mask, wide, true).into_iter().for_each(|t| mask[t] = true);
+            (None, mask)
+        });
+    }
+
+    /// Takes the area next to the painted one that belongs to it most, or lets go of the one that
+    /// belongs to it least. Where there is none, the edge moves a little instead.
+    pub fn grow_paint(&mut self, out: bool) {
+        if self.busy.is_some() || !self.paint.as_ref().is_some_and(|p| p.any()) {
+            return;
+        }
+        let grown = self.paint.as_ref().map_or(0, |p| p.grown);
+        if !out && grown > 0 {
+            return self.undo();
+        }
+        let level = self.prefs.area_size / 100.0;
+        let Some(by) = self.current().map(|p| p.bounds.size().length() * GROW) else { return };
+        self.change_paint(if out { "Growing the selection" } else { "Shrinking the selection" }, move |s, mut mask| {
+            let turn = |m: &mut Vec<bool>| m.iter_mut().filter(|_| !out).for_each(|m| *m = !*m);
+            turn(&mut mask);
+            let mut finer = None;
+            match s.next_area(&s.areas().divide(level), &mask) {
+                Some(l) => l.into_iter().for_each(|t| mask[t] = true),
+                None => (finer, mask) = s.grow(&mask, by),
+            }
+            turn(&mut mask);
+            (finer, mask)
+        });
+        if let Some(p) = self.paint.as_mut().filter(|_| out) {
+            p.growing = true;
+        }
+    }
+
+    /// Paints or erases what is inside a frame drawn on the screen.
+    pub fn paint_frame(&mut self, rect: egui::Rect, outline: Vec<Pos2>, erase: bool) {
+        let Some(off) = self.current().filter(|p| !p.pin).map(|p| self.part_offset(p)) else { return };
+        let all = outline.iter().fold(egui::Rect::NOTHING, |r, p| r.union(egui::Rect::from_min_max(*p, *p)));
+        if outline.len() < 3 || all.width().max(all.height()) < 4.0 {
+            return;
+        }
+        let (cam, section, behind) = (self.cam, self.section, self.prefs.behind);
+        let line: Vec<DVec2> = outline.iter().map(|p| DVec2::new(p.x as f64, p.y as f64)).collect();
+        self.change_paint("Selecting", move |s, mut mask| {
+            let flat = |p: DVec3| cam.project(rect, p + off).map(|p| DVec2::new(p.x as f64, p.y as f64));
+            // Fine where the frame passes, so the paint ends where it was drawn.
+            let cell = cam.pixel(rect, s.m.bounds().center() + off) * 6.0;
+            let crossed = |m: &TriMesh, t: usize| {
+                let [a, b, c] = m.tri(t);
+                if a.distance(b).max(b.distance(c)).max(c.distance(a)) <= cell || (!behind && m.normal(t).dot(cam.eye() - off - a) <= 0.0) {
+                    return f64::INFINITY;
+                }
+                let on = [a, b, c].map(flat);
+                let [Some(a), Some(b), Some(c)] = on else { return f64::INFINITY };
+                if crosses(&line, [a, b, c]) { cell } else { f64::INFINITY }
+            };
+            let finer = s.refine(crossed, &mut mask).map(Surface::new);
+            let on = finer.as_ref().unwrap_or(s);
+            let sight = |p: DVec3| {
+                let d = (p + off - cam.eye()).normalize_or(DVec3::Z);
+                let hidden = section.map(|s| s.plane()).is_some_and(|(n, at)| (p + off).dot(n) > at + 1e-6);
+                let o = if hidden { None } else { crate::viewport::into_view(section, cam.eye(), d) };
+                Some((o? - off, d))
+            };
+            on.framed(&line, flat, (!behind).then_some(&sight)).into_iter().for_each(|t| mask[t] = !erase);
+            (finer.map(|s| s.m), mask)
+        });
+    }
+
+    /// Whether there is anything to clear.
+    pub fn can_clear(&self) -> bool {
+        self.busy.is_none() && !self.parts.is_empty() && (self.placing_key || !self.also.is_empty() || match self.tool {
+            Tool::Part | Tool::Slice if self.plane.is_some() => true,
+            Tool::Part | Tool::Slice | Tool::Paint | Tool::Outline => self.paint.as_ref().is_some_and(|p| p.any() || !p.stops.is_empty()),
+            Tool::Plane | Tool::Printer => true,
+        })
+    }
+
+    /// Lets go of what was set up last: more chosen parts first, then a line being drawn, then the
+    /// cut or the paint. Paint comes back with undo.
+    pub fn clear(&mut self) {
+        if !self.can_clear() {
+            return;
+        }
+        if std::mem::take(&mut self.placing_key) {
+            return;
+        }
+        if !self.also.is_empty() {
+            self.also.clear();
+            return self.preview();
+        }
+        match self.tool {
+            Tool::Part | Tool::Slice if self.plane.is_some() => {
+                self.natural.choice = None;
+                self.plane = None;
+                self.only.clear();
+                self.preview();
+            }
+            Tool::Part | Tool::Slice | Tool::Paint | Tool::Outline => match self.paint.as_mut().filter(|p| !p.stops.is_empty()) {
+                Some(p) => {
+                    p.stops.clear();
+                    p.line.clear();
+                }
+                None => self.change_mask(|_| false),
+            },
+            Tool::Plane => {
+                self.center_plane(None);
+                self.preview();
+            }
+            Tool::Printer => self.count_grid(),
+        }
     }
 
     /// Next corner of a drawn outline; clicking the first one again closes it.
@@ -1127,6 +1483,7 @@ impl App {
                     self.begin_paint();
                     let p = self.paint.as_mut().unwrap();
                     tris.into_iter().for_each(|t| p.mask[t] = true);
+                    self.look_over(false);
                     self.repaint_mask();
                     self.preview();
                 }
@@ -1149,6 +1506,7 @@ impl App {
         let found = p.surf.pick(eye, dir).and_then(|h| p.surf.limb(&h).map(|l| (h.p, l)));
         match found {
             Some((at, (o, n))) => {
+                self.drop_paint();
                 self.plane = Some((o, n));
                 self.only = vec![at];
                 self.preview();
