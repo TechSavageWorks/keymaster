@@ -1,6 +1,6 @@
 # Development handoff
 
-- **Version:** 2.2.3: a clicked part stays in place until it is cut (`App::peek`), and keys are checked by their own outline, so slots fit narrow cuts. 2.2.2 keeps a waiting update from being deleted.
+- **Version:** 2.2.4: pieces keep the joints found on the model they were cut from (`Part::places`, `Natural::of_piece`; the `leftover` example checks it). 2.2.3: a clicked part stays in place until it is cut (`App::peek`), and keys are checked by their own outline, so slots fit narrow cuts. 2.2.2 keeps a waiting update from being deleted.
 - **Approved by the owner:** publishing each version once its checks pass, and using the web address as a download page.
 - **Settings:** `%APPDATA%\Keymaster` (eframe's storage). Updates: `%LOCALAPPDATA%\Keymaster\updates`.
 

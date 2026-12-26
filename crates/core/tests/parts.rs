@@ -5,7 +5,7 @@ use keymaster_core::glam::DVec3;
 use keymaster_core::io::{parse, write_3mf_apart};
 use keymaster_core::joints::{self, Settings, FILAMENT, RESIN};
 use keymaster_core::mesh::Aabb;
-use keymaster_core::parts::Natural;
+use keymaster_core::parts::{Natural, Place};
 use keymaster_core::repair::repair;
 use keymaster_core::select::Surface;
 use keymaster_core::TriMesh;
@@ -130,4 +130,34 @@ fn a_leg_comes_off_at_the_knee() {
         let k = &n.all()[on[0]];
         assert!((47.0..54.0).contains(&k.at().z) && k.n.z < -0.97, "{} {}", k.at(), k.n);
     }
+}
+
+/// With the rest of a figure gone, what was a small part can be most of what is left. It must
+/// still come off at the same place, and a key is never taken for a part.
+#[test]
+fn a_leftover_keeps_its_joints() {
+    let (s, n) = natural(trooper());
+    let k = Settings { gap: RESIN.gap, wall: RESIN.wall, smallest: RESIN.smallest, ..Settings::default() };
+    let mut known = n.places();
+    let find = |x: f64, z: f64| n.all()[*click(&s, &n, x, z).last().unwrap()].clone();
+    let (leg, other) = (find(16.0, 50.0), find(-16.0, 50.0));
+    // The other leg, both arms and the head go first, so little but the hips is left.
+    let mut now = Surface::new(s.m.clone());
+    for c in [find(0.0, 130.0), find(31.0, 74.0), find(-31.0, 74.0), other] {
+        let f = plane_field(&now.m, c.at(), c.n);
+        let on = rings_near(&now.m, &rings(&now.m, &now.nb, &f), c.at(), c.n, &c.spots);
+        let p = cut_shells(&now.m, &now.nb, now.shells(), &f, Some(&on), true, Reach::Here).unwrap();
+        known.extend(p.faces.iter().map(Place::of_cut));
+        let j = joints::place(&now.m, &now.tree, &p.faces, &k);
+        let b = joints::build(&p, &j, &k);
+        now = b.parts.into_iter().map(Surface::new).find(|p| p.tree.winding(&p.m, leg.at()) > 0).unwrap();
+    }
+    let left = Natural::of_piece(&now, &known);
+    for z in [15.0, 50.0] {
+        let on = click(&now, &left, 16.0, z);
+        let k = &left.all()[*on.last().expect("the leg is still a part")];
+        assert!(k.at().distance(leg.at()) < 2.0 && k.n.dot(leg.n) > 0.99, "{} instead of {}", k.at(), leg.at());
+    }
+    let size = now.m.volume();
+    assert!(left.all().iter().all(|k| k.share * size > 30.0), "a key is no part");
 }

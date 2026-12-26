@@ -535,8 +535,10 @@ mod tests {
         let Done::Combined { part: alone, .. } = combine(vec![owner.clone()]) else { panic!() };
         assert_eq!(alone.keys.len(), owner.keys.len(), "a key that still sticks out stays");
         let n = owner.keys.len();
+        assert!(parts.iter().all(|p| p.places.len() == 1 && p.places[0].cut), "and the cut is known to both");
         let Done::Replaced { parts: turned, .. } = transform(owner, DAffine3::from_translation(DVec3::X * 5.0)) else { panic!() };
         assert!((turned[0].keys[0].bounds().center().x - owner.keys[0].bounds().center().x - 5.0).abs() < 1e-6);
+        assert!((turned[0].places[0].at - owner.places[0].at - DVec3::X * 5.0).length() < 1e-6);
         let z = owner.keys[0].bounds().center().z;
         let again = cut(owner, if z > 40.0 { 20.0 } else { 60.0 });
         assert!(again.iter().map(|p| p.keys.len()).sum::<usize>() > n, "old and new keys are all kept");

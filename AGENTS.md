@@ -23,6 +23,7 @@ cargo run --release -p keymaster-core --example sample -- dragon.stl 150 260
 cargo run --release -p keymaster-core --example speed
 cargo run --release -p keymaster-core --example parts -- model.stl   # parts found; PICTURES=<dir> draws them
 cargo run --release -p keymaster-core --example apart -- model.stl   # cuts all of them off and checks the pieces
+cargo run --release -p keymaster-core --example leftover -- model.stl   # places a leftover piece no longer offers
 target/release/Keymaster dragon.stl --script steps.txt   # steps and screenshots, see script.rs
 scripts/check-root.sh
 ```
@@ -45,7 +46,7 @@ A cut is a number at every vertex (a field): the seam is where it crosses zero, 
 
 Many models are dozens of closed shells pushed into each other. A flat cut at one spot takes every ring in that cross section (`rings_at`), and `Gather` then joins pieces that touch, firmest contact first, never across the cut. `Reach` says how shells the cut misses pick a side. Never hand them out by distance alone: that once gave a hand the robot's legs.
 
-`parts::Natural` finds what a click means. It fills the model with cells, follows lines from every tip to the thickest spot, and keeps the narrow places the model gets larger past. Each is squared up, mirrored where the model is symmetric, and tried with a real cut before it is offered. A change there needs the `parts` and `apart` examples on smooth and blocky models, by eye.
+`parts::Natural` finds what a click means. It fills the model with cells, follows lines from every tip to the thickest spot, and keeps the narrow places the model gets larger past. Each is squared up, mirrored where the model is symmetric, and tried with a real cut before it is offered. Pieces inherit the joints as `Place`s, so a leftover is never judged on its own. A change there needs the `parts`, `apart` and `leftover` examples on smooth and blocky models, by eye.
 
 `joints::place` finds the roomiest spots on each face, `check_all` measures the wall around each key, and `build` carves the keys with exact booleans. It also returns a `Seam` per face; parts carry these so `solid::rejoin` can close the cut. It fills key gaps before the parts meet, because booleans on two faces that agree only up to rounding go wrong.
 
