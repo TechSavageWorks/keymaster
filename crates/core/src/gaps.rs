@@ -8,23 +8,39 @@ use crate::mesh::{TriMesh, NONE};
 use crate::select::Surface;
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// Enclosed areas up to this share of what is painted count as missed, whatever their shape.
+/// Enclosed areas and whole faces up to this share of what is painted count as missed, whatever
+/// their shape.
 const HOLE: f64 = 0.1;
+/// A face wider than a gap needs paint along this share of its outline.
+const MOST: f64 = 0.55;
+/// A seam should run where the surface bends at least this much, in radians. Elsewhere every bit
+/// of it counts this many times.
+const FOLD: f64 = 0.35;
+const OPEN: f64 = 2.0;
+/// Share of the new seam that has to run in such bends.
+const CLEAR: f64 = 0.7;
+/// Times the paint is looked over again after filling.
+const ROUNDS: usize = 5;
 
 impl Surface {
     /// Unpainted spots that are all but surrounded by paint: strips and slivers up to `width`
     /// wide, open ends or not. With `holes`, also anything fully enclosed that is small next to
-    /// the painted area. What is left of the model is never among them.
+    /// the painted area, and small faces in a notch of the paint, see `notches`. What is left of
+    /// the model is never among them.
     pub fn gaps(&self, painted: &[bool], width: f64, holes: bool) -> Vec<usize> {
         let mut on = painted.to_vec();
-        for t in self.narrow_gaps(painted, width) {
-            on[t] = true;
-        }
-        if holes {
-            for t in self.holes(&on) {
-                on[t] = true;
+        // What is filled can leave the next spot surrounded. One press should get them all.
+        for _ in 0..if holes { ROUNDS } else { 1 } {
+            let before = on.clone();
+            self.narrow_gaps(&before, width).into_iter().for_each(|t| on[t] = true);
+            if holes {
+                self.holes(&on).into_iter().for_each(|t| on[t] = true);
+                self.notches(&on, width).into_iter().for_each(|t| on[t] = true);
+            }
+            if on == before {
+                break;
             }
         }
         (0..on.len()).filter(|&t| on[t] && !painted[t]).collect()
@@ -32,7 +48,7 @@ impl Surface {
 
     /// Separate spots in a list of triangles.
     pub fn spots(&self, tris: &[usize]) -> usize {
-        let mut left: std::collections::HashSet<usize> = tris.iter().copied().collect();
+        let mut left: HashSet<usize> = tris.iter().copied().collect();
         let mut n = 0;
         while let Some(&t) = left.iter().next() {
             n += 1;
@@ -106,6 +122,112 @@ impl Surface {
         // The largest is the rest of the model, even where nearly all of it is painted.
         let rest = (0..found.len()).max_by(|&a, &b| found[a].0.total_cmp(&found[b].0));
         found.into_iter().enumerate().filter(|(i, (size, _))| Some(*i) != rest && *size < all * HOLE).flat_map(|(_, f)| f.1).collect()
+    }
+
+    /// Whole faces that the edge of the paint makes a detour round, such as the floor of a groove
+    /// whose one side and end are painted, or a ledge between painted walls. With them the seam
+    /// gets shorter, and it ends in a clear bend. Faces wider than `width` need paint along most
+    /// of their outline. One that lies along the whole edge of the paint makes the seam longer, so
+    /// what lies beside the painted part stays out.
+    fn notches(&self, on: &[bool], width: f64) -> Vec<usize> {
+        let m = &self.m;
+        let area = |t: usize| m.cross(t).length() / 2.0;
+        let most = (0..on.len()).filter(|&t| on[t]).map(area).sum::<f64>() * HOLE;
+        if most <= 0.0 {
+            return vec![];
+        }
+        let areas = self.areas();
+        let (division, bends) = (areas.divide(0.0), areas.bends());
+        let own = |t: usize| division[areas.patch[t] as usize];
+        let long = |t: usize, k: usize| m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize]);
+        let clear = |t: usize, k: usize| {
+            let (a, b) = (areas.patch[t], areas.patch[self.nb[t][k] as usize]);
+            bends.get(&(a.min(b), a.max(b))).is_some_and(|b| *b >= FOLD)
+        };
+        // The unpainted rest of every small face near the paint, from one to the next.
+        let mut faces: Vec<Vec<usize>> = Vec::new();
+        let mut face: HashMap<usize, usize> = HashMap::new();
+        let mut done: HashSet<usize> = HashSet::new();
+        let mut line: Vec<usize> = (0..on.len()).filter(|&t| !on[t] && self.nb[t].iter().any(|&o| o != NONE && on[o as usize])).collect();
+        while let Some(first) = line.pop() {
+            if !done.insert(first) {
+                continue;
+            }
+            let (mut tris, mut i, mut size, mut round, mut painted, mut next) = (vec![first], 0, 0.0, 0.0, 0.0, vec![]);
+            while i < tris.len() {
+                let t = tris[i];
+                i += 1;
+                size += area(t);
+                for k in (0..3).filter(|&k| self.nb[t][k] != NONE) {
+                    let o = self.nb[t][k] as usize;
+                    if !on[o] && own(o) == own(t) {
+                        if done.insert(o) {
+                            tris.push(o);
+                        }
+                        continue;
+                    }
+                    round += long(t, k);
+                    if on[o] {
+                        painted += long(t, k);
+                    } else {
+                        next.push(o);
+                    }
+                }
+            }
+            // As wide as a rectangle with this area and outline.
+            let half = round / 4.0;
+            let wide = half - (half * half - size).max(0.0).sqrt();
+            if size <= most && (wide <= width || painted >= round * MOST) {
+                tris.iter().for_each(|&t| _ = face.insert(t, faces.len()));
+                faces.push(tris);
+                line.extend(next);
+            }
+        }
+        let (paint, rest) = (faces.len(), faces.len() + 1);
+        let place = |o: usize| face.get(&o).copied().unwrap_or(if on[o] { paint } else { rest });
+        let mut flow = Flow::new(faces.len() + 2);
+        for (i, f) in faces.iter().enumerate() {
+            let mut to: BTreeMap<usize, f64> = BTreeMap::new();
+            for &t in f {
+                for k in (0..3).filter(|&k| self.nb[t][k] != NONE) {
+                    let j = place(self.nb[t][k] as usize);
+                    if j > i {
+                        *to.entry(j).or_default() += long(t, k) * if clear(t, k) { 1.0 } else { OPEN };
+                    }
+                }
+            }
+            for (j, room) in to {
+                let (a, b) = if j == paint { (paint, i) } else { (i, j) };
+                flow.join(a, b, room);
+            }
+        }
+        let fill = flow.cut(paint, rest);
+        // Faces that go together count together: how much of the seam they bring runs in a bend.
+        let mut out = Vec::new();
+        let mut left: BTreeSet<usize> = (0..faces.len()).filter(|&i| fill[i]).collect();
+        while let Some(first) = left.pop_first() {
+            let (mut spot, mut i, mut open, mut bent, mut size) = (vec![first], 0, 0.0, 0.0, 0.0);
+            while i < spot.len() {
+                for &t in &faces[spot[i]] {
+                    size += area(t);
+                    for k in (0..3).filter(|&k| self.nb[t][k] != NONE) {
+                        let j = place(self.nb[t][k] as usize);
+                        if left.remove(&j) {
+                            spot.push(j);
+                        }
+                        if j == rest || (j < paint && !fill[j]) {
+                            open += long(t, k);
+                            bent += if clear(t, k) { long(t, k) } else { 0.0 };
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if bent >= open * CLEAR && size <= most {
+                out.extend(spot.into_iter().flat_map(|i| faces[i].iter().copied()));
+            }
+        }
+        out
     }
 
     /// The spots worth filling to make the edge of the paint shorter, where every bit of area
