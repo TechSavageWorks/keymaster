@@ -110,6 +110,29 @@ fn a_face_brings_its_head() {
     assert!(first > 0 && m.picks.all()[list[first - 1]].neck.is_none(), "the face is still one step smaller");
 }
 
+/// A click anywhere on a shoulder takes the whole arm, on both sides, whatever its panels look like.
+#[test]
+fn a_shoulder_brings_its_arm() {
+    let mut add = vec![];
+    for x in [-1.0, 1.0] {
+        let mut block = |a: DVec3, b: DVec3| add.push(box_mesh(DVec3::new((a.x * x).min(b.x * x), a.y, a.z), DVec3::new((a.x * x).max(b.x * x), b.y, b.z)));
+        block(DVec3::new(15.0, -4.0, 12.0), DVec3::new(22.0, 4.0, 22.0));
+        block(DVec3::new(20.0, -10.0, 5.0), DVec3::new(38.0, 10.0, 27.0));
+        // A raised panel, flush with the outer side.
+        block(DVec3::new(24.0, -15.0, 7.0), DVec3::new(38.0, -9.0, 25.0));
+        block(DVec3::new(25.0, -5.0, -2.0), DVec3::new(33.0, 5.0, 6.0));
+        block(DVec3::new(20.0, -9.0, -32.0), DVec3::new(38.0, 9.0, -1.0));
+    }
+    let body = box_mesh(DVec3::new(-16.0, -22.0, -70.0), DVec3::new(16.0, 22.0, 40.0));
+    let m = Model::new(fine(solid::combine(&body, &add, &[]).unwrap(), 1.6));
+    for x in [-1.0, 1.0] {
+        let hand = DVec3::new(x * 30.0, 0.0, -32.0);
+        for p in [DVec3::new(x * 30.0, -15.0, 16.0), DVec3::new(x * 22.0, -10.0, 16.0), DVec3::new(x * 38.0, 0.0, 16.0), DVec3::new(x * 29.0, 10.0, 16.0)] {
+            m.takes(p, &[hand, DVec3::new(x * 28.0, 10.0, 20.0)], &[DVec3::new(-hand.x, 0.0, -32.0), DVec3::new(0.0, -22.0, 0.0)]);
+        }
+    }
+}
+
 /// Loose blocks go with the one they hang on.
 #[test]
 fn blocks_beyond_a_block_come_along() {
