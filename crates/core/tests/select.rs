@@ -338,3 +338,53 @@ fn a_sunk_corner_gets_a_small_wall() {
     let worst = cap::worst_spot(&f.skin);
     assert!(level > 0.93 && worst < 3.5, "{:.0} % of the face is level, worst spot {worst:.1}", level * 100.0);
 }
+
+#[test]
+fn an_outline_stays_in_the_fold() {
+    // A pipe that lies on a block.
+    let block = box_mesh(DVec3::new(-20.0, -15.0, -20.0), DVec3::new(20.0, 15.0, 0.0));
+    let lies = tube(&[(DVec3::new(-10.0, 0.0, 2.5), 2.6), (DVec3::new(10.0, 0.0, 2.5), 2.6)], 40);
+    let s = fine(solid::combine(&block, &[lies], &[]).unwrap(), 0.8);
+    let on_fold = |k: u32| s.m.v[k as usize].z.abs() < 1e-6;
+    // Clicked a little beside it, a point lands on it.
+    let beside = |x: f64, z: f64| s.pick(DVec3::new(x, 12.0, z), -DVec3::Y).unwrap();
+    let h = beside(2.0, 0.4);
+    let q = s.crease_near(&h, 1.0).unwrap();
+    assert!(q.z.abs() < 1e-6 && q.distance(h.p) <= 1.0, "{q}");
+    assert!(on_fold(s.creased_corner(q, h.tri, 1.0).unwrap()));
+    assert!(s.crease_near(&beside(2.0, 2.5), 1.0).is_none(), "nothing folds halfway up the pipe");
+    // A point left on the side of the pipe makes no spur there.
+    let [a, c] = [-4.0, 4.0].map(|x| s.creased_corner(DVec3::new(x, 0.7, 0.0), beside(x, 0.1).tri, 1.0).unwrap());
+    let b = s.nearest_corner(&beside(0.0, 1.2));
+    let mut line = s.path(a, b, true).unwrap();
+    line.pop();
+    line.extend(s.path(b, c, true).unwrap());
+    assert!(line.contains(&b) && !on_fold(b));
+    let tidy = s.without_spurs(&line, &[a, b, c], false, 2.0);
+    assert!((tidy[0], *tidy.last().unwrap()) == (a, c) && !tidy.contains(&b));
+    assert!(tidy.iter().all(|&k| on_fold(k)));
+    assert_eq!(s.without_spurs(&line, &[a, b, c], false, 0.5), line, "so far up it is meant");
+    assert_eq!(s.without_spurs(&line, &line, false, 2.0), line, "so many points are meant");
+}
+
+#[test]
+fn a_needle_is_no_fold() {
+    // The top of a cube, with a triangle a few thousandths high along its diagonal.
+    let mut m = cube(20.0);
+    let t = (0..m.t.len()).find(|&t| m.normal(t).z > 0.9).unwrap();
+    let k = (0..3).max_by(|&a, &b| {
+        let side = |k: usize| m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize]);
+        side(a).total_cmp(&side(b))
+    });
+    let [a, b, c] = [0, 1, 2].map(|i| m.t[t][(k.unwrap() + i) % 3]);
+    let mid = (m.v[a as usize] + m.v[b as usize]) / 2.0;
+    let v = m.v.len() as u32;
+    m.v.push(mid + (m.v[c as usize] - mid).normalize() * 0.002 + DVec3::Z * 0.003);
+    m.t[t] = [a, b, v];
+    m.t.extend([[b, c, v], [c, a, v]]);
+    assert!(m.health().closed() && m.normal(t).z < 0.7);
+    let s = Surface::new(m);
+    let h = s.pick(DVec3::new(0.3, 0.1, 50.0), -DVec3::Z).unwrap();
+    assert!(s.crease_near(&h, 2.0).is_none());
+    assert!(s.crease_near(&s.pick(DVec3::new(9.0, 0.0, 50.0), -DVec3::Z).unwrap(), 2.0).is_some_and(|q| (q.x - 10.0).abs() < 1e-6), "the edge is still there");
+}

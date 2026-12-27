@@ -48,7 +48,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Plain cut faces:** every cut gets the simplest face its outline allows, flat or gently bent, so both parts are clean to print and glue. What is blue is what comes off.
 - **Edges that don't break:** where a cut would leave a thin, sharp edge, **Sturdy edges** gives it a small wall and lets the part into a matching recess.
 - **One selection for every tool:** take a part with **Part**, Shift+click to add another, then switch to **Paint** and keep going.
-- **Outline:** click points around an area. The line can follow creases and folds, and around something that stands on a flat face the cut comes out flat and flush.
+- **Outline:** click points around an area. The line can follow creases and folds, points close to one snap to it, a dot shows where the next one lands, and around something that stands on a flat face the cut comes out flat and flush.
 - **Printer:** pick your printer or type its size, and get the fewest cuts that fit. Tiny tips stay on their neighbor where there is room.
 - **Made of many blocks? No problem:** a cut goes through every overlapping piece at that spot, and the rest stays with what it is attached to.
 - **No peeled-off skins:** when only the surface is painted, Keymaster says so and offers the whole part instead.
@@ -65,6 +65,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Three kinds:** pegs that are part of one side, loose dowels for both sides, or round pockets for magnets.
 - **Six shapes:** square, round, hexagon, D-shape, slot and cross. All but round also stop parts from turning.
 - **Sized to fit:** each key gets shorter, then smaller, until it fits with a sturdy wall around it.
+- **Small keys for small parts:** a pipe, a horn or a badge that only touches in a narrow strip gets a small rail and a matching slot. The two ends differ, so it goes on only one way round.
 - **Yours to change:** drag a key's dot to move it, right-click to remove it, or add one by hand. A key that would break through the surface turns red and says why.
 
 ### Files
@@ -198,7 +199,7 @@ Keymaster looks for a new release on GitHub when it starts and while it is open.
 
 ## Troubleshooting
 
-- **"Too narrow for a key":** the parts meet in a small or narrow face. Lower **Largest**, lower **Thinnest wall** under **More key settings**, move the cut, or glue the part on without a key.
+- **"Too small even for a small key":** the parts meet in a face that is hardly wider than the thinnest wall that prints. Lower **Thinnest wall** under **More key settings**, move the cut, scale the model up, or glue the part on without a key.
 - **Pointing at a part colors nothing:** Keymaster is still finding the parts, or the spot belongs to the body. A model of a million triangles can take half a minute on a slow computer. Choose **Right where I click**, or place a **Plane** cut.
 - **A cut goes through more than you wanted:** choose **One spot only**.
 - **A cut made too many parts:** Ctrl+click the ones that belong together and press **Combine into one**.

@@ -20,7 +20,7 @@ fn main() {
     let resin = std::env::var("MATERIAL").as_deref() != Ok("filament");
     let slot = std::env::var("SHAPE").as_deref() == Ok("slot");
     let kind = if resin { RESIN } else { FILAMENT };
-    let k = Settings { gap: kind.gap, wall: kind.wall, smallest: kind.smallest, largest: 7.0, shape: if slot { Shape::Slot } else { Shape::Square }, ..Settings::default() };
+    let k = Settings { gap: kind.gap, wall: kind.wall, smallest: kind.smallest, thinnest: kind.thinnest, largest: 7.0, shape: if slot { Shape::Slot } else { Shape::Square }, ..Settings::default() };
     let mut bad = 0;
     for (name, m) in models {
         let (mut m, _) = repair(m);

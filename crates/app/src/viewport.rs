@@ -77,7 +77,7 @@ impl App {
         let planned = || match (&self.ready, self.current()) {
             (Some(Ok(r)), Some(p)) => r.plan.joints.first().map(|j| {
                 let f = &r.plan.pieces.faces[j.face];
-                let own = if r.plan.settings.swap { f.b } else { f.a };
+                let own = if j.swapped(&r.plan.settings) { f.b } else { f.a };
                 let split = if r.pieces.is_empty() { DVec3::ZERO } else { self.piece_offset(r, own) };
                 f.frame.at(j.at, f.height(j.at)) + self.part_offset(p) + split
             }),
@@ -257,7 +257,7 @@ impl App {
             }
             for (g, j) in r.keys.iter().zip(&r.plan.joints) {
                 let f = &r.plan.pieces.faces[j.face];
-                let own = if r.plan.settings.swap { f.b } else { f.a };
+                let own = if j.swapped(&r.plan.settings) { f.b } else { f.a };
                 let c = if j.problem.is_some() { pal.bad } else { pal.accent };
                 items.push(Item {
                     mesh: g,
@@ -464,6 +464,11 @@ impl App {
             }
         }
         if self.tool == Tool::Outline {
+            // Where a click would put the next point.
+            let free = |h: &Pos2| self.drag == Drag::None && !self.key_dots(rect).iter().any(|d| d.distance(*h) < 10.0);
+            if let Some(q) = pointer.filter(free).and_then(|h| self.next_stop(rect, h)) {
+                paint.circle(q, 5.0, pal.accent.gamma_multiply(0.45), Stroke::new(2.0, pal.accent));
+            }
             for (i, p) in self.stop_dots(rect).into_iter().enumerate() {
                 let hot = i == 0 && self.hover.is_some_and(|h| h.distance(p) < 12.0);
                 paint.circle(p, if hot { 8.0 } else { 5.0 }, if i == 0 { pal.accent } else { pal.text }, Stroke::new(2.0, pal.bg));
@@ -561,6 +566,13 @@ impl App {
         Some(if taken { "Take this out of the cut" } else { "Add this to the cut" })
     }
 
+    fn next_stop(&self, rect: Rect, at: Pos2) -> Option<Pos2> {
+        let (o, d) = self.own_ray(rect, at)?;
+        let p = self.current()?;
+        let h = self.paint.as_ref().map_or(&p.surf, |p| &p.surf).pick(o, d)?;
+        self.cam.project(rect, self.part_offset(p) + self.fold_near(&h).unwrap_or(h.p))
+    }
+
     fn stop_dots(&self, rect: Rect) -> Vec<Pos2> {
         let Some(p) = &self.paint else { return vec![] };
         let off = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
@@ -575,8 +587,8 @@ impl App {
             .iter()
             .filter_map(|j| {
                 let f = &r.plan.pieces.faces[j.face];
-                let own = if r.plan.settings.swap { f.b } else { f.a };
-                let up = if r.plan.settings.swap { -j.length } else { j.length };
+                let own = if j.swapped(&r.plan.settings) { f.b } else { f.a };
+                let up = if j.swapped(&r.plan.settings) { -j.length } else { j.length };
                 let at = f.frame.at(j.at, f.height(j.at) + up);
                 self.cam.project(rect, off + self.piece_offset(r, own) + at)
             })
@@ -718,11 +730,7 @@ impl App {
             Drag::Key(i) => {
                 if delta != Vec2::ZERO {
                     if let Some((face, at)) = self.on_face(rect, pos, Some(i)) {
-                        if let Some(Ok(r)) = &mut self.ready {
-                            r.plan.joints[i].at = at;
-                            r.plan.joints[i].face = face;
-                        }
-                        self.recheck_keys();
+                        self.drag_key(i, face, at);
                     }
                 }
             }
@@ -868,7 +876,7 @@ impl App {
     fn on_face(&self, rect: Rect, p: Pos2, key: Option<usize>) -> Option<(usize, DVec2)> {
         let Some(Ok(r)) = &self.ready else { return None };
         let (o, d) = self.own_ray(rect, p)?;
-        let swap = r.plan.settings.swap;
+        let swap = key.map_or(r.plan.settings.swap, |k| r.plan.joints[k].swapped(&r.plan.settings));
         let hit = |i: usize| {
             let f = &r.plan.pieces.faces[i];
             let o = o - self.piece_offset(r, if swap { f.b } else { f.a });

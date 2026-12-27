@@ -11,6 +11,7 @@ pub mod joints;
 pub mod mesh;
 pub mod parts;
 pub mod picks;
+mod rails;
 pub mod recess;
 pub mod repair;
 pub mod seat;

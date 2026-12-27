@@ -28,6 +28,11 @@ pub struct Surface {
 /// Neighbors whose directions agree less than this meet in a crease.
 pub(crate) const CREASED: f64 = 0.88;
 
+/// A triangle this much lower than it is long is a needle.
+const NEEDLE: f64 = 0.002;
+/// How many times longer than the way along the fold a detour of a drawn line is that isn't meant.
+const SPUR: f64 = 2.5;
+
 impl Surface {
     pub fn new(m: TriMesh) -> Surface {
         let (nb, tree) = rayon::join(|| m.neighbors(), || Bvh::new(&m));
@@ -153,6 +158,100 @@ impl Surface {
             .unwrap()
     }
 
+    /// Whether the surface folds or has an edge along side `k` of a triangle.
+    fn creased(&self, t: usize, k: usize) -> bool {
+        let n = self.nb[t][k];
+        n != NONE && self.facing(t).dot(self.facing(n as usize)) < CREASED
+    }
+
+    /// Which way the surface faces at a triangle. A needle faces anywhere, so for one of those it
+    /// is what the next real triangle past its long sides says.
+    fn facing(&self, t: usize) -> DVec3 {
+        let (mut at, mut from) = (t, NONE);
+        for _ in 0..50 {
+            let p = self.m.tri(at);
+            let side = |k: usize| p[k].distance(p[(k + 1) % 3]);
+            let long = (0..3).map(side).fold(0.0, f64::max);
+            if self.m.cross(at).length() > long * long * NEEDLE {
+                return self.m.normal(at);
+            }
+            let next = (0..3).filter(|&k| self.nb[at][k] != NONE && self.nb[at][k] != from).max_by(|&a, &b| side(a).total_cmp(&side(b)));
+            let Some(k) = next else { break };
+            (at, from) = (self.nb[at][k] as usize, at as u32);
+        }
+        self.m.normal(t)
+    }
+
+    /// Whether the triangle past side `k` rises in front of this one.
+    fn folds_in(&self, t: usize, k: usize) -> bool {
+        let a = self.m.v[self.m.t[t][k] as usize];
+        let n = self.nb[t][k];
+        n != NONE && self.m.tri(n as usize).iter().map(|&v| v - a).sum::<DVec3>().dot(self.facing(t)) > 0.0
+    }
+
+    /// The place on a fold or an edge that a click close to it means, `reach` away at most.
+    /// Folds come first, because that is where parts meet.
+    pub fn crease_near(&self, h: &Hit, reach: f64) -> Option<DVec3> {
+        let mut seen = HashSet::from([h.tri]);
+        let mut todo = vec![h.tri];
+        let mut best: Option<(f64, DVec3)> = None;
+        let mut meet: HashMap<u32, usize> = HashMap::new();
+        while let Some(t) = todo.pop() {
+            for k in 0..3 {
+                let (i, j) = (self.m.t[t][k], self.m.t[t][(k + 1) % 3]);
+                let (a, b) = (self.m.v[i as usize], self.m.v[j as usize]);
+                let d = b - a;
+                let q = a + d * ((h.p - a).dot(d) / d.length_squared().max(1e-18)).clamp(0.0, 1.0);
+                let far = q.distance(h.p);
+                let n = self.nb[t][k];
+                if far > reach || n == NONE {
+                    continue;
+                }
+                if self.creased(t, k) {
+                    if i < j {
+                        [i, j].into_iter().for_each(|v| *meet.entry(v).or_default() += 1);
+                    }
+                    let cost = if self.folds_in(t, k) { far * 0.5 } else { far };
+                    if best.is_none_or(|b| cost < b.0) {
+                        best = Some((cost, q));
+                    }
+                }
+                if seen.insert(n as usize) {
+                    todo.push(n as usize);
+                }
+            }
+        }
+        // The corner itself, where several of them meet right beside it.
+        let (_, q) = best?;
+        let corners = meet.iter().filter(|c| *c.1 > 2).map(|c| self.m.v[*c.0 as usize]);
+        let near = corners.filter(|c| c.distance(q) < reach / 2.0 && c.distance(h.p) <= reach).min_by(|a, b| a.distance_squared(q).total_cmp(&b.distance_squared(q)));
+        Some(near.unwrap_or(q))
+    }
+
+    /// The corner closest to `p` that lies on a fold or an edge, among the triangles within `reach`.
+    pub fn creased_corner(&self, p: DVec3, from: usize, reach: f64) -> Option<u32> {
+        let mut seen = HashSet::from([from]);
+        let mut todo = vec![from];
+        let mut best: Option<(f64, u32)> = None;
+        while let Some(t) = todo.pop() {
+            for k in 0..3 {
+                let n = self.nb[t][k];
+                if self.creased(t, k) {
+                    for v in [self.m.t[t][k], self.m.t[t][(k + 1) % 3]] {
+                        let far = self.m.v[v as usize].distance(p);
+                        if best.is_none_or(|b| (far, v) < b) {
+                            best = Some((far, v));
+                        }
+                    }
+                }
+                if n != NONE && closest_on_tri(p, self.m.tri(n as usize)).distance(p) <= reach && seen.insert(n as usize) {
+                    todo.push(n as usize);
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
     /// Shortest way between two vertices along edges. Creases count as shorter when
     /// `snap` is on, so the line falls into seams and folds.
     pub fn path(&self, from: u32, to: u32, snap: bool) -> Option<Vec<u32>> {
@@ -169,9 +268,11 @@ impl Surface {
                 o.0.total_cmp(&self.0)
             }
         }
-        const CREASE: f64 = 0.35;
+        // Parts meet in folds, so those come before an edge that runs beside them.
+        const FOLD: f64 = 0.25;
+        const EDGE: f64 = 0.35;
         let goal = self.m.v[to as usize];
-        let ahead = |v: u32| self.m.v[v as usize].distance(goal) * if snap { CREASE } else { 1.0 };
+        let ahead = |v: u32| self.m.v[v as usize].distance(goal) * if snap { FOLD } else { 1.0 };
         let mut best: HashMap<u32, (f64, u32)> = HashMap::from([(from, (0.0, NONE))]);
         let mut heap = BinaryHeap::from([Item(ahead(from), 0.0, from)]);
         while let Some(Item(_, d, v)) = heap.pop() {
@@ -193,11 +294,8 @@ impl Surface {
                 let k = tri.iter().position(|&x| x == v).unwrap();
                 let w = tri[(k + 1) % 3];
                 let mut c = self.m.v[v as usize].distance(self.m.v[w as usize]);
-                if snap {
-                    let n = self.nb[t as usize][k];
-                    if n != NONE && self.m.normal(t as usize).dot(self.m.normal(n as usize)) < CREASED {
-                        c *= CREASE;
-                    }
+                if snap && self.creased(t as usize, k) {
+                    c *= if self.folds_in(t as usize, k) { FOLD } else { EDGE };
                 }
                 let nd = d + c;
                 if best.get(&w).is_none_or(|b| nd < b.0) {
@@ -207,6 +305,45 @@ impl Surface {
             }
         }
         None
+    }
+
+    /// A line along folds without its narrow detours. They come from points set a little beside the
+    /// fold, and each would leave a thin fin on one of the parts. One with several of the points
+    /// `set`, or further from the fold than `high`, is meant.
+    pub fn without_spurs(&self, line: &[u32], set: &[u32], close: bool, high: f64) -> Vec<u32> {
+        let along = |a: u32, b: u32| {
+            self.around(a).iter().any(|&t| {
+                let tri = self.m.t[t as usize];
+                (0..3).any(|k| [(a, b), (b, a)].contains(&(tri[k], tri[(k + 1) % 3])) && self.creased(t as usize, k) && self.folds_in(t as usize, k))
+            })
+        };
+        let long = |l: &[u32]| l.windows(2).map(|w| self.m.v[w[0] as usize].distance(self.m.v[w[1] as usize])).sum::<f64>();
+        let at = |v: u32| self.m.v[v as usize];
+        let slip = |l: &[u32], d: &[u32]| l.iter().filter(|v| set.contains(v)).count() < 2 && l.iter().all(|&v| d.iter().any(|&w| at(v).distance(at(w)) < high));
+        let mut l = line.to_vec();
+        if close && l.len() > 2 {
+            // Starting on a fold, so that no detour runs across the end.
+            let Some(k) = (0..l.len()).find(|&k| along(l[(k + l.len() - 1) % l.len()], l[k])) else { return l };
+            l.rotate_left(k);
+            l.push(l[0]);
+        }
+        let on: Vec<bool> = l.windows(2).map(|w| along(w[0], w[1])).collect();
+        let mut out: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < on.len() {
+            let n = on[i..].iter().take_while(|x| **x == on[i]).count();
+            let (part, end) = (&l[i..=i + n], i + n);
+            let direct = (!on[i] && i > 0 && end < on.len()).then(|| self.path(l[i], l[end], true)).flatten();
+            match direct {
+                Some(d) if long(&d) * SPUR < long(part) && slip(part, &d) => out.extend(&d[..d.len() - 1]),
+                _ => out.extend(&part[..n]),
+            }
+            i = end;
+        }
+        if !close {
+            out.extend(l.last());
+        }
+        out
     }
 
     /// The smaller area a closed vertex line encloses, or `None` if it doesn't divide the

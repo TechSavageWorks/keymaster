@@ -65,7 +65,7 @@ fn plain_shapes_have_no_parts() {
 #[test]
 fn every_part_can_be_printed() {
     for kind in [RESIN, FILAMENT] {
-        let k = Settings { gap: kind.gap, wall: kind.wall, smallest: kind.smallest, ..Settings::default() };
+        let k = Settings { gap: kind.gap, wall: kind.wall, smallest: kind.smallest, thinnest: kind.thinnest, ..Settings::default() };
         for (name, m) in [("robot", robot()), ("trooper", trooper()), ("figure", figure())] {
             let (s, n) = natural(m);
             assert!(n.all().len() > 5, "{name}: {} parts", n.all().len());
@@ -80,7 +80,8 @@ fn every_part_can_be_printed() {
                 near(p.parts.iter().map(|m| m.volume()).sum(), s.m.volume(), s.m.volume() * 1e-6, "volume kept");
                 let j = joints::place(&s.m, &s.tree, &p.faces, &k);
                 for j in j.iter().filter(|j| j.problem.is_none()) {
-                    assert!(j.width >= kind.smallest - 1e-9, "{name}: a key of {} mm", j.width);
+                    let least = if j.rail > 0.0 { kind.thinnest } else { kind.smallest };
+                    assert!(j.width >= least - 1e-9, "{name}: a key of {} mm", j.width);
                     keys += 1;
                 }
                 for m in joints::build(&p, &j, &k).parts {

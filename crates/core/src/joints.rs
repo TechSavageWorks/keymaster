@@ -4,10 +4,12 @@ use crate::bvh::Bvh;
 use crate::cap::{self, Frame};
 use crate::cut::{CutFace, Pieces};
 use crate::mesh::TriMesh;
+use crate::rails;
 use crate::shells::tolerance;
 use crate::solid::{self, Seam};
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,6 +116,11 @@ pub struct Joint {
     pub at: DVec2,
     pub angle: f64,
     pub width: f64,
+    /// Whole length of a rail along the cut face, where there is no room for the chosen key.
+    /// Zero for an ordinary key.
+    pub rail: f64,
+    /// A rail on the other part than usual, because only this way round there is room for it.
+    pub flip: bool,
     /// How far it reaches past the cut face.
     pub length: f64,
     /// Why it can't be built here, in plain words.
@@ -167,6 +174,38 @@ pub fn outline(shape: Shape, width: f64, grow: f64) -> Vec<DVec2> {
             .to_vec()
         }
     }
+}
+
+/// Outline of this key, `width` wide at the height in question.
+fn form(j: &Joint, s: &Settings, width: f64, grow: f64) -> Vec<DVec2> {
+    if j.rail == 0.0 {
+        return outline(shape_of(s), width, grow);
+    }
+    let c = (j.rail - j.width) / 2.0;
+    let arc = |x: f64, a: f64| (0..=14).map(move |i| DVec2::new(x, 0.0) + DVec2::from_angle(a + PI * i as f64 / 14.0) * (width / 2.0 + grow));
+    if j.rail < j.width * 1.3 {
+        return arc(c, -PI / 2.0).chain(arc(-c, PI / 2.0)).collect();
+    }
+    // Round at one end and straight at the other, so it doesn't fit the other way round.
+    let (x, y) = (-c - grow, width / 2.0 + grow);
+    arc(c, -PI / 2.0).chain([DVec2::new(x, y), DVec2::new(x, -y)]).collect()
+}
+
+/// A rail is always part of the piece: it is too small to be loose, or a magnet.
+fn kind_of(j: &Joint, s: &Settings) -> Kind {
+    if j.rail > 0.0 && s.kind != Kind::None { Kind::Peg } else { s.kind }
+}
+
+impl Joint {
+    /// Whether the peg of this key belongs to the second part of its face.
+    pub fn swapped(&self, s: &Settings) -> bool {
+        s.swap != self.flip
+    }
+}
+
+/// Radius of a circle round a key.
+fn room_of(j: &Joint, s: &Settings) -> f64 {
+    if j.rail > 0.0 { j.rail.max(j.width) / 2.0 } else { reach(shape_of(s), j.width) }
 }
 
 fn reach(shape: Shape, width: f64) -> f64 {
@@ -297,19 +336,33 @@ pub fn place(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], s: &Settings) -> Vec
     let spot = |j: &Joint| faces[j.face].frame.at(j.at, faces[j.face].height(j.at));
     let mut kept: Vec<Joint> = Vec::new();
     for j in all {
-        let r = |j: &Joint| reach(shape_of(s), j.width) + s.gap;
+        let r = |j: &Joint| room_of(j, s) + s.gap;
         let near = |k: &Joint| k.face != j.face && spot(k).distance(spot(&j)) < r(k) + r(&j) + s.wall;
         // Two parts go together in one direction, so keys that point elsewhere would lock them out.
         let across = |k: &Joint| {
             let (f, g) = (&faces[k.face], &faces[j.face]);
-            s.kind != Kind::Magnet && [(f.a, f.b), (f.b, f.a)].contains(&(g.a, g.b)) && f.frame.n.dot(g.frame.n).abs() < ALONG
+            s.kind != Kind::Magnet && same_parts(f, g) && f.frame.n.dot(g.frame.n).abs() < ALONG
         };
         if !kept.iter().any(|k| near(k) || across(k)) {
             kept.push(j);
         }
     }
+    // Small parts need something to line them up too. The largest face with room for a rail gets it.
+    let size = |i: usize| (0..faces[i].skin.t.len()).map(|t| faces[i].skin.cross(t).length()).sum::<f64>();
+    let mut bare: Vec<(f64, usize)> = (0..faces.len()).filter(|&i| faces[i].keys && !kept.iter().any(|j| same_parts(&faces[j.face], &faces[i]))).map(|i| (size(i), i)).collect();
+    bare.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, i) in bare {
+        if !kept.iter().any(|j| same_parts(&faces[j.face], &faces[i])) {
+            kept.extend(rails::place(skin, tree, &faces[i], i, s));
+        }
+    }
     kept.sort_by_key(|j| j.face);
     kept
+}
+
+/// Whether two cut faces lie between the same two parts.
+pub fn same_parts(f: &CutFace, g: &CutFace) -> bool {
+    [(f.a, f.b), (f.b, f.a)].contains(&(g.a, g.b))
 }
 
 fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
@@ -398,7 +451,7 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
             return got
                 .into_iter()
                 .zip(long_as)
-                .map(|((at, _), length)| Joint { face, at, angle, width, length, problem: None })
+                .map(|((at, _), length)| Joint { face, at, angle, width, rail: 0.0, flip: false, length, problem: None })
                 .collect();
         }
     }
@@ -431,8 +484,28 @@ fn thin(l: &[DVec2], step: f64) -> Vec<DVec2> {
 
 /// Rechecks every joint, for example after one was dragged or resized.
 pub fn check_all(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint], s: &Settings) {
+    check_with(skin, tree, faces, joints, s, &mut Measured::default());
+}
+
+/// The room for small keys on the cut faces of one plan, so that it isn't measured over and over.
+#[derive(Default)]
+pub struct Measured {
+    with: Option<Settings>,
+    maps: HashMap<(usize, bool), Option<rails::Map>>,
+}
+
+impl Measured {
+    fn map(&mut self, skin: &TriMesh, tree: &Bvh, faces: &[CutFace], j: &Joint, s: &Settings) -> Option<&rails::Map> {
+        if self.with.as_ref() != Some(s) {
+            *self = Measured { with: Some(s.clone()), maps: HashMap::new() };
+        }
+        self.maps.entry((j.face, j.swapped(s))).or_insert_with(|| rails::Map::new(skin, tree, &faces[j.face], j.swapped(s), s)).as_ref()
+    }
+}
+
+fn check_with(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint], s: &Settings, room: &mut Measured) {
     let spots: Vec<(usize, DVec2, f64)> =
-        joints.iter().map(|j| (j.face, j.at, reach(shape_of(s), j.width))).collect();
+        joints.iter().map(|j| (j.face, j.at, room_of(j, s))).collect();
     let tol = tolerance(&skin.bounds());
     for (i, j) in joints.iter_mut().enumerate() {
         let others: Vec<_> = spots
@@ -441,6 +514,16 @@ pub fn check_all(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Jo
             .filter(|(k, o)| *k != i && o.0 == j.face)
             .map(|(_, o)| (o.1, o.2))
             .collect();
+        if j.rail > 0.0 {
+            let near = others.iter().any(|o| o.0.distance(j.at) < o.1 + room_of(j, s) + 2.0 * s.gap);
+            let fits = room.map(skin, tree, faces, j, s).ok_or("Too small for a key").and_then(|m| m.check(j, s));
+            match fits {
+                Ok(_) if near => j.problem = Some("Overlaps another key"),
+                Ok(l) => (j.length, j.problem) = (l, None),
+                Err(e) => j.problem = Some(e),
+            }
+            continue;
+        }
         let room = Room { skin, tree, face: &faces[j.face], tol };
         (j.length, j.problem) = match room.check(s, j.at, j.angle, j.width, &others) {
             Ok(l) => (l, None),
@@ -449,13 +532,44 @@ pub fn check_all(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Jo
     }
 }
 
+/// Moves one key to where the person drags it, and checks them all again.
+pub fn drag(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint], i: usize, at: DVec2, s: &Settings, room: &mut Measured) {
+    joints[i].at = at;
+    let j = &joints[i];
+    if j.rail > 0.0 {
+        let others: Vec<_> = joints.iter().enumerate().filter(|(k, o)| *k != i && o.face == j.face).map(|(_, o)| (o.at, room_of(o, s))).collect();
+        if let Some(near) = room.map(skin, tree, faces, j, s).and_then(|m| m.slide(j, &others, s)) {
+            joints[i] = near;
+        }
+    }
+    check_with(skin, tree, faces, joints, s, room);
+}
+
+/// The same keys with other settings, each where it was put by hand.
+pub fn again(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &[Joint], s: &Settings) -> Vec<Joint> {
+    let mut out: Vec<Joint> = Vec::new();
+    for old in joints {
+        if old.rail > 0.0 {
+            out.push(old.clone());
+            check_all(skin, tree, faces, &mut out, s);
+            if out.last().is_some_and(|j| j.problem.is_none()) {
+                continue;
+            }
+            out.pop();
+        }
+        let j = at_spot(skin, tree, faces, old.face, old.at, &out, s);
+        out.push(Joint { angle: if j.rail > 0.0 { j.angle } else { old.angle }, ..j });
+    }
+    out
+}
+
 /// A key at a hand-picked spot, as large as fits there.
 pub fn at_spot(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], face: usize, at: DVec2, others: &[Joint], s: &Settings) -> Joint {
     let room = Room { skin, tree, face: &faces[face], tol: tolerance(&skin.bounds()) };
     let near: Vec<_> = others
         .iter()
         .filter(|o| o.face == face)
-        .map(|o| (o.at, reach(shape_of(s), o.width)))
+        .map(|o| (o.at, room_of(o, s)))
         .collect();
     let long = principal(&faces[face].outline[0]);
     let angle = long.y.atan2(long.x);
@@ -467,37 +581,44 @@ pub fn at_spot(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], face: usize, at: D
             Err(e) => (lengths(s, w).1, Some(e)),
         };
         let fixed = s.kind == Kind::Magnet || s.size.is_some();
-        if problem.is_none() || fixed || w * 0.85 < s.smallest {
-            return Joint { face, at, angle, width: w, length, problem };
+        let key = Joint { face, at, angle, width: w, rail: 0.0, flip: false, length, problem };
+        if problem.is_none() {
+            return key;
+        }
+        if fixed || w * 0.85 < s.smallest {
+            // Where no key fits, a rail may. Whoever asks for a size or a magnet gets that or nothing.
+            return (!fixed).then(|| rails::near(skin, tree, &faces[face], face, at, &near, s)).flatten().unwrap_or(key);
         }
         w *= 0.85;
     }
 }
 
 /// Lowest and highest point of the cut face under a key.
-fn footing(face: &CutFace, j: &Joint, shape: Shape, grow: f64) -> (f64, f64) {
+fn footing(face: &CutFace, j: &Joint, s: &Settings, grow: f64) -> (f64, f64) {
     let turn = DVec2::from_angle(j.angle);
-    outline(shape, j.width, grow)
+    form(j, s, j.width, grow)
         .into_iter()
-        .chain([DVec2::ZERO])
-        .map(|p| face.height(j.at + turn.rotate(p)))
+        .map(|p| j.at + turn.rotate(p))
+        // A rail may reach past the face.
+        .filter(|p| j.rail == 0.0 || cap::clearance(*p, &face.outline) > 0.0)
+        .chain([j.at])
+        .map(|p| face.height(p))
         .fold((f64::INFINITY, f64::NEG_INFINITY), |a, h| (a.0.min(h), a.1.max(h)))
 }
 
 /// Body of a key: from `from` below the face to `length` above it, tapered, with a lead-in
 /// at the tip. A socket is the same body `grow` larger on every side.
 fn body(face: &CutFace, j: &Joint, s: &Settings, up: bool, from: f64, grow: f64, taper: f64) -> TriMesh {
-    let shape = shape_of(s);
-    let (lo, hi) = footing(face, j, shape, grow);
+    let (lo, hi) = footing(face, j, s, grow);
     let sign = if up { 1.0 } else { -1.0 };
     let (base, foot) = if up { (hi, lo) } else { (-lo, -hi) };
     let f = Frame { n: face.frame.n * sign, v: face.frame.v * sign, ..face.frame };
     let at = DVec2::new(j.at.x, j.at.y * sign);
     let tip = j.width * (1.0 - taper / 100.0);
-    let lead = if s.kind == Kind::Magnet { 0.0 } else { (j.length * 0.12).min(tip * 0.12) };
+    let lead = if kind_of(j, s) == Kind::Magnet { 0.0 } else { (j.length * 0.12).min(tip * 0.12) };
     let end = face.height(j.at) * sign + j.length + grow;
     let base = base.min(end - lead - 0.05);
-    let o = |w: f64| outline(shape, w, grow);
+    let o = |w: f64| form(j, s, w, grow);
     let mut rings = vec![(foot - from, o(j.width))];
     if base > foot - from + 1e-6 {
         rings.push((base, o(j.width)));
@@ -511,9 +632,9 @@ fn body(face: &CutFace, j: &Joint, s: &Settings, up: bool, from: f64, grow: f64,
 
 /// The key as it will be built, for drawing before the cut.
 pub fn preview(face: &CutFace, j: &Joint, s: &Settings) -> TriMesh {
-    match s.kind {
+    match kind_of(j, s) {
         Kind::None => TriMesh::default(),
-        Kind::Peg => body(face, j, s, !s.swap, 0.0, 0.0, s.taper),
+        Kind::Peg => body(face, j, s, !j.swapped(s), 0.0, 0.0, s.taper),
         _ => {
             let mut m = body(face, j, s, true, 0.0, 0.0, 0.0);
             m.append(&body(face, j, s, false, 0.0, 0.0, 0.0));
@@ -543,13 +664,14 @@ pub fn build(p: &Pieces, joints: &[Joint], s: &Settings) -> Built {
         p.faces.par_iter().map(|f| Seam { keys: vec![], bridge: f.fill.clone().unwrap_or_else(|| solid::bridge(&f.skin, f.frame.n)) }).collect();
     for j in joints.iter().filter(|j| j.problem.is_none()) {
         let f = &p.faces[j.face];
-        match s.kind {
+        match kind_of(j, s) {
             Kind::None => {}
             Kind::Peg => {
-                seams[j.face].keys.push(body(f, j, s, !s.swap, 0.6, s.gap + 0.05, s.taper));
-                let (own, other) = if s.swap { (f.b, f.a) } else { (f.a, f.b) };
-                add[own].push(body(f, j, s, !s.swap, ROOT * 0.8, 0.0, s.taper));
-                sub[other].push(body(f, j, s, !s.swap, 0.5, s.gap, s.taper));
+                let up = !j.swapped(s);
+                seams[j.face].keys.push(body(f, j, s, up, 0.6, s.gap + 0.05, s.taper));
+                let (own, other) = if up { (f.a, f.b) } else { (f.b, f.a) };
+                add[own].push(body(f, j, s, up, ROOT * 0.8, 0.0, s.taper));
+                sub[other].push(body(f, j, s, up, 0.5, s.gap, s.taper));
             }
             Kind::Dowel | Kind::Magnet => {
                 let grow = s.gap + 0.05;

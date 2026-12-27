@@ -108,6 +108,8 @@ pub struct Plan {
     pub pieces: Pieces,
     pub joints: Vec<Joint>,
     pub settings: Settings,
+    /// Room for small keys, measured while one is dragged.
+    pub room: joints::Measured,
     pub rings: Vec<Vec<DVec3>>,
     /// Average thickness of a painted piece that is only the surface peeled off.
     pub peel: Option<f64>,
@@ -117,6 +119,27 @@ pub struct Plan {
     pub stray: bool,
     /// Where the cut doesn't run along the edge of the paint itself.
     pub edge: Edge,
+}
+
+impl Plan {
+    /// Pairs of parts that get no key: those that are too small for one where they meet, and those
+    /// that fit into each other, which lines them up already.
+    pub fn unkeyed(&self) -> (usize, usize) {
+        let faces = &self.pieces.faces;
+        let mut out = (0, 0);
+        for (i, f) in faces.iter().enumerate() {
+            let known = faces[..i].iter().any(|g| joints::same_parts(f, g));
+            if known || self.joints.iter().any(|j| j.problem.is_none() && joints::same_parts(&faces[j.face], f)) {
+                continue;
+            }
+            if faces.iter().any(|g| g.keys && joints::same_parts(f, g)) {
+                out.0 += 1;
+            } else {
+                out.1 += 1;
+            }
+        }
+        out
+    }
 }
 
 /// Triangles a painted cut takes otherwise than painted, with how far inside each corner is, from
@@ -285,7 +308,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<(Plan, Vec<f64
     let joints = if peel.is_some() { vec![] } else { joints::place(&s.m, &s.tree, &pieces.faces, k) };
     let crossed = rings.iter().flat_map(|r| r.crossed()).collect();
     let rings = rings.into_iter().map(|r| r.p).collect();
-    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings, peel, layer, stray: stray.get(), edge: vec![] }, field, crossed))
+    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, layer, stray: stray.get(), edge: vec![] }, field, crossed))
 }
 
 /// The seams among the lines round a painted area. Crumbs where the brush just missed a triangle
@@ -329,7 +352,7 @@ pub fn finish(from: &Part, plan: &Plan) -> (Vec<Part>, Vec<String>) {
     if b.keyed {
         for j in plan.joints.iter().filter(|j| j.problem.is_none()) {
             let f = &plan.pieces.faces[j.face];
-            let own = if plan.settings.swap { f.b } else { f.a };
+            let own = if j.swapped(&plan.settings) { f.b } else { f.a };
             out[own].keys.push(Arc::new(joints::preview(f, j, &plan.settings)));
         }
     }
@@ -373,7 +396,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings) 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings: vec![], peel: None, layer: None, stray: false, edge: vec![] };
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings: vec![], peel: None, layer: None, stray: false, edge: vec![] };
                     let (got, w) = finish(&p, &pl);
                     warnings.extend(w);
                     next.extend(got);
