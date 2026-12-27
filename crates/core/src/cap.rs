@@ -151,6 +151,43 @@ pub fn fitted(loops: &[Vec<DVec3>], f: &Frame, m: &TriMesh, tree: &Bvh, side: Si
 /// that hangs from the seam. `None` when the seam covers itself seen from there, or when the face
 /// would come out of the model. Comes with how restless it is.
 pub fn along(loops: &[Vec<DVec3>], f: &Frame, m: &TriMesh, tree: &Bvh, side: Side) -> Option<(Filled, f64)> {
+    upright(loops, f, m, tree, side).or_else(|| [1.0, -1.0].into_iter().find_map(|way| tapered(loops, f, m, side, way)))
+}
+
+/// [`along`] where part of the seam runs just that way, as beside a side wall. Seen from there it
+/// lies on itself, so the walls get a slight taper: everything is drawn as from a point far off,
+/// which keeps straight lines and flat sides as they are.
+fn tapered(loops: &[Vec<DVec3>], f: &Frame, m: &TriMesh, side: Side, way: f64) -> Option<(Filled, f64)> {
+    /// Slope of the walls furthest out.
+    const TAPER: f64 = 0.08;
+    let rim = || loops.iter().flatten();
+    let f = Frame { o: rim().sum::<DVec3>() / rim().count() as f64, ..*f };
+    let wide = rim().map(|p| f.to_2d(*p).length()).fold(1e-9, f64::max);
+    let tall = m.v.iter().map(|p| f.height(*p).abs()).fold(1e-9, f64::max);
+    let e = way * (TAPER / wide).min(0.8 / tall);
+    let there = |p: &DVec3| {
+        let (q, h) = (f.to_2d(*p), f.height(*p));
+        let w = 1.0 / (1.0 - e * h);
+        f.at(q * w, h * w)
+    };
+    let back = |p: &DVec3| {
+        let (q, h) = (f.to_2d(*p), f.height(*p));
+        let w = 1.0 / (1.0 + e * h);
+        f.at(q * w, h * w)
+    };
+    let seams: Vec<Vec<DVec3>> = loops.iter().map(|l| l.iter().map(there).collect()).collect();
+    let flat: Vec<Vec<DVec2>> = seams.iter().map(|l| l.iter().map(|p| f.to_2d(*p)).collect()).collect();
+    apart(flat)?;
+    let bent = TriMesh { v: m.v.par_iter().map(there).collect(), t: m.t.clone() };
+    let tree = Bvh::new(&bent);
+    let (mut r, _) = upright(&seams, &f, &bent, &tree, side)?;
+    r.extra.iter_mut().for_each(|p| *p = back(p));
+    let restless = bends(loops, &r);
+    Some((r, restless))
+}
+
+/// [`along`] for walls that run exactly that way.
+fn upright(loops: &[Vec<DVec3>], f: &Frame, m: &TriMesh, tree: &Bvh, side: Side) -> Option<(Filled, f64)> {
     /// Share of a face that may come out of the model, as at a rough seam.
     const TRACE: f64 = 0.004;
     let flat: Vec<Vec<DVec2>> = loops.iter().map(|l| l.iter().map(|p| f.to_2d(*p)).collect()).collect();

@@ -566,7 +566,9 @@ impl App {
         let Some(n) = self.paint.as_ref().filter(|p| p.any()).map(|p| p.missed.1) else { return };
         ui.horizontal(|ui| {
             let l = if n > 0 { format!("Fill gaps ({n})") } else { "Fill gaps".into() };
-            if ui.add_enabled(n > 0 && self.busy.is_none(), Button::new(l)).on_hover_text("Paints missed spots that are all but surrounded by paint").clicked() {
+            let b = ui.add_enabled(n > 0 && self.busy.is_none(), Button::new(l)).on_hover_text("Paints what is marked in red on the model: missed spots and whole faces with paint along most of their edges");
+            self.ask_missed(b.enabled() && b.hovered());
+            if b.clicked() {
                 self.fill_gaps();
             }
             ui.label("up to");

@@ -10,7 +10,7 @@ use crate::select::Surface;
 use crate::shells::tolerance;
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// A part may run into the other by this much, in millimeters. The gaps, the draft of a wall and
 /// a little sanding take that up.
@@ -59,7 +59,7 @@ fn directions(m: &TriMesh, n: usize) -> Vec<DVec3> {
     const SIDES: usize = 5;
     const ROUND: usize = 28;
     let mut sides: Vec<(f64, DVec3)> = Vec::new();
-    let mut by: HashMap<[i32; 3], DVec3> = HashMap::new();
+    let mut by: BTreeMap<[i32; 3], DVec3> = BTreeMap::new();
     for t in 0..m.t.len() {
         // Both sides of a plate count for the same one.
         let c = m.cross(t);
@@ -67,7 +67,7 @@ fn directions(m: &TriMesh, n: usize) -> Vec<DVec3> {
         *by.entry((c.normalize_or_zero() * 12.0).round().as_ivec3().to_array()).or_default() += c;
     }
     let mut all: Vec<(f64, DVec3)> = by.into_values().map(|c| (c.length(), c.normalize_or_zero())).filter(|c| c.1 != DVec3::ZERO).collect();
-    all.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.x.total_cmp(&b.1.x)));
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (area, d) in all {
         if sides.len() < SIDES && sides.iter().all(|s| s.1.dot(d).abs() < 0.95) {
             sides.push((area, d));
@@ -187,17 +187,22 @@ pub struct Pair<'a> {
 impl<'a> Pair<'a> {
     /// `faces` are those between both parts.
     pub fn new(a: &'a TriMesh, b: &'a TriMesh, faces: &[(&CutFace, bool)]) -> Pair<'a> {
+        let mut faces = faces.to_vec();
+        faces.sort_by_key(|(f, _)| !f.keys);
         let mut first: Vec<DVec3> = faces.iter().map(|(f, own)| if *own { -f.frame.n } else { f.frame.n }).collect();
         let mean = faces.iter().map(|(f, own)| (0..f.skin.t.len()).map(|t| f.skin.cross(t)).sum::<DVec3>() * if *own { -1.0 } else { 1.0 }).sum::<DVec3>();
+        first.dedup();
         first.extend(mean.try_normalize());
         first.extend([DVec3::X, DVec3::Y, DVec3::Z].into_iter().flat_map(|d| [d, -d]));
         let shared = faces.iter().map(|(f, _)| (0..f.skin.t.len()).map(|t| f.skin.cross(t).length() / 2.0).sum::<f64>()).sum();
+        // Where a key of the other part comes through a face there is nothing of this one.
+        let own_tree = Bvh::new(a);
         let sample = |n: usize| {
             // Half of the spots go where both parts meet.
             let mut l = spots(a, 0..a.t.len(), n / 2);
-            for (f, own) in faces {
+            for (f, own) in &faces {
                 let on = spots(&f.skin, 0..f.skin.t.len(), n / 2 / faces.len());
-                l.extend(on.into_iter().map(|s| if *own { s } else { Spot { p: s.p + s.n * PLAY, n: -s.n, ..s } }));
+                l.extend(on.into_iter().map(|s| if *own { s } else { Spot { p: s.p + s.n * PLAY, n: -s.n, ..s } }).filter(|s| own_tree.winding(a, s.p) > 0));
             }
             l
         };
@@ -223,10 +228,9 @@ impl<'a> Pair<'a> {
         Way { d, stuck, share: stuck / self.shared.max(1e-12), deep }
     }
 
-    /// The best way off. One of the faces' own directions wins where it is as good as any.
+    /// The best way off: that of the keys, or of another of the faces, where the part is free to go.
     pub fn best(&self) -> Way {
-        let own = self.first.iter().take(self.first.len() - 6).map(|d| self.along(*d)).min_by(|a, b| a.stuck.total_cmp(&b.stuck));
-        if let Some(w) = own.filter(|w| w.free()) {
+        if let Some(w) = self.first.iter().take(self.first.len() - 6).map(|d| self.along(*d)).find(|w| w.free()) {
             return w;
         }
         let mut all: Vec<(f64, DVec3)> = self.first.iter().copied().chain(directions(self.a, TRIES)).map(|d| (self.stuck(d, &self.few).0, d)).collect();
@@ -301,7 +305,7 @@ fn open(p: &Pieces, a: usize, b: usize) -> Vec<DVec3> {
         .par_iter()
         .map(|d| {
             let far = travel(&p.parts[a], *d);
-            l.iter().filter(|s| behind(&mb, &tb, s, *d, far)).map(|s| s.area).sum::<f64>() / all.max(1e-12)
+            l.iter().filter(|s| behind(None, &mb, &tb, s, *d, far)).map(|s| s.area).sum::<f64>() / all.max(1e-12)
         })
         .collect();
     let clear: Vec<bool> = behind.iter().map(|b| *b < BEHIND).collect();
@@ -322,12 +326,28 @@ fn open(p: &Pieces, a: usize, b: usize) -> Vec<DVec3> {
     out
 }
 
+/// The painted outside of half a part, to look for what stands in its way.
+struct Edge {
+    m: TriMesh,
+    tree: Bvh,
+    /// What lies this close to it is at the edge of the paint, which has teeth that the seam doesn't.
+    near: f64,
+}
+
+impl Edge {
+    fn new(m: TriMesh) -> Edge {
+        const NEAR: f64 = 0.02;
+        let (tree, near) = (Bvh::new(&m), m.bounds().size().length() * NEAR);
+        Edge { m, tree, near }
+    }
+}
+
 /// Whether the outside of `b` stands in the way of a spot of `a`. Where both go on in one another,
 /// a hair doesn't count.
-fn behind(b: &TriMesh, tb: &Bvh, s: &Spot, d: DVec3, travel: f64) -> bool {
+fn behind(a: Option<&Edge>, b: &TriMesh, tb: &Bvh, s: &Spot, d: DVec3, travel: f64) -> bool {
     tb.ray(b, s.p, d, PLAY, travel).is_some_and(|h| {
         let slant = b.normal(h.tri).dot(d).abs();
-        h.t * slant > PLAY || slant > 0.3
+        (h.t * slant > PLAY || slant > 0.3) && !a.is_some_and(|a| a.tree.within(&a.m, h.p, a.near))
     })
 }
 
@@ -356,6 +376,11 @@ fn aim(p: &mut Pieces, a: usize, b: usize, d: DVec3) {
         }
         f.frame = frame;
     }
+}
+
+/// Turns the keys of parts that come off to the way they do, for a cut that was shaped further.
+pub fn aligned(p: &mut Pieces) {
+    ways(p).iter().filter(|w| w.2.free()).for_each(|w| aim(p, w.0, w.1, w.2.d));
 }
 
 /// Cuts along the edge of a painted area so that the parts can be slid apart: with the plainest
@@ -423,10 +448,10 @@ pub struct Seam {
     pub shift: f64,
 }
 
-/// A way to divide a part: both halves, and the directions each could go in.
-pub struct Half {
-    pub on: Vec<bool>,
-    pub ways: Vec<DVec3>,
+/// One half of a divided part, and the directions it could go in.
+struct Half {
+    on: Vec<bool>,
+    ways: Vec<DVec3>,
 }
 
 /// Divides a painted part that can't be slid off into two that can, each its own way. `on` is the
@@ -434,9 +459,11 @@ pub struct Half {
 /// small to be a part of its own stays on the body instead. `None` when that doesn't do it either.
 pub fn divided(s: &Surface, on: &[bool], c: &Cut, seam: Seam) -> Option<Cut> {
     /// How many ways to divide it are tried with a real cut.
-    const PLANS: usize = 6;
-    /// Share of the part's surface that is worth a part of its own.
+    const PLANS: usize = 10;
+    /// Share of the part's surface that is worth a part of its own, and what is so little that
+    /// leaving it behind beats any other way.
     const WORTH: f64 = 0.08;
+    const LITTLE: f64 = 0.04;
     // One part that is stuck on what is left. More of them would have to be told apart.
     let [(a, b, _)] = c.stuck[..] else { return None };
     let (part, rest) = if c.pieces.positive[a] { (a, b) } else { (b, a) };
@@ -444,22 +471,29 @@ pub fn divided(s: &Surface, on: &[bool], c: &Cut, seam: Seam) -> Option<Cut> {
         return None;
     }
     let area = |l: &[bool]| (0..l.len()).filter(|&t| l[t]).map(|t| s.m.cross(t).length() / 2.0).sum::<f64>();
-    for [x, y] in halves(s, on, c, part, rest).into_iter().take(PLANS) {
-        let (ax, ay) = (area(&x.on), area(&y.on));
-        if ax.min(ay) < (ax + ay) * WORTH {
-            let large = if ax > ay { &x } else { &y };
-            if let Some(got) = guided(s, large, seam, None) {
-                return Some(Cut { less: Some(large.on.clone()), ..got });
+    let tried = |ragged: bool| {
+        let plans: Vec<[Half; 2]> = halves(s, on, c, [part, rest], ragged).into_iter().take(PLANS).collect();
+        // Every plan can be cut in two orders. The first that works is taken, whichever is done first.
+        let (mut first, mut jobs): (Vec<(&Half, Option<&Half>)>, Vec<_>) = Default::default();
+        for [x, y] in &plans {
+            let (ax, ay) = (area(&x.on), area(&y.on));
+            let (large, small) = (if ax > ay { x } else { y }, ax.min(ay) / (ax + ay));
+            if small < LITTLE {
+                first.push((large, None));
+            } else if small < WORTH {
+                jobs.push((large, None));
+            } else {
+                jobs.extend([(x, Some(y)), (y, Some(x))]);
             }
-            continue;
         }
-        for (x, y) in [(&x, &y), (&y, &x)] {
-            if let Some(got) = in_turn(s, x, y, seam) {
-                return Some(got);
-            }
-        }
-    }
-    None
+        first.extend(jobs);
+        first.into_par_iter().with_max_len(1).find_map_first(|(x, y)| match y {
+            Some(y) => in_turn(s, x, y, seam),
+            None => guided(s, x, seam, None).map(|got| Cut { less: Some(x.on.clone()), ..got }),
+        })
+    };
+    // Where a wavy seam runs along straight sides, its waves are in the way everywhere.
+    tried(false).or_else(|| tried(true))
 }
 
 /// Where a new face lies in the part that is cut next: how far a spot of it is inside that, or
@@ -496,9 +530,10 @@ fn in_turn(s: &Surface, x: &Half, y: &Half, seam: Seam) -> Option<Cut> {
     let tree = Bvh::new(&other);
     let l = spots(&own, 0..own.t.len(), 1200);
     let all: f64 = l.iter().map(|s| s.area).sum();
+    let edge = Edge::new(own.clone());
     let clear = |d: &DVec3| {
         let far = travel(&own, *d);
-        l.par_iter().filter(|s| behind(&other, &tree, s, *d, far)).map(|s| s.area).sum::<f64>() < all * BEHIND
+        l.par_iter().filter(|s| behind(Some(&edge), &other, &tree, s, *d, far)).map(|s| s.area).sum::<f64>() < all * BEHIND
     };
     let first = guided(s, &Half { on: x.on.clone(), ways: x.ways.iter().copied().filter(clear).collect() }, seam, None)?;
     let left = Surface::new(first.pieces.parts[1].clone());
@@ -553,21 +588,33 @@ fn in_turn(s: &Surface, x: &Half, y: &Half, seam: Seam) -> Option<Cut> {
         faces.extend((0..n).filter_map(|i| face(skin.subset((0..label.len()).filter(|&t| label[t] as usize == i)), way, 0, b)));
     }
     faces.extend(second.pieces.faces.into_iter().map(|f| CutFace { a: f.a + 1, b: f.b + 1, ..f }));
-    let mut warnings = first.pieces.warnings;
-    warnings.extend(second.pieces.warnings);
+    let pieces = Pieces { parts, positive: vec![true, true, false], faces, warnings: [first.pieces.warnings, second.pieces.warnings].concat() };
+    // The first part has to pass both of the others on its one way out.
+    for b in [1, 2] {
+        let meet = between(&pieces, 0, b);
+        if !meet.is_empty() && !Pair::new(&pieces.parts[0], &pieces.parts[b], &meet).along(-way).free() {
+            return None;
+        }
+    }
     let rings = first.rings.into_iter().chain(second.rings).collect();
-    Some(Cut { pieces: Pieces { parts, positive: vec![true, true, false], faces, warnings }, rings, stuck: vec![], less: None })
+    Some(Cut { pieces, rings, stuck: vec![], less: None })
 }
 
 /// Ways to divide a part in two, the best first. The seam between them follows folds where it can.
-pub fn halves(s: &Surface, on: &[bool], c: &Cut, part: usize, rest: usize) -> Vec<[Half; 2]> {
+/// `ragged` overlooks what is in the way only right at the seam.
+fn halves(s: &Surface, on: &[bool], c: &Cut, [part, rest]: [usize; 2], ragged: bool) -> Vec<[Half; 2]> {
     const WAYS: usize = 260;
+    /// Of those, how many each half is tried in.
+    const WAYS_EACH: usize = 4;
     /// Pairs of directions whose seam is worked out.
     const PAIRS: usize = 120;
     /// What a square millimeter in the way costs, in millimeters of seam.
     const DEAR: f64 = 4.0;
-    /// What a half costs that is in several bits, for each one more, against the size of the part.
-    const LOOSE: f64 = 0.15;
+    /// Room to all sides, as an angle, that is hardly any.
+    const TIGHT: f64 = 0.1;
+    /// What counts as going in, as a cosine, and how much worse that makes a direction.
+    const SLANT: f64 = 0.02;
+    const LEAN: f64 = 40.0;
     let p = &c.pieces;
     let mb = outside(&p.parts[rest], &p.faces, rest);
     let tb = Bvh::new(&mb);
@@ -579,9 +626,11 @@ pub fn halves(s: &Surface, on: &[bool], c: &Cut, part: usize, rest: usize) -> Ve
         id.entry(areas.patch[t]).or_insert(n);
     }
     let count = id.len();
-    let l: Vec<(Spot, usize)> = tagged(&s.m, &tris, 5000).into_iter().map(|(s, t)| (s, id[&areas.patch[t]])).collect();
+    let l: Vec<(Spot, usize)> = tagged(&s.m, &tris, &outside(&p.parts[part], &p.faces, part), 5000).into_iter().map(|(s, t)| (s, id[&areas.patch[t]])).collect();
     let whole: f64 = l.iter().map(|s| s.0.area).sum();
-    let dirs = directions(&s.m.subset(tris.iter().copied()), WAYS);
+    let paint = s.m.subset(tris.iter().copied());
+    let dirs = directions(&paint, WAYS);
+    let edge = ragged.then(|| Edge::new(paint));
     let many = dirs.len();
     // How much of every patch is in the way, for every direction.
     let jam: Vec<Vec<f64>> = dirs
@@ -589,7 +638,16 @@ pub fn halves(s: &Surface, on: &[bool], c: &Cut, part: usize, rest: usize) -> Ve
         .map(|d| {
             let far = travel(&p.parts[part], *d);
             let mut out = vec![0.0; count];
-            l.iter().filter(|s| behind(&mb, &tb, &s.0, *d, far)).for_each(|s| out[s.1] += s.0.area);
+            l.iter().filter(|s| behind(edge.as_ref(), &mb, &tb, &s.0, *d, far)).for_each(|s| out[s.1] += s.0.area);
+            out
+        })
+        .collect();
+    // How much of it would have to go in where it moves off, so that only a deep face lets it pass.
+    let lean: Vec<Vec<f64>> = dirs
+        .par_iter()
+        .map(|d| {
+            let mut out = vec![0.0; count];
+            l.iter().filter(|s| s.0.n.dot(*d) < -SLANT).for_each(|s| out[s.1] += s.0.area);
             out
         })
         .collect();
@@ -624,54 +682,72 @@ pub fn halves(s: &Surface, on: &[bool], c: &Cut, part: usize, rest: usize) -> Ve
         })
         .collect();
     // Directions a half can go in, those with the most room to all sides first.
-    let ways = |side: &[bool], which: bool| -> Vec<DVec3> {
+    let ways = |side: &[bool], which: bool| -> (f64, Vec<DVec3>) {
         let own: f64 = l.iter().filter(|s| side[s.1] == which).map(|s| s.0.area).sum();
         let clear: Vec<bool> = jam.iter().map(|j| (0..count).filter(|&k| side[k] == which).map(|k| j[k]).sum::<f64>() < own * BEHIND).collect();
         let mut good: Vec<(f64, DVec3)> = (0..many)
             .filter(|&i| clear[i])
-            .map(|i| ((0..many).filter(|&k| !clear[k]).map(|k| dirs[i].angle_between(dirs[k])).fold(1.0, f64::min), dirs[i]))
+            .map(|i| {
+                let room = (0..many).filter(|&k| !clear[k]).map(|k| dirs[i].angle_between(dirs[k])).fold(1.0, f64::min);
+                let lean = (0..count).filter(|&k| side[k] == which).map(|k| lean[i][k]).sum::<f64>() / own;
+                ((TIGHT + room) * (-lean * LEAN).exp(), dirs[i])
+            })
             .collect();
         good.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut out: Vec<DVec3> = Vec::new();
-        for (_, d) in good {
-            if out.len() < TRIED && out.iter().all(|o| o.dot(d) < APART) {
+        for &(_, d) in &good {
+            if out.len() < WAYS_EACH && out.iter().all(|o| o.dot(d) < APART) {
                 out.push(d);
             }
         }
-        out
+        (good.first().map_or(0.0, |g| g.0), out)
     };
     let mut found: Vec<(f64, Vec<bool>)> = tried
         .into_par_iter()
-        .map(|(i, j)| {
+        .flat_map_iter(|(i, j)| {
             let costs: Vec<(f64, f64)> = (0..count).map(|k| (jam[i][k] * DEAR, jam[j][k] * DEAR)).collect();
             let mut side = divide(&costs, &seams);
             tidy(&mut side, &seams, &l, whole * 0.03);
-            let cost = (0..count).map(|k| if side[k] { costs[k].0 } else { costs[k].1 }).sum::<f64>() + seams.iter().filter(|e| side[e.0] != side[e.1]).map(|e| e.2).sum::<f64>();
-            (cost + (bits(&side, &seams) - 2) as f64 * whole.sqrt() * LOOSE, side)
+            let seams = &seams;
+            // Each half has to be one piece. Whichever is in several gives all but the largest away.
+            let sides = [true, false].map(|first| {
+                let mut side = side.clone();
+                gather(&mut side, seams, &l, first);
+                gather(&mut side, seams, &l, !first);
+                side
+            });
+            sides.into_iter().filter(|side| side.contains(&true) && side.contains(&false)).map(move |side| {
+                let cost = (0..count).map(|k| if side[k] { costs[k].0 } else { costs[k].1 }).sum::<f64>() + seams.iter().filter(|e| side[e.0] != side[e.1]).map(|e| e.2).sum::<f64>();
+                (cost, side)
+            })
         })
-        .filter(|(_, side)| side.contains(&true) && side.contains(&false))
         .collect();
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut kept: Vec<Vec<bool>> = Vec::new();
-    let mut out = Vec::new();
-    for (_, side) in found {
-        if kept.iter().any(|k| *k == side || k.iter().zip(&side).all(|(a, b)| a != b)) {
-            continue;
+    let mut kept: Vec<(f64, Vec<bool>)> = Vec::new();
+    for (cost, side) in found {
+        if !kept.iter().any(|(_, k)| *k == side || k.iter().zip(&side).all(|(a, b)| a != b)) {
+            kept.push((cost, side));
         }
-        let both = [true, false].map(|which| Half { on: (0..on.len()).map(|t| on[t] && side[id[&areas.patch[t]]] == which).collect(), ways: ways(&side, which) });
-        if both.iter().all(|h| !h.ways.is_empty()) {
-            out.push(both);
-        }
-        kept.push(side);
     }
-    out
+    // A short seam is worth little when a half can only just squeeze out.
+    let mut out: Vec<(f64, [Half; 2])> = kept
+        .into_par_iter()
+        .filter_map(|(cost, side)| {
+            let both = [true, false].map(|which| (which, ways(&side, which)));
+            let room = both.iter().map(|b| b.1 .0).fold(f64::INFINITY, f64::min);
+            let half = |(which, (_, ways))| Half { on: (0..on.len()).map(|t| on[t] && side[id[&areas.patch[t]]] == which).collect(), ways };
+            (room > 0.0).then(|| (cost * (1.0 + (1.0 / room).ln().max(0.0)), both.map(half)))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.into_iter().map(|h| h.1).collect()
 }
 
-/// `spots` with the triangle each lies on.
-fn tagged(m: &TriMesh, tris: &[usize], n: usize) -> Vec<(Spot, usize)> {
-    let part = m.subset(tris.iter().copied());
-    let tree = Bvh::new(&part);
-    spots(&part, 0..part.t.len(), n).into_iter().filter_map(|s| tree.nearest(&part, s.p).map(|h| (s, tris[h.tri]))).collect()
+/// Spots on the outside of a part, with the painted triangle each belongs to.
+fn tagged(m: &TriMesh, tris: &[usize], part: &TriMesh, n: usize) -> Vec<(Spot, usize)> {
+    let paint = m.subset(tris.iter().copied());
+    let tree = Bvh::new(&paint);
+    spots(part, 0..part.t.len(), n).into_iter().filter_map(|s| tree.nearest(&paint, s.p).map(|h| (s, tris[h.tri]))).collect()
 }
 
 /// Two halves of a set of patches, the cheapest there are: `costs` are those of being in the first
@@ -741,28 +817,37 @@ fn divide(costs: &[(f64, f64)], seams: &[(usize, usize, f64)]) -> Vec<bool> {
     (0..n).map(|i| level[i] != usize::MAX).collect()
 }
 
-/// How many connected bits both halves are made of.
-fn bits(side: &[bool], seams: &[(usize, usize, f64)]) -> usize {
-    let mut beside = vec![Vec::new(); side.len()];
-    seams.iter().filter(|e| side[e.0] == side[e.1]).for_each(|&(a, b, _)| {
-        beside[a].push(b);
-        beside[b].push(a);
-    });
-    flood(side.len(), |i, go| beside[i].iter().for_each(|&k| go(k))).1.max(2)
+/// The connected bits both halves are made of, and how large each is.
+fn bits(side: &[bool], beside: &[Vec<usize>], l: &[(Spot, usize)]) -> (Vec<u32>, Vec<f64>) {
+    let (label, n) = flood(side.len(), |i, go| beside[i].iter().filter(|&&k| side[k] == side[i]).for_each(|&k| go(k)));
+    let mut size = vec![0.0; n];
+    l.iter().for_each(|s| size[label[s.1] as usize] += s.0.area);
+    (label, size)
 }
 
-/// Small bits that are cut off from the rest of their half go to the other one.
-fn tidy(side: &mut [bool], seams: &[(usize, usize, f64)], l: &[(Spot, usize)], least: f64) {
-    let mut area = vec![0.0; side.len()];
-    l.iter().for_each(|s| area[s.1] += s.0.area);
-    let mut beside = vec![Vec::new(); side.len()];
+/// Which patches lie next to each.
+fn neighbors(n: usize, seams: &[(usize, usize, f64)]) -> Vec<Vec<usize>> {
+    let mut beside = vec![Vec::new(); n];
     seams.iter().for_each(|&(a, b, _)| {
         beside[a].push(b);
         beside[b].push(a);
     });
-    let (label, n) = flood(side.len(), |i, go| beside[i].iter().filter(|&&k| side[k] == side[i]).for_each(|&k| go(k)));
-    let mut size = vec![0.0; n];
-    label.iter().zip(&area).for_each(|(l, a)| size[*l as usize] += a);
+    beside
+}
+
+/// Leaves only the largest bit of one half. What touches the other half goes there.
+fn gather(side: &mut [bool], seams: &[(usize, usize, f64)], l: &[(Spot, usize)], half: bool) {
+    let beside = neighbors(side.len(), seams);
+    let (label, size) = bits(side, &beside, l);
+    let Some(most) = (0..side.len()).filter(|&i| side[i] == half).map(|i| label[i]).max_by(|a, b| size[*a as usize].total_cmp(&size[*b as usize])) else { return };
+    (0..side.len()).filter(|&i| label[i] != most).for_each(|i| side[i] = !half);
+}
+
+/// Small bits that are cut off from the rest of their half go to the other one.
+fn tidy(side: &mut [bool], seams: &[(usize, usize, f64)], l: &[(Spot, usize)], least: f64) {
+    let beside = neighbors(side.len(), seams);
+    let (label, size) = bits(side, &beside, l);
+    let n = size.len();
     let alone: Vec<bool> = (0..side.len()).map(|i| !beside[i].iter().any(|&k| side[k] != side[i])).collect();
     let mut whole = vec![true; n];
     label.iter().zip(&alone).for_each(|(l, a)| whole[*l as usize] &= *a);

@@ -43,7 +43,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Plane:** slide and tilt a flat cut with handles or exact numbers, through **Everything it crosses** or **One spot only**.
 - **Slice:** draw a line across the view, like a knife seen edge on.
 - **Paint:** mark the area to cut off. **Fill** reads how the model folds and takes a whole helmet, boot or arm with one touch, and **Area size** sets how much. Stripes on the model show what a click will paint before you click. Or use a brush on the surface, a brush right through the model, a **Box** or a **Lasso**.
-- **Touch it up:** switch between **Paint** and **Erase**, or hold Shift for a moment; what would be erased shows in pink stripes. **Grow** and **Shrink** the painted area step by step, and **Fill gaps** paints the slivers you missed.
+- **Touch it up:** switch between **Paint** and **Erase**, or hold Shift for a moment; what would be erased shows in pink stripes. **Grow** and **Shrink** the painted area step by step, and **Fill gaps** paints the slivers and whole faces you missed. Point at the button to see them in red first.
 - **Seams where you want them:** cuts follow the fold around a part, and **Move seam** shifts them a little either way. **Smooth** evens them out.
 - **Plain cut faces:** every cut gets the simplest face its outline allows, flat or gently bent, so both parts are clean to print and glue. What is blue is what comes off.
 - **Edges that don't break:** where a cut would leave a thin, sharp edge, **Sturdy edges** gives it a small wall and lets the part into a matching recess, as deep on one side as on the other.
@@ -54,7 +54,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **No peeled-off skins:** when only the surface is painted, Keymaster says so and offers the whole part instead.
 - **Put parts back together:** choose the parts that belong together and press **Combine into one**. The cut and its keys close again.
 - **Wireframe:** see the triangles over the model, together with any tool.
-- **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves the parts away from each other. Nothing is cut until you press **Cut**.
+- **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves the parts away from each other. The model stays where it is while you cut, and what comes off stands clear of it. Nothing is cut until you press **Cut**.
 - **See through:** turns the parts to glass so the keys inside them show, before and after the cut.
 - **Section:** opens the model along X, Y or Z to look at a cross section. It starts at a key, and a slider moves it. Only the view changes, never the model.
 - **Thin spots:** marks walls too thin to print in red, for resin or for your nozzle. Two arrows show which sides are too close together and how thin the wall is there. Small raised details and pointed tips are left out.

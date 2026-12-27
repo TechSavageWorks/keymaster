@@ -268,20 +268,23 @@ fn beside(faces: &[CutFace], i: usize) -> Option<(TriMesh, Bvh)> {
 }
 
 impl Room<'_> {
-    /// Shortest distance to the model's surface straight out of the cut face, over a footprint.
+    /// Shortest way to the model's surface straight out of the cut face, over a footprint. Measured
+    /// from the height of the face in the middle, as keys are, also where it slopes.
     fn depth(&self, at: DVec2, around: &[DVec2], dir: f64) -> f64 {
         let f = &self.face.frame;
+        let middle = self.face.height(at);
         let mut best = f64::INFINITY;
         for ring in [0.0, 0.55, 1.0] {
             for q in around.iter().take(if ring == 0.0 { 1 } else { usize::MAX }) {
                 let p = at + *q * ring;
-                let o = f.at(p, self.face.height(p));
-                if self.tree.ray(self.skin, o, f.n * dir, 1e-6, best).is_some() {
+                let height = self.face.height(p);
+                let (o, on) = (f.at(p, height), (height - middle) * dir);
+                if self.tree.ray(self.skin, o, f.n * dir, 1e-6, best - on).is_some() {
                     // Something is in the way, but maybe only a shell sunk into this one.
-                    best = best.min(self.tree.way_out(self.skin, o, f.n * dir, self.tol).unwrap_or(0.0));
+                    best = best.min(on + self.tree.way_out(self.skin, o, f.n * dir, self.tol).unwrap_or(0.0));
                 }
                 if let Some((m, tree)) = &self.others {
-                    best = tree.ray(m, o, f.n * dir, 1e-6, best).map_or(best, |h| h.t);
+                    best = tree.ray(m, o, f.n * dir, 1e-6, best - on).map_or(best, |h| on + h.t);
                 }
             }
         }
@@ -311,7 +314,10 @@ impl Room<'_> {
         if length < least {
             return Err("Breaks through the surface");
         }
-        if !both && self.depth(at, &around, -into) < ROOT {
+        // The foot of a peg reaches down to the lowest spot of the face under it.
+        let middle = self.face.height(at);
+        let foot = hole.iter().map(|q| (middle - self.face.height(at + *q)) * into).fold(0.0, f64::max);
+        if !both && self.depth(at, &around, -into) < foot + ROOT {
             return Err("Too thin to hold a peg");
         }
         Ok(length)
@@ -364,8 +370,18 @@ pub fn place(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], s: &Settings) -> Vec
             let (f, g) = (&faces[k.face], &faces[j.face]);
             s.kind != Kind::Magnet && same_parts(f, g) && f.frame.n.dot(g.frame.n).abs() < ALONG
         };
-        if !kept.iter().any(|k| near(k) || across(k)) {
-            kept.push(j);
+        if kept.iter().any(|k| near(k) || across(k)) {
+            continue;
+        }
+        // Keys of faces that look at each other may meet inside. Shorter ones may not.
+        for by in [1.0, 0.85, 0.7, 0.55] {
+            let short = |j: &Joint| Joint { length: (j.length * by).max(lengths(s, j.width).1.min(j.length)), ..j.clone() };
+            let (own, meet): (Joint, Vec<usize>) = (short(&j), (0..kept.len()).filter(|&k| crossing(faces, &kept[k], &j, s)).collect());
+            if meet.iter().all(|&k| !crossing(faces, &short(&kept[k]), &own, s)) {
+                meet.iter().for_each(|&k| kept[k] = short(&kept[k]));
+                kept.push(if meet.is_empty() { j } else { own });
+                break;
+            }
         }
     }
     // Small parts need something to line them up too. The largest face with room for a rail gets it.
@@ -374,11 +390,38 @@ pub fn place(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], s: &Settings) -> Vec
     bare.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, i) in bare {
         if !kept.iter().any(|j| same_parts(&faces[j.face], &faces[i])) {
-            kept.extend(rails::place(skin, tree, &faces[i], i, s));
+            let rails = rails::place(skin, tree, &faces[i], i, s);
+            if !rails.iter().any(|r| kept.iter().any(|k| crossing(faces, k, r, s))) {
+                kept.extend(rails);
+            }
         }
     }
     kept.sort_by_key(|j| j.face);
     kept
+}
+
+/// Whether keys of two different faces come too close to each other inside a part.
+fn crossing(faces: &[CutFace], j: &Joint, k: &Joint, s: &Settings) -> bool {
+    if j.face == k.face || faces[j.face].flat && faces[k.face].flat {
+        return false;
+    }
+    let line = |j: &Joint| {
+        let f = &faces[j.face];
+        let (o, by) = (f.frame.at(j.at, f.height(j.at)), f.frame.n * (j.length + s.gap));
+        match kind_of(j, s) {
+            Kind::Peg if j.swapped(s) => (o, o - by),
+            Kind::Peg => (o, o + by),
+            _ => (o - by, o + by),
+        }
+    };
+    const STEPS: usize = 12;
+    let ((a, b), (c, d)) = (line(j), line(k));
+    let room = room_of(j, s) + room_of(k, s) + 2.0 * s.gap + s.wall;
+    (0..=STEPS).any(|i| {
+        let p = a.lerp(b, i as f64 / STEPS as f64);
+        let t = ((p - c).dot(d - c) / (d - c).length_squared().max(1e-12)).clamp(0.0, 1.0);
+        p.distance(c.lerp(d, t)) < room
+    })
 }
 
 /// Whether two cut faces lie between the same two parts.
@@ -550,6 +593,13 @@ fn check_with(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint
             Ok(l) => (l, None),
             Err(e) => (lengths(s, j.width).1, Some(e)),
         };
+    }
+    for i in 0..joints.len() {
+        let j = &joints[i];
+        let larger = |k: &Joint| (k.width, k.face) > (j.width, j.face);
+        if j.problem.is_none() && joints.iter().any(|k| k.problem.is_none() && larger(k) && crossing(faces, k, j, s)) {
+            joints[i].problem = Some("Runs into another key");
+        }
     }
 }
 

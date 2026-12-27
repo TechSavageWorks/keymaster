@@ -8,6 +8,7 @@ use eframe::egui::{self, Context, Pos2, ViewportCommand};
 use keymaster_core::bvh::closest_on_tri;
 use keymaster_core::glam::{DAffine3, DVec2, DVec3};
 use keymaster_core::joints::{self, Kind, Settings, Shape};
+use keymaster_core::layout::USUAL;
 use keymaster_core::mesh::{Aabb, TriMesh};
 use keymaster_core::picks::Picks;
 use keymaster_core::select::Surface;
@@ -236,11 +237,13 @@ pub struct Paint {
     pub missed: (Vec<usize>, usize),
     /// They are marked on the model.
     marked: bool,
+    /// The pointer is on the button that would fill them.
+    asked: bool,
 }
 
 impl Paint {
     fn new(s: &Arc<Surface>) -> Paint {
-        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], shift: 0.0, stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, framed: None, looking: false, missed: Default::default(), marked: false }
+        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], shift: 0.0, stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, framed: None, looking: false, missed: Default::default(), marked: false, asked: false }
     }
     pub fn any(&self) -> bool {
         self.mask.iter().any(|m| *m)
@@ -533,13 +536,14 @@ impl App {
                         .max_by(|a, b| a.mesh().volume().total_cmp(&b.mesh().volume()))
                         .map(|p| p.id);
                     if let Some(at) = self.parts.iter().position(|p| p.id == id) {
-                        let detail: Vec<usize> = parts.iter().filter(|p| !p.pin).map(|p| p.mesh().t.len()).collect();
-                        let colors = self.piece_colors(&self.parts[at], &detail);
+                        let own: Vec<u64> = parts.iter().filter(|p| !p.pin).map(|p| p.id).collect();
+                        let main = own.iter().position(|id| Some(*id) == biggest).unwrap_or(0);
+                        let colors = self.piece_colors(&self.parts[at], own.len(), main);
                         parts.iter_mut().filter(|p| !p.pin).zip(colors).for_each(|(p, c)| p.color = c);
                         let n = parts.iter().filter(|p| !p.pin).count();
                         self.parts.splice(at..=at, parts);
                         if was_cut {
-                            self.spread = self.spread.max(0.35);
+                            self.spread = self.spread.max(USUAL);
                             self.say(if what.is_empty() { format!("Cut into {n} parts.") } else { what.into() }, false);
                         } else {
                             self.say(what, false);
@@ -723,7 +727,7 @@ impl App {
         // The slider follows what is left to move apart.
         let apart = self.parts.iter().any(|p| p.spread != DVec3::ZERO);
         self.spread = match apart {
-            true if self.spread == 0.0 => 0.35,
+            true if self.spread == 0.0 => USUAL,
             true => self.spread,
             false => 0.0,
         };
@@ -782,7 +786,8 @@ impl App {
     pub fn combine(&mut self) {
         let list: Vec<Part> = self.to_combine().into_iter().cloned().collect();
         if list.len() > 1 && self.busy.is_none() {
-            self.work("Combining parts", move || model::combine(list));
+            let beside = Beside::new(&self.parts, &list.iter().map(|p| p.id).collect::<Vec<_>>());
+            self.work("Combining parts", move || model::combine(list, &beside));
         }
     }
 
@@ -851,7 +856,7 @@ impl App {
         let pinned = self.current().is_none_or(|p| p.pin) || !self.also.is_empty();
         match (self.current(), spec) {
             (Some(p), Some(spec)) if !pinned => {
-                self.previewer.ask(Request { ticket: self.ticket, surf: p.surf.clone(), spec, settings });
+                self.previewer.ask(Request { ticket: self.ticket, surf: p.surf.clone(), spec, settings, from: p.spread, beside: Beside::new(&self.parts, &[p.id]) });
             }
             _ => {
                 self.ready = None;
@@ -929,6 +934,7 @@ impl App {
         }
         let Some(part) = self.current().cloned() else { return };
         let id = part.id;
+        let beside = Beside::new(&self.parts, &[id]);
         if self.tool == Tool::Printer {
             let planes = self.grid_planes();
             let k = self.prefs.settings(false);
@@ -937,7 +943,7 @@ impl App {
             let long = part.bounds.size() / DVec3::from(self.grid.map(|g| (g + 1) as f64));
             let spare = ((bed - long) / 2.0).max(DVec3::ZERO);
             self.work("Cutting to fit the printer", move || {
-                let (parts, warnings) = model::many(&part, &planes, spare, &k);
+                let (parts, warnings) = model::many(&part, &planes, spare, &k, &beside);
                 Done::Replaced { id, parts, warnings, what: "", was_cut: true }
             });
             return;
@@ -952,20 +958,19 @@ impl App {
             _ => "Cut without a key: where the parts meet is too small for one. Glue them there.",
         };
         self.work("Cutting and adding keys", move || {
-            let (parts, warnings) = model::finish(&part, &r.plan);
+            let (parts, warnings) = model::finish(&part, &r.plan, &beside);
             Done::Replaced { id, parts, warnings, what, was_cut: true }
         });
     }
 
-    /// Colors for the pieces of a part: the most detailed keeps the part's own, the others get
-    /// ones nothing else has, as long as there are any.
-    pub fn piece_colors(&self, from: &Part, detail: &[usize]) -> Vec<usize> {
+    /// Colors for the pieces of a part: the one that stays where it is keeps the part's own, the
+    /// others get ones nothing else has, as long as there are any.
+    pub fn piece_colors(&self, from: &Part, pieces: usize, main: usize) -> Vec<usize> {
         let n = crate::theme::PARTS.len();
-        let main = (0..detail.len()).rev().max_by_key(|&i| detail[i]);
         let mut used: Vec<usize> = self.parts.iter().map(|p| p.color % n).collect();
-        (0..detail.len())
+        (0..pieces)
             .map(|i| {
-                if Some(i) == main {
+                if i == main {
                     return from.color;
                 }
                 let next = (1..n).map(|k| (from.color + k) % n).min_by_key(|c| used.iter().filter(|u| *u == c).count()).unwrap_or(0);
@@ -977,7 +982,7 @@ impl App {
 
     /// What painted areas are shown in: the color of the part they become.
     pub fn paint_color(&self) -> [f32; 4] {
-        let i = self.current().map_or(1, |p| self.piece_colors(p, &[1, 0])[1]);
+        let i = self.current().map_or(1, |p| self.piece_colors(p, 2, 0)[1]);
         crate::render::rgba(crate::theme::PARTS[i % crate::theme::PARTS.len()])
     }
 
@@ -1070,7 +1075,8 @@ impl App {
 
     pub fn separate(&mut self) {
         if let Some(p) = self.current().cloned() {
-            self.work("Looking for loose pieces", move || model::separate(&p));
+            let beside = Beside::new(&self.parts, &[p.id]);
+            self.work("Looking for loose pieces", move || model::separate(&p, &beside));
         }
     }
 
@@ -1377,8 +1383,16 @@ impl App {
         }
     }
 
+    /// Marks what Fill gaps would paint while the pointer is on it.
+    pub fn ask_missed(&mut self, on: bool) {
+        if let Some(p) = self.paint.as_mut().filter(|p| p.asked != on) {
+            p.asked = on;
+            self.mark_missed();
+        }
+    }
+
     fn mark_missed(&mut self) {
-        let mark = self.blocked();
+        let mark = self.blocked() || self.paint.as_ref().is_some_and(|p| p.asked);
         if let Some(p) = self.paint.as_mut().filter(|p| p.marked != (mark && !p.missed.0.is_empty())) {
             p.marked ^= true;
             self.repaint_mask();

@@ -8,6 +8,7 @@ pub mod fit;
 pub mod gaps;
 pub mod io;
 pub mod joints;
+pub mod layout;
 pub mod mesh;
 pub mod parts;
 pub mod picks;
