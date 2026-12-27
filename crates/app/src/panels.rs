@@ -886,7 +886,7 @@ impl App {
             if theme::toggle(ui, &name(icon::SQUARE_HALF, "Section"), "Section", self.section.is_some(), "Opens the model to look at a cross section  (C)").clicked() {
                 self.toggle_section();
             }
-            let tip = format!("Marks walls under {:.1} mm, too thin to print {}  (T)", self.prefs.material().thinnest, if self.prefs.resin { "in resin" } else { "with your nozzle" });
+            let tip = format!("Marks walls with less than {:.1} mm between their two sides, too thin to print {}  (T)", self.prefs.material().thinnest, if self.prefs.resin { "in resin" } else { "with your nozzle" });
             if theme::toggle(ui, &name(icon::ARROWS_IN_LINE_HORIZONTAL, "Thin spots"), "Thin spots", self.thin.on, &tip).clicked() {
                 self.thin.on ^= true;
             }
@@ -901,8 +901,23 @@ impl App {
         if self.thin.on {
             let (text, bad) = self.thin_words();
             let b = place(ui, if self.section.is_some() { 104.0 } else { 52.0 });
+            let (at, all) = self.thin_place();
             ui.scope_builder(b, |ui| {
-                ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(if bad { pal.bad } else { pal.text })));
+                if all > 0 {
+                    let words = match (at, all) {
+                        (0, _) => "Show me".to_string(),
+                        (_, 1) => "Show again".into(),
+                        _ => format!("Next  ({at} of {all})"),
+                    };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(Button::new(words).min_size(vec2(96.0, 30.0))).on_hover_text("Takes the view to a thin wall, the largest first").clicked() {
+                            self.show_thin();
+                        }
+                        ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(pal.bad)).on_hover_text(self.thin_help()));
+                    });
+                } else {
+                    ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(if bad { pal.bad } else { pal.text })));
+                }
             });
         }
         let Some(mut s) = self.section else { return };
@@ -1022,7 +1037,7 @@ impl App {
                         ("X", "See through the parts to the keys"),
                         ("W", "Show the triangles as a wireframe"),
                         ("C", "Show a cross section"),
-                        ("T", "Mark walls too thin to print"),
+                        ("T", "Mark walls too thin to print, and how thin they are"),
                         ("Ctrl+Z, Ctrl+Y", "Undo, redo"),
                         ("Ctrl+O, Ctrl+S", "Open, export"),
                         ("1 to 6", "Choose a cutting tool"),

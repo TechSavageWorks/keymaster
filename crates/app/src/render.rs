@@ -111,6 +111,8 @@ pub enum Act {
     Framed,
     /// Drawn over something else, and only where it is painted.
     Over,
+    /// Faces of something else in another color: never seen from behind.
+    Faces,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -474,7 +476,7 @@ impl Renderer {
                 color: i.color,
                 paint: i.paint,
                 until: i.until.map_or([0.0, 0.0, 0.0, -1.0], |(n, d)| [n.x as f32, n.y as f32, n.z as f32, d as f32]),
-                act: [(i.act == Act::Framed) as u8 as f32, (i.act == Act::Over) as u8 as f32, 0.0, 0.0],
+                act: [(i.act == Act::Framed) as u8 as f32, (i.act == Act::Over) as u8 as f32, (i.act == Act::Faces) as u8 as f32, 0.0],
                 look: match i.kind {
                     ItemKind::Part => [i.glow, 0.0, 1.0, 1.0 - v.sky[0][1]],
                     // A key shares its skin with the part it belongs to; this puts it in front.
@@ -576,7 +578,8 @@ impl Renderer {
                     }
                 }
                 p.set_pipeline(&self.lamp);
-                for (k, i) in some(&[Key, Inner]) {
+                // Faces belong where they are: glowing through from the far side they look loose.
+                for (k, i) in some(&[Key, Inner]).into_iter().filter(|(_, i)| i.act != Act::Faces) {
                     mesh(&mut p, k, i);
                 }
             }

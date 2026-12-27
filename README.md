@@ -57,7 +57,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves the parts away from each other. Nothing is cut until you press **Cut**.
 - **See through:** turns the parts to glass so the keys inside them show, before and after the cut.
 - **Section:** opens the model along X, Y or Z to look at a cross section. It starts at a key, and a slider moves it. Only the view changes, never the model.
-- **Thin spots:** marks walls too thin to print in red, for resin or for your nozzle, and says how thin the thinnest one is.
+- **Thin spots:** marks walls too thin to print in red, for resin or for your nozzle. Two arrows show which sides are too close together and how thin the wall is there. Small raised details and pointed tips are left out.
 
 ### Keys
 
@@ -157,7 +157,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 - **Cut a part again:** click it, or pick it in the **Parts** list, and cut as before.
 - **Make parts easier to push together:** raise **Gap**. **For resin** starts at 0.1 mm on each side and **For filament** at 0.2 mm.
-- **Check that it will print:** choose **For resin** or **For filament**, set **Nozzle** for filament, and press **Thin spots**. Red walls may not print; scaling the part up is the quickest fix.
+- **Check that it will print:** choose **For resin** or **For filament**, set **Nozzle** for filament, and press **Thin spots**. Red walls may not print. **Show me** takes you to each of them, and pointing at red measures the wall right there. Scaling the part up is the quickest fix.
 - **Resize or turn a part:** use **Scale** and **Turn 90°** under **Selected part**.
 - **Combine parts:** hold Ctrl and click the parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
 - **Move a seam:** after picking a part that is cut along its folds, or painting one, drag **Move seam**. To the right the part grows, to the left it shrinks.

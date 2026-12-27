@@ -93,7 +93,7 @@ impl App {
         into_view(self.section, o, d)
     }
 
-    fn in_view(&self, p: DVec3) -> bool {
+    pub fn in_view(&self, p: DVec3) -> bool {
         self.section.map(|s| s.plane()).is_none_or(|(n, at)| p.dot(n) <= at + 1e-6)
     }
 
@@ -230,7 +230,7 @@ impl App {
         // Not while a planned cut shows the part pulled apart: they are where it was.
         for p in self.parts.iter().filter(|p| self.thin.on && p.visible && !(self.selected == Some(p.id) && self.pulled())) {
             if let Some(g) = self.thin.gpu.get(&(Arc::as_ptr(&p.surf) as usize)) {
-                items.push(Item { mesh: g, offset: self.part_offset(p), color: rgba(pal.bad), paint: accent, glow: 0.0, kind: ItemKind::Key, until: None, act: Act::Still });
+                items.push(Item { mesh: g, offset: self.part_offset(p), color: rgba(pal.bad), paint: accent, glow: 0.0, kind: ItemKind::Key, until: None, act: Act::Faces });
             }
         }
         let home = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
@@ -448,7 +448,9 @@ impl App {
                 paint.circle_filled(to, 4.0, pal.accent);
             }
         }
-        if let Some(h) = self.hover.filter(|h| rect.contains(*h) && !matches!(self.drag, Drag::Orbit | Drag::Pan)) {
+        let pointer = self.hover.filter(|h| rect.contains(*h) && !matches!(self.drag, Drag::Orbit | Drag::Pan));
+        self.thin_marks(paint, rect, pointer.filter(|_| self.drag == Drag::None), pal);
+        if let Some(h) = pointer {
             if self.tool == Tool::Paint && self.also.is_empty() {
                 if !self.prefs.brush.frame() {
                     self.brush_shape(paint, rect, h, pal);

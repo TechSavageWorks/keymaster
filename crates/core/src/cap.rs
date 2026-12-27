@@ -167,7 +167,7 @@ fn plain(loops: &[Vec<DVec3>], f: &Frame, how: (f64, f64), m: &TriMesh, tree: &B
             // The first that stays inside, or else the one that comes out least.
             let mut best: Option<(f64, (Frame, Filled))> = None;
             for by in BESIDE {
-                let Some(r) = plain_in(loops, &f, how, by, soft) else { break };
+                let Some(r) = plain_in(loops, &f, how, by, soft, m, tree) else { break };
                 let out = out(&r.1);
                 if best.as_ref().is_none_or(|b| out <= 0.0 || out < b.0 * 0.7) {
                     best = Some((out, r));
@@ -220,7 +220,7 @@ fn steady(l: &[DVec3], f: &Frame) -> Frame {
     if at.n.dot(f.n) > 0.6 { at } else { *f }
 }
 
-fn plain_in(loops: &[Vec<DVec3>], f: &Frame, (slope, level): (f64, f64), beside: f64, soft: bool) -> Option<(Frame, Filled)> {
+fn plain_in(loops: &[Vec<DVec3>], f: &Frame, (slope, level): (f64, f64), beside: f64, soft: bool, m: &TriMesh, tree: &Bvh) -> Option<(Frame, Filled)> {
     let flat: Vec<Vec<DVec2>> = apart(loops.iter().map(|l| l.iter().map(|p| f.to_2d(*p)).collect()).collect())?;
     let (mut lo, mut hi) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
     flat[0].iter().for_each(|p| (lo, hi) = (lo.min(*p), hi.max(*p)));
@@ -231,8 +231,17 @@ fn plain_in(loops: &[Vec<DVec3>], f: &Frame, (slope, level): (f64, f64), beside:
     let sheet = Sheet::new(&rim);
     let beside = beside * (hi - lo).max_element();
     let level_at = |p: DVec2| sheet.at(p) + beside;
-    rim.iter_mut().for_each(|r| r.1 = (r.1 - level_at(r.0)).abs());
-    let level = Level::new(&flat, &rim, (lo, hi), slope, level)?;
+    rim.iter_mut().for_each(|r| r.1 -= level_at(r.0));
+    // Walls are for a face that would do without them. They don't make a bent seam a plain one.
+    let full: Vec<(DVec2, f64)> = rim.iter().map(|r| (r.0, r.1.abs() / slope)).collect();
+    Level::new(&flat, &full, (lo, hi), level)?;
+    let mut from = 0;
+    for l in loops {
+        let n = marks(l, step * 0.25).count();
+        slants(&mut rim[from..from + n], slope, &level_at, f, m, tree);
+        from += n;
+    }
+    let level = Level::new(&flat, &rim, (lo, hi), level)?;
     let mut lines = level.lines;
     if !sheet.h.is_empty() {
         // Long sides have to bend along.
@@ -271,6 +280,59 @@ fn plain_in(loops: &[Vec<DVec3>], f: &Frame, (slope, level): (f64, f64), beside:
     seals(loops, &r.t).then_some((Frame { o: f.o + f.n * beside, ..*f }, r))
 }
 
+/// Turns how far spots of a seam lie off the level into how much room a slant needs there. A slant
+/// keeps the part outside the seam from ending in a thin blade between it and the skin. Where that
+/// part is solid behind the seam, as at a corner sunk into the next block, a small wall does, and
+/// the rest of the face stays level. Only for small drops: a tall wall would cut deep into the model.
+fn slants(rim: &mut [(DVec2, f64)], slope: f64, level: &(dyn Fn(DVec2) -> f64 + Sync), f: &Frame, m: &TriMesh, tree: &Bvh) {
+    /// How tall a wall may be, as a share of the size of the face: up to the first all of the slant may
+    /// go, from the second on none of it.
+    const TALL: (f64, f64) = (0.16, 0.22);
+    let n = rim.len();
+    let (lo, hi) = rim.iter().fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), r| (lo.min(r.0), hi.max(r.0)));
+    let size = (hi - lo).max_element();
+    let around = signed_area(&rim.iter().map(|r| r.0).collect::<Vec<_>>()).signum();
+    let hair = m.bounds().size().max_element() * 1e-5;
+    let room: Vec<f64> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let (p, h) = rim[i];
+            let most = h.abs() / slope;
+            let small = ((TALL.1 - h.abs() / size) / (TALL.1 - TALL.0)).clamp(0.0, 1.0);
+            if small == 0.0 {
+                return most;
+            }
+            // Away from the face, seen over a stretch as long as the seam is off here.
+            let reach = |back: bool| {
+                let l = (1..n).map(|k| rim[if back { i + n - k } else { i + k } % n].0);
+                let mut last = p;
+                for q in l {
+                    last = q;
+                    if q.distance(p) > h.abs() * 0.5 {
+                        break;
+                    }
+                }
+                last
+            };
+            let out = -(reach(false) - reach(true)).perp().normalize_or_zero() * around;
+            if out == DVec2::ZERO {
+                return most;
+            }
+            let d = f.at(out, 0.0) - f.at(DVec2::ZERO, 0.0);
+            let solid = |part: f64| {
+                let at = f.at(p, level(p) + h * part) + d * hair * 10.0;
+                if tree.winding(m, at) <= 0 {
+                    return 0.0;
+                }
+                tree.way_out(m, at, d, hair).unwrap_or(most)
+            };
+            let behind = [0.25, 0.5, 0.75].map(solid).into_iter().fold(most, f64::min);
+            most - behind * small
+        })
+        .collect();
+    rim.iter_mut().zip(room).for_each(|(r, w)| r.1 = w);
+}
+
 /// Spots along a closed line, at most this far apart.
 fn marks(l: &[DVec3], step: f64) -> impl Iterator<Item = DVec3> + '_ {
     (0..l.len()).flat_map(move |i| {
@@ -295,11 +357,11 @@ impl Level {
     /// Largest bit given up to save a corner, in squares of the grid.
     const BIT: f64 = 90.0;
 
-    /// `rim` has spots on the seam and how far they lie off the level. None when little is level.
-    fn new(flat: &[Vec<DVec2>], rim: &[(DVec2, f64)], (lo, hi): (DVec2, DVec2), slope: f64, enough: f64) -> Option<Level> {
+    /// `rim` has spots on the seam and the room for a slant there. None when little is level.
+    fn new(flat: &[Vec<DVec2>], rim: &[(DVec2, f64)], (lo, hi): (DVec2, DVec2), enough: f64) -> Option<Level> {
         let size = (hi - lo).max_element();
         let (g, hem) = (size / Self::GRID as f64, size * Self::HEM);
-        let off: Vec<(DVec2, f64)> = rim.iter().filter(|r| r.1 / slope > hem).map(|r| (r.0, r.1 / slope)).collect();
+        let off: Vec<(DVec2, f64)> = rim.iter().filter(|r| r.1 > hem).copied().collect();
         // How far a spot is from where the face has to slant, with slants this much steeper.
         let free = |p: DVec2, by: f64| {
             let edge = clearance(p, flat);
@@ -942,8 +1004,117 @@ fn hold_inside(f: &mut Filled, loops: &[Vec<DVec3>], m: &TriMesh, tree: &Bvh, si
             best = evened;
         }
     }
+    if plain {
+        let free: Vec<bool> = (0..fixed + best.1.len()).map(|k| k >= fixed && (k >= p.len() || best.1[k - fixed] != p[k])).collect();
+        let mut all: Vec<DVec3> = p[..fixed].iter().chain(&best.1).copied().collect();
+        calm(&mut best.0, &mut all, &free, whole * 0.002, m, tree);
+        best.1 = all.split_off(fixed);
+    }
     (f.t, f.extra) = (best.0, best.1);
     best.2
+}
+
+/// Takes corners out of a face again where it gets calmer without them and stays inside. Only the
+/// `free` ones, which were added or moved to keep it inside: one by one they leave it crumpled.
+fn calm(tris: &mut Vec<[u32; 3]>, p: &mut Vec<DVec3>, free: &[bool], step: f64, m: &TriMesh, tree: &Bvh) {
+    const ROUNDS: usize = 40;
+    let cross = |t: &[u32; 3], p: &[DVec3]| {
+        let [a, b, c] = t.map(|k| p[k as usize]);
+        (b - a).cross(c - a)
+    };
+    let mut gone = vec![false; p.len()];
+    let mut drops = vec![false; tris.len()];
+    // What each corner would best go to, and which have to look again.
+    let mut plan: Vec<Option<(f64, u32)>> = vec![None; p.len()];
+    let mut stale = free.to_vec();
+    for _ in 0..ROUNDS {
+        let mut at: Vec<Vec<usize>> = vec![Vec::new(); p.len()];
+        let mut edges: HashMap<Edge, usize> = HashMap::new();
+        for (i, t) in tris.iter().enumerate().filter(|t| !drops[t.0]) {
+            for k in 0..3 {
+                at[t[k] as usize].push(i);
+                edges.insert((t[k], t[(k + 1) % 3]), i);
+            }
+        }
+        // How much the edges of some triangles bend, those to the rest included.
+        let bend = |own: &[(usize, [u32; 3])]| -> f64 {
+            let mut mine: HashMap<Edge, usize> = HashMap::new();
+            own.iter().enumerate().for_each(|(i, (_, t))| mine.extend((0..3).map(|k| ((t[k], t[(k + 1) % 3]), i))));
+            let mut sum = 0.0;
+            for (i, (_, t)) in own.iter().enumerate() {
+                for k in 0..3 {
+                    let (a, b) = (t[k], t[(k + 1) % 3]);
+                    let long = p[a as usize].distance(p[b as usize]);
+                    let other = match mine.get(&(b, a)) {
+                        Some(&o) if o < i => continue,
+                        Some(&o) => own[o].1,
+                        None => match edges.get(&(b, a)) {
+                            Some(&o) => tris[o],
+                            None => continue,
+                        },
+                    };
+                    sum += long * cross(t, p).angle_between(cross(&other, p));
+                }
+            }
+            sum
+        };
+        let look = |v: u32| -> Option<(f64, u32)> {
+            let ring: Vec<(usize, [u32; 3])> = at[v as usize].iter().map(|&i| (i, tris[i])).collect();
+            let way = ring.iter().map(|r| cross(&r.1, p)).sum::<DVec3>().normalize_or_zero();
+            let before = bend(&ring);
+            let mut next: Vec<u32> = ring.iter().flat_map(|r| r.1).filter(|k| *k != v).collect();
+            next.sort_unstable();
+            next.dedup();
+            let mut ways: Vec<(f64, u32, Vec<[u32; 3]>)> = Vec::new();
+            for &u in &next {
+                // Both ends of an edge that goes may share no more than the corners beside it.
+                if next.iter().filter(|&&k| k != u && at[u as usize].iter().any(|&i| tris[i].contains(&k))).count() != 2 {
+                    continue;
+                }
+                let new: Vec<(usize, [u32; 3])> = ring.iter().filter(|r| !r.1.contains(&u)).map(|r| (r.0, r.1.map(|k| if k == v { u } else { k }))).collect();
+                let folds = new.iter().map(|(_, t)| cross(t, p)).any(|c| c.dot(way) <= c.length() * 0.05 || c.length() < 1e-9);
+                let after = bend(&new);
+                if !folds && after < before * 0.999 {
+                    ways.push((before - after, u, new.into_iter().map(|n| n.1).collect()));
+                }
+            }
+            ways.sort_by(|a, b| b.0.total_cmp(&a.0));
+            ways.into_iter().find(|w| !w.2.iter().any(|t| pierced(t.map(|k| p[k as usize]), step, m, tree))).map(|w| (w.0, w.1))
+        };
+        let new: Vec<(usize, Option<(f64, u32)>)> = (0..p.len()).into_par_iter().filter(|&v| stale[v] && !gone[v]).map(|v| (v, look(v as u32))).collect();
+        new.into_iter().for_each(|(v, w)| (plan[v], stale[v]) = (w, false));
+        let mut found: Vec<(f64, u32, u32)> = plan.iter().enumerate().filter(|(v, _)| !gone[*v]).filter_map(|(v, w)| w.map(|(d, u)| (d, v as u32, u))).collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut touched = vec![false; tris.len()];
+        let mut any = false;
+        for (_, v, u) in found {
+            // One at a time in every place: the rest was measured before.
+            let near: Vec<usize> = at[v as usize].iter().flat_map(|&i| tris[i]).flat_map(|k| at[k as usize].iter().copied()).collect();
+            if near.iter().any(|&i| touched[i]) {
+                continue;
+            }
+            for &i in &near {
+                touched[i] = true;
+                tris[i].iter().for_each(|&k| stale[k as usize] = free[k as usize]);
+            }
+            for &i in &at[v as usize] {
+                drops[i] = tris[i].contains(&u);
+                tris[i] = tris[i].map(|k| if k == v { u } else { k });
+            }
+            (gone[v as usize], any) = (true, true);
+        }
+        if !any {
+            break;
+        }
+    }
+    let mut i = 0;
+    tris.retain(|_| (!drops[i], i += 1).0);
+    // Without the corners nothing uses any more.
+    let mut id = 0;
+    let to: Vec<u32> = gone.iter().map(|g| (id, id += !g as u32).0).collect();
+    tris.iter_mut().for_each(|t| *t = t.map(|k| to[k as usize]));
+    let mut i = 0;
+    p.retain(|_| (!gone[i], i += 1).0);
 }
 
 /// How far along `n` a spot has to go to lie inside the model with the surface of one piece
@@ -982,6 +1153,19 @@ type Edge = (u32, u32);
 /// Whether a spot lies out of the model by more than a trace.
 fn is_out(q: DVec3, m: &TriMesh, tree: &Bvh) -> bool {
     tree.winding(m, q) <= 0 && tree.nearest(m, q).is_some_and(|h| h.p.distance(q) > SPAN)
+}
+
+/// Whether a corner or an edge of the model may come through a triangle: looks at spots all over it,
+/// at most `step` apart.
+fn pierced(q: [DVec3; 3], step: f64, m: &TriMesh, tree: &Bvh) -> bool {
+    let long = (0..3).map(|k| q[k].distance(q[(k + 1) % 3])).fold(0.0, f64::max);
+    let k = ((long / step).ceil() as usize).clamp(2, 40);
+    (0..=k).any(|i| {
+        (0..=k - i).any(|j| {
+            let corner = i == k || j == k || i + j == 0;
+            !corner && is_out(q[0] + (q[1] - q[0]) * (i as f64 / k as f64) + (q[2] - q[0]) * (j as f64 / k as f64), m, tree)
+        })
+    })
 }
 
 /// The triangles of a face that come out of the model.
@@ -1104,6 +1288,34 @@ pub fn unrest(skin: &TriMesh) -> f64 {
         }
     }
     bent / f64::max(rim, 1e-300)
+}
+
+/// The same for the worst spot of a face: how much bends within a small way of a corner, for every
+/// millimeter across that spot. A clean step has about three, a crumpled spot far more. The average
+/// says nothing about one small spot in a large face.
+pub fn worst_spot(skin: &TriMesh) -> f64 {
+    let nb = skin.neighbors();
+    let r = skin.bounds().size().max_element() * 0.03;
+    let mut folds: Vec<(DVec3, DVec3, f64)> = Vec::new();
+    for (t, nb) in nb.iter().enumerate() {
+        let q = skin.tri(t);
+        for k in (0..3).filter(|&k| nb[k] != NONE && nb[k] as usize > t) {
+            let bend = skin.normal(t).angle_between(skin.normal(nb[k] as usize));
+            if bend > 0.05 {
+                folds.push((q[k], q[(k + 1) % 3], bend));
+            }
+        }
+    }
+    let at = |c: &DVec3| -> f64 {
+        let within = |(a, b, bend): &(DVec3, DVec3, f64)| {
+            let long = a.distance(*b);
+            let n = (long / r * 8.0).ceil().max(1.0) as usize;
+            let near = (0..n).filter(|i| a.lerp(*b, (*i as f64 + 0.5) / n as f64).distance(*c) < r).count();
+            near as f64 / n as f64 * long * bend
+        };
+        folds.iter().map(within).sum::<f64>() / (2.0 * r)
+    };
+    skin.v.par_iter().map(at).reduce(|| 0.0, f64::max)
 }
 
 /// Last resort for loops that cross themselves: always seals, never pretty.

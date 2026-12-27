@@ -25,7 +25,8 @@ struct Item {
     // Triangles a part is cut at are colored only beyond this plane. No plane but 1 at the end:
     // paint isn't shown.
     until: vec4<f32>,
-    // 1 where the frame being drawn picks, 1 to show nothing but painted triangles.
+    // 1 where the frame being drawn picks, 1 to show nothing but painted triangles, 1 to show
+    // nothing from behind.
     act: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -127,7 +128,7 @@ fn shade(i: MeshOut, front: bool) -> vec3<f32> {
 
 @fragment
 fn mesh_fs(i: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    if (hidden(i.world) || (item.act.y > 0.5 && !reached(i))) { discard; }
+    if (hidden(i.world) || (item.act.y > 0.5 && !reached(i)) || (item.act.z > 0.5 && !front)) { discard; }
     return vec4(shade(i, front), 1.0);
 }
 

@@ -263,6 +263,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             a.refresh_keys();
         }
         "thin" => a.thin.on = n(1) > 0.0,
+        "thin-next" => a.show_thin(),
         "thin-words" => {
             let t = a.thin_words().0;
             s.note(&format!("  {t}"));
