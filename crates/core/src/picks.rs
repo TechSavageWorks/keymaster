@@ -34,6 +34,11 @@ const LEAST: f64 = 0.0015;
 const CLEAR: f64 = 0.8;
 /// Flatter than this is a panel.
 const FLAT: f64 = 1.3;
+/// A part of its own is folded in, by more than `IN` radians, along at least this share of its
+/// border. An open area with less is some sides of a larger thing, unless it stands out this far.
+const HELD: f64 = 0.75;
+const IN: f64 = 0.35;
+const PROUD: f64 = 3.0;
 
 /// One thing a click can take.
 pub struct Pick {
@@ -45,8 +50,19 @@ pub struct Pick {
     pub out: f64,
     /// How far the surface folds inward along its border, in radians on average.
     pub fold: f64,
+    /// Share of its border that is clearly folded in.
+    pub held: f64,
     /// Patches it is made of, whole.
     on: Vec<bool>,
+}
+
+impl Pick {
+    /// An area that is only some sides of a larger thing. Behind a faint fold there is often half
+    /// of something: the face of a head. So it is where the border runs over open corners: the
+    /// front and side of a shoulder block, with the arm below it.
+    fn half(&self) -> bool {
+        self.neck.is_none() && self.out.is_finite() && (self.fold < CREASE || self.held < HELD && self.out < PROUD)
+    }
 }
 
 pub struct Picks {
@@ -77,7 +93,7 @@ impl Picks {
         let mut all: Vec<Pick> = necks
             .iter()
             .enumerate()
-            .map(|(i, on)| Pick { neck: Some(i), share: on.iter().sum::<f64>() / total, out: f64::INFINITY, fold: 0.0, on: on.iter().zip(&size).map(|(o, s)| *o > s * 0.5).collect() })
+            .map(|(i, on)| Pick { neck: Some(i), share: on.iter().sum::<f64>() / total, out: f64::INFINITY, fold: 0.0, held: 1.0, on: on.iter().zip(&size).map(|(o, s)| *o > s * 0.5).collect() })
             .collect();
         let same = |a: &Pick, on: &[bool], share: f64| {
             let both = match a.neck {
@@ -135,7 +151,7 @@ impl Picks {
                         if open > 0.0 && (out * fold < CLEAR || out < FLAT) {
                             continue;
                         }
-                        all.push(Pick { neck: None, share, out, fold, on });
+                        all.push(Pick { neck: None, share, out, fold, held: areas.held_round(&on, IN), on });
                         all.len() - 1
                     }
                 };
@@ -177,12 +193,10 @@ impl Picks {
         let of = |i: usize| list.iter().position(|&l| l == i);
         let first = self.first[patch].and_then(|i| of(i as usize));
         let joint = || (!necks.is_empty()).then(|| necks[self.natural.first(&necks)]).and_then(|k| list.iter().position(|&l| self.all[l].neck == Some(k)));
-        // Behind a faint fold there is often only half of something: the face of a head. A joint
-        // that takes the whole of it is the better guess.
+        // A joint that takes the whole of it is the better guess then.
         let whole = |f: usize| {
-            let a = &self.all[list[f]];
-            let faint = a.neck.is_none() && a.fold < CREASE && a.out.is_finite();
-            (f + 1..list.len()).find(|&i| faint && self.all[list[i]].neck.is_some()).filter(|&i| self.all[list[i]].share < MOST).unwrap_or(f)
+            let half = self.all[list[f]].half();
+            (f + 1..list.len()).find(|&i| half && self.all[list[i]].neck.is_some()).filter(|&i| self.all[list[i]].share < MOST).unwrap_or(f)
         };
         let first = first.map(whole).or_else(joint)?;
         Some((list, first))
@@ -315,4 +329,22 @@ fn touching(s: &Surface, count: usize) -> Vec<(u32, u32)> {
     out.sort_unstable();
     out.dedup();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Areas as they were measured on a robot and an ogre, and one behind a faint fold.
+    #[test]
+    fn some_sides_of_a_block_are_half_of_something() {
+        let area = |out, fold, held| Pick { neck: None, share: 0.01, out, fold, held, on: vec![] };
+        for (what, out, fold, held) in [("shoulder, front and side", 2.55, 0.90, 0.71), ("shoulder, back", 1.57, 0.64, 0.52), ("top of a head", 2.11, 0.75, 0.60), ("behind a faint fold", 2.0, 0.4, 0.9)] {
+            assert!(area(out, fold, held).half(), "{what}");
+        }
+        for (what, out, fold, held) in [("ear", 3.24, 1.03, 0.85), ("visor", 1.73, 1.12, 0.95), ("forearm", 10.31, 1.30, 1.0), ("stands out far", 9.01, 0.64, 0.55), ("loose block", f64::INFINITY, 0.0, 0.0)] {
+            assert!(!area(out, fold, held).half(), "{what}");
+        }
+        assert!(!Pick { neck: Some(0), ..area(2.0, 0.0, 0.0) }.half(), "a joint");
+    }
 }

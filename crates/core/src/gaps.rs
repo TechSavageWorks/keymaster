@@ -19,8 +19,14 @@ const MOST: f64 = 0.55;
 /// of it counts this many times.
 const FOLD: f64 = 0.35;
 const OPEN: f64 = 2.0;
+/// A real edge, not only a bend, in radians.
+const SHARP: f64 = 1.0;
 /// Share of the new seam that has to run in such bends.
 const CLEAR: f64 = 0.7;
+/// A face with this share of it painted was meant as a whole.
+const NEARLY: f64 = 0.8;
+/// How far what is left of it may reach from the paint, against how far it lies along it.
+const ALONG: f64 = 0.33;
 /// Times the paint is looked over again after filling.
 const ROUNDS: usize = 5;
 
@@ -129,6 +135,10 @@ impl Surface {
     /// gets shorter, and it ends in a clear bend. Faces wider than `width` need paint along most
     /// of their outline. One that lies along the whole edge of the paint makes the seam longer, so
     /// what lies beside the painted part stays out.
+    ///
+    /// The last strip of a face that is painted already counts even where the seam gets longer: a
+    /// seam across a flat face was never meant, and the sharp edge behind it is where it belongs.
+    /// What reaches away from the paint, such as the rest of a post, stays out.
     fn notches(&self, on: &[bool], width: f64) -> Vec<usize> {
         let m = &self.m;
         let area = |t: usize| m.cross(t).length() / 2.0;
@@ -140,12 +150,20 @@ impl Surface {
         let (division, bends) = (areas.divide(0.0), areas.bends());
         let own = |t: usize| division[areas.patch[t] as usize];
         let long = |t: usize, k: usize| m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize]);
-        let clear = |t: usize, k: usize| {
+        let bend = |t: usize, k: usize| {
             let (a, b) = (areas.patch[t], areas.patch[self.nb[t][k] as usize]);
-            bends.get(&(a.min(b), a.max(b))).is_some_and(|b| *b >= FOLD)
+            bends.get(&(a.min(b), a.max(b))).copied().unwrap_or_default()
         };
+        let clear = |t: usize, k: usize| bend(t, k) >= FOLD;
+        let mut whole = vec![0.0; areas.patch.iter().map(|p| division[*p as usize] as usize + 1).max().unwrap_or(0)];
+        let mut bare = whole.clone();
+        for t in 0..on.len() {
+            whole[own(t) as usize] += area(t);
+            bare[own(t) as usize] += if on[t] { 0.0 } else { area(t) };
+        }
         // The unpainted rest of every small face near the paint, from one to the next.
         let mut faces: Vec<Vec<usize>> = Vec::new();
+        let mut ends: Vec<usize> = Vec::new();
         let mut face: HashMap<usize, usize> = HashMap::new();
         let mut done: HashSet<usize> = HashSet::new();
         let mut line: Vec<usize> = (0..on.len()).filter(|&t| !on[t] && self.nb[t].iter().any(|&o| o != NONE && on[o as usize])).collect();
@@ -153,7 +171,8 @@ impl Surface {
             if !done.insert(first) {
                 continue;
             }
-            let (mut tris, mut i, mut size, mut round, mut painted, mut next) = (vec![first], 0, 0.0, 0.0, 0.0, vec![]);
+            let (mut tris, mut i, mut next) = (vec![first], 0, vec![]);
+            let (mut size, mut round, mut painted, mut edges) = (0.0, 0.0, 0.0, 0.0);
             while i < tris.len() {
                 let t = tris[i];
                 i += 1;
@@ -171,13 +190,19 @@ impl Surface {
                         painted += long(t, k);
                     } else {
                         next.push(o);
+                        edges += if bend(t, k) >= SHARP { long(t, k) } else { 0.0 };
                     }
                 }
             }
             // As wide as a rectangle with this area and outline.
             let half = round / 4.0;
             let wide = half - (half * half - size).max(0.0).sqrt();
+            let all = own(first) as usize;
+            let end = wide <= width && size <= painted * painted * ALONG && bare[all] <= whole[all] * (1.0 - NEARLY) && edges >= (round - painted) * CLEAR;
             if size <= most && (wide <= width || painted >= round * MOST) {
+                if end {
+                    ends.push(faces.len());
+                }
                 tris.iter().for_each(|&t| _ = face.insert(t, faces.len()));
                 faces.push(tris);
                 line.extend(next);
@@ -201,6 +226,7 @@ impl Surface {
                 flow.join(a, b, room);
             }
         }
+        ends.into_iter().for_each(|i| flow.join(paint, i, f64::INFINITY));
         let fill = flow.cut(paint, rest);
         // Faces that go together count together: how much of the seam they bring runs in a bend.
         let mut out = Vec::new();
