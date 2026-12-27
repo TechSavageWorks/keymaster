@@ -213,7 +213,14 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<(Plan, Vec<f64
         };
         Ok((pieces, shown, field))
     };
-    let along = |f: Vec<f64>| cut::cut_painted(s, &f).map(|(p, r)| (p, r, f));
+    // A patch hardly deeper than its paint stays with its surroundings, which the person should know.
+    let stray = std::cell::Cell::new(false);
+    let along = |f: Vec<f64>| {
+        cut::cut_painted(s, &f).map(|(p, r)| {
+            stray.set(seams(&cut::rings(&s.m, &s.nb, &f)).len() > seams(&r).len());
+            (p, r, f)
+        })
+    };
     let done = match spec {
         Spec::Plane { o, n, only } => run(cut::plane_field(&s.m, *o, *n), (!only.is_empty()).then(|| (*o, *n, only.clone())), true),
         Spec::Painted { mask, smooth, flat, shift } => {
@@ -278,7 +285,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<(Plan, Vec<f64
     let joints = if peel.is_some() { vec![] } else { joints::place(&s.m, &s.tree, &pieces.faces, k) };
     let crossed = rings.iter().flat_map(|r| r.crossed()).collect();
     let rings = rings.into_iter().map(|r| r.p).collect();
-    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings, peel, layer, stray: false, edge: vec![] }, field, crossed))
+    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), rings, peel, layer, stray: stray.get(), edge: vec![] }, field, crossed))
 }
 
 /// The seams among the lines round a painted area. Crumbs where the brush just missed a triangle

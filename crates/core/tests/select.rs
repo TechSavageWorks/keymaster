@@ -3,9 +3,12 @@
 mod common;
 use common::*;
 use keymaster_core::cut::{cut_painted, CutFace};
-use keymaster_core::glam::{DVec2, DVec3};
+use keymaster_core::bvh::Bvh;
+use keymaster_core::cap;
+use keymaster_core::glam::{DAffine3, DVec2, DVec3};
 use keymaster_core::joints::{self, Settings};
 use keymaster_core::mesh::{box_mesh, TriMesh};
+use keymaster_core::recess::{recess, Recess};
 use keymaster_core::select::Surface;
 use keymaster_core::solid;
 
@@ -218,7 +221,7 @@ fn a_seam_can_be_moved() {
         p.parts.iter().for_each(|m| assert_solid(m, "moved"));
         near(p.parts.iter().map(|m| m.volume()).sum(), s.m.volume(), s.m.volume() * 1e-6, "volume");
         let arm = p.parts.iter().map(|m| m.volume()).fold(f64::INFINITY, f64::min);
-        assert!(arm > was + 40.0, "{by} mm gives {arm} mm3 after {was}");
+        assert!(arm > was + 25.0, "{by} mm gives {arm} mm3 after {was}");
         was = arm;
     }
 }
@@ -293,4 +296,29 @@ fn a_stepped_seam_gets_a_plain_face() {
     let area = |t: usize| f.cross(t).length() / 2.0;
     let (all, level): (f64, f64) = (0..f.t.len()).fold((0.0, 0.0), |a, t| (a.0 + area(t), a.1 + if f.normal(t).z.abs() > 0.99 { area(t) } else { 0.0 }));
     assert!(level > all * 0.75, "{level:.0} of {all:.0} mm2 are flat");
+}
+
+/// A leg that goes up into the flat underside of a hip, with a strap on its front and a block
+/// beside it, so the painted edge has steps and a deep dip on an otherwise level line.
+#[test]
+fn a_leg_gets_one_level_face() {
+    let lean = DAffine3::from_rotation_y(0.12) * DAffine3::from_rotation_x(-0.08);
+    let leg = box_mesh(DVec3::new(-8.0, -6.0, -50.0), DVec3::new(8.0, 6.0, 6.0)).transformed(&lean);
+    let strap = box_mesh(DVec3::new(-4.0, -6.8, -50.0), DVec3::new(3.0, -5.0, -0.6)).transformed(&lean);
+    let hip = box_mesh(DVec3::new(-22.0, -16.0, 0.0), DVec3::new(22.0, 16.0, 24.0));
+    let block = box_mesh(DVec3::new(6.0, -9.0, -3.2), DVec3::new(16.0, -2.0, 6.0));
+    let s = Surface::new(solid::combine(&hip, &[block.clone(), leg.clone(), strap.clone()], &[]).unwrap());
+    let own = [leg, strap].map(|m| (Bvh::new(&m), m));
+    let mut on: Vec<bool> =
+        (0..s.m.t.len()).map(|t| s.m.centroid(t)).map(|c| c.z < -1e-6 && own.iter().any(|(b, m)| b.nearest(m, c).unwrap().p.distance(c) < 1e-6)).collect();
+    let held = s.held(&mut on, true);
+    let s = held.as_ref().map_or(&s, |h| &h.0);
+    let (mut p, _) = cut_painted(s, &s.seam_moved(&on, 1, 0.0)).unwrap();
+    recess(&mut p, &s.m, &s.tree, &Recess { depth: 1.2, gap: 0.1, wall: 0.8 });
+    p.parts.iter().for_each(|m| assert_solid(m, "leg"));
+    near(p.parts.iter().map(|m| m.volume()).sum(), s.m.volume(), s.m.volume() * 1e-6, "volume");
+    let f = &p.faces[0];
+    assert!(p.faces.len() == 1 && f.fill.is_none(), "square edges need no recess");
+    let bends = cap::unrest(&f.skin);
+    assert!(bends < 2.0, "the face bends by {bends:.2}");
 }

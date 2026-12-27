@@ -30,6 +30,8 @@ const SHARP: (f64, f64) = (50.0, 80.0);
 const LIP: (f64, f64) = (45.0, 60.0);
 /// How far the wall leans in for every millimeter it goes down, so the part slides in.
 const LEAN: f64 = 0.1;
+/// Triangles beside the seam that are thinner than this share of the depth don't count.
+const HAIR: f64 = 0.1;
 /// Spots checked on the wall are this far apart.
 const STEP: f64 = 0.15;
 /// A shallower recess isn't worth making.
@@ -37,7 +39,13 @@ const LEAST: f64 = 0.15;
 /// Deepest it gets, as a share of the way round the face.
 const SMALL: f64 = 0.04;
 /// Share of the edge that has to be sharp.
-const ENOUGH: f64 = 0.12;
+const ENOUGH: f64 = 0.2;
+/// Share of it that has to get the wall, or the floor would mostly be slopes.
+const MOST: f64 = 0.5;
+/// How much a floor may bend that has a slope or two to the seam, see `cap::unrest`.
+const PLAIN: f64 = 2.2;
+/// How much of the full depth a spot has to ask for to get it.
+const WANTED: f64 = 0.25;
 
 fn smooth(x: f64, (from, to): (f64, f64)) -> f64 {
     let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
@@ -80,6 +88,27 @@ fn capped(part: &TriMesh, on: &HashSet<Key>, tris: &HashSet<[Key; 3]>) -> Vec<bo
         .collect()
 }
 
+/// The triangle beside an edge, past any that are thinner than a hair: a seam that runs along an
+/// edge of the model lies a trace beside it.
+fn beyond(part: &TriMesh, nb: &[[u32; 3]], cap: &[bool], from: usize, (a, along): (DVec3, DVec3), hair: f64) -> usize {
+    let off = |k: u32| {
+        let d = part.v[k as usize] - a;
+        (d - along * d.dot(along)).length()
+    };
+    let (mut at, mut was) = (from, NONE);
+    for _ in 0..8 {
+        if part.t[at].iter().any(|&k| off(k) > hair) {
+            return at;
+        }
+        // On across the side that is furthest off.
+        let side = |k: usize| off(part.t[at][k]) + off(part.t[at][(k + 1) % 3]);
+        let next = (0..3).filter(|&k| nb[at][k] != NONE && nb[at][k] != was && !cap[nb[at][k] as usize]).max_by(|x, y| side(*x).total_cmp(&side(*y)));
+        let Some(k) = next else { break };
+        (was, at) = (at as u32, nb[at][k] as usize);
+    }
+    from
+}
+
 /// For every edge of the rim: the angle inside the part, in degrees. It counts how the face lies
 /// `over` this far, so a small step up or down to the seam doesn't make the edge a sharp one.
 fn edges(part: &TriMesh, cap: &[bool], skin: (&TriMesh, &Bvh), way: DVec3, over: f64) -> HashMap<(Key, Key), f64> {
@@ -93,7 +122,12 @@ fn edges(part: &TriMesh, cap: &[bool], skin: (&TriMesh, &Bvh), way: DVec3, over:
             }
             let (a, b) = (part.v[part.t[t][k] as usize], part.v[part.t[t][(k + 1) % 3] as usize]);
             let along = (b - a).normalize_or_zero();
-            let (mut n, o) = (part.normal(t), part.normal(u as usize));
+            if along.dot(way).abs() > 0.7 {
+                // Straight up or down a step, where the face has no edge of its own.
+                out.insert((key(a), key(b)), 90.0);
+                continue;
+            }
+            let (mut n, o) = (part.normal(t), part.normal(beyond(part, &nb, cap, u as usize, (a, along), over * HAIR)));
             let mid = (a + b) / 2.0;
             let aside = way.cross(along).normalize_or_zero();
             let from = mid + if aside.dot(n.cross(along)) < 0.0 { -aside } else { aside } * over;
@@ -193,19 +227,38 @@ fn one(f: &CutFace, pa: &TriMesh, pb: &TriMesh, m: &TriMesh, tree: &Bvh, r: &Rec
             sharp(i).max(sharp((i + n - 1) % n)) * lip[i] * most[i]
         })
         .collect();
-    // Steady along the seam: single spots don't matter, and it never goes deeper than there is room.
-    let span = |l: &[f64], w: usize, i: usize| (0..=2 * w).map(|k| l[(i + n + k - w) % n]).collect::<Vec<f64>>();
+    // One depth all along, so the floor is as plain as the face. Single spots don't matter, short
+    // ones go with what is beside them, and it never goes deeper than there is room.
     let w = reach.max(1);
-    let wide: Vec<f64> = (0..n).map(|i| span(&want, w, i).into_iter().fold(0.0, f64::max)).collect();
-    let thin: Vec<f64> = (0..n).map(|i| lip[i] * most[i]).collect();
-    let mut deep: Vec<f64> = (0..n).map(|i| wide[i].min(thin[i])).collect();
-    let low: Vec<f64> = (0..n).map(|i| span(&deep, w, i).into_iter().fold(f64::INFINITY, f64::min)).collect();
-    for i in 0..n {
-        let l = span(&low, w, i);
-        deep[i] = l.iter().sum::<f64>() / l.len() as f64;
+    let span = |l: &[f64], i: usize| (0..=2 * w).map(|k| l[(i + n + k - w) % n]).fold(0.0, f64::max);
+    let room: Vec<f64> = (0..n).map(|i| lip[i] * most[i]).collect();
+    let fits: Vec<bool> = room.iter().map(|r2| *r2 > r.depth * 0.6).collect();
+    let mut goes: Vec<bool> = (0..n).map(|i| fits[i] && span(&want, i) > r.depth * WANTED).collect();
+    for (what, short) in [(false, 3.0), (true, 4.0)] {
+        for run in runs(&goes, what) {
+            let long: f64 = run.iter().map(|&i| length[i]).sum();
+            if long < r.depth * short && (what || run.iter().all(|&i| fits[i])) {
+                run.iter().for_each(|&i| goes[i] = !what);
+            }
+        }
     }
-
-    deep.iter_mut().filter(|d| **d < LEAST).for_each(|d| *d = 0.0);
+    // The seam itself may lie a little off the face, which the wall makes up for.
+    let above = |i: usize| {
+        let o = at(i) + inward[i] * r.depth * 1.2;
+        let hit = |w: DVec3| own.ray(s, o, w, 0.0, r.depth * 2.0).map(|h| h.t);
+        match (hit(way), hit(-way)) {
+            (Some(t), None) => -t,
+            (Some(t), Some(u)) if t < u => -t,
+            (_, Some(u)) => u,
+            _ => 0.0,
+        }
+    };
+    let mut deep: Vec<f64> = (0..n)
+        .map(|i| {
+            let off = above(i);
+            if !goes[i] || off.abs() > r.depth * 0.6 { 0.0 } else { (r.depth - off).min(room[i] + r.depth * 0.3).max(LEAST) }
+        })
+        .collect();
     // The foot of the wall in the hole. Where it would come out of the model there is none.
     let foot = |i: usize, d: f64| at(i) + way * d + inward[i % n] * (0.02 + d * LEAN);
     for _ in 0..12 {
@@ -233,7 +286,7 @@ fn one(f: &CutFace, pa: &TriMesh, pb: &TriMesh, m: &TriMesh, tree: &Bvh, r: &Rec
         }
     }
     let made: f64 = deep.iter().zip(&length).filter(|(d, _)| **d > r.depth * 0.4).map(|(_, l)| l).sum();
-    if made < whole * ENOUGH * 0.7 {
+    if made < whole * MOST {
         return None;
     }
 
@@ -245,6 +298,10 @@ fn one(f: &CutFace, pa: &TriMesh, pb: &TriMesh, m: &TriMesh, tree: &Bvh, r: &Rec
         return None;
     }
     let hole: Vec<DVec3> = low[0].iter().chain(&floor.extra).copied().collect();
+    // It isn't worth a face that is much less plain than the one without it.
+    if cap::unrest(&TriMesh::from_shared(&hole, floor.t.clone())) > f64::max(cap::unrest(s) + 0.3, PLAIN) {
+        return None;
+    }
     let through = |t: &[u32; 3]| {
         let q = t.map(|k| hole[k as usize]);
         let sides = (0..3).map(|k| q[k].distance(q[(k + 1) % 3])).fold(0.0, f64::max);
@@ -286,6 +343,21 @@ fn one(f: &CutFace, pa: &TriMesh, pb: &TriMesh, m: &TriMesh, tree: &Bvh, r: &Rec
     }
     let rim: Vec<DVec3> = (0..n).map(at).collect();
     build(f, pa, pb, (&ca, &cb), &Shape { rim, moved: deep.iter().map(|d| *d > 0.0).collect(), hole, plug, floor: floor.t, inward, way, a_goes })
+}
+
+/// The stretches of a closed line where all are `what`.
+fn runs(l: &[bool], what: bool) -> Vec<Vec<usize>> {
+    let n = l.len();
+    let Some(start) = (0..n).find(|&i| l[i] != what) else { return Vec::new() };
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for i in (start..start + n).map(|i| i % n) {
+        match (l[i] == what, l[(i + n - 1) % n] == what) {
+            (true, true) => out.last_mut().unwrap().push(i),
+            (true, false) => out.push(vec![i]),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Depth at every corner of a floor, from the depth along its rim, which comes first.
