@@ -275,6 +275,16 @@ impl Areas {
         all.fold / all.long.max(1e-12)
     }
 
+    /// Share of that border along which the surface folds inward by more than this, in radians.
+    pub fn held_round(&self, on: &[bool], least: f64) -> f64 {
+        let (mut all, mut held) = (0.0, 0.0);
+        for (_, _, e) in self.borders.iter().filter(|(a, b, _)| on[*a as usize] != on[*b as usize]) {
+            all += e.long;
+            held += if e.fold > e.long * least { e.long } else { 0.0 };
+        }
+        held / f64::max(all, 1e-12)
+    }
+
     /// How far the surface bends where two patches meet, in radians, by the numbers of both, the
     /// lower one first. It counts whether the bend is an edge or a fold spread over some way.
     pub fn bends(&self) -> HashMap<(u32, u32), f64> {

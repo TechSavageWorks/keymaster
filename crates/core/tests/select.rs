@@ -189,6 +189,24 @@ fn the_floor_of_a_groove_is_missed() {
     near(found(&m, &|c| c.x < 10.59 && !floor(c), &floor), 1.0, 1e-6, "the floor");
 }
 
+/// An arm hangs under a body. On its flat side a long, low wedge is left bare between the body and
+/// a block that sticks out. With it the seam gets longer, but it runs in the corners.
+#[test]
+fn the_last_wedge_of_a_painted_side_is_missed() {
+    let arm = box_mesh(DVec3::ZERO, DVec3::new(30., 14., 31.));
+    let body = box_mesh(DVec3::new(-20., -20., 30.), DVec3::new(50., 30., 60.));
+    let block = box_mesh(DVec3::new(11., -12., 15.), DVec3::new(19., 1., 29.5));
+    let mut m = solid::combine(&arm, &[body, block], &[]).unwrap();
+    // The paint ends on both slopes of the wedge, from the body down to the block.
+    let slopes = [(DVec3::new(9., 0., 30.), DVec3::new(0.5, 0., 2.)), (DVec3::new(21., 0., 30.), DVec3::new(-0.5, 0., 2.))];
+    for (o, n) in slopes {
+        let none = vec![false; m.t.len()];
+        m = Surface::new(m).divided(o, n, &none).0;
+    }
+    let wedge = |c: DVec3| c.y.abs() < 1e-6 && c.z > 29.5 && c.z < 30. && slopes.iter().all(|(o, n)| (c - *o).dot(*n) > 0.0);
+    near(found(&m, &|c| c.y > -1e-6 && c.z < 29.999 && !wedge(c), &wedge), 1.0, 1e-6, "the wedge");
+}
+
 #[test]
 fn growing_takes_the_next_area() {
     let s = sculpt();
