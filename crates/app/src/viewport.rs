@@ -2,11 +2,12 @@
 
 use crate::app::{App, BrushKind, Ready, Section, Tool};
 use crate::folds::Aim;
-use crate::model::{bounds, plan_spread, Part};
+use crate::model::{bounds, Part};
 use crate::render::{rgba, Act, Item, ItemKind, Line, View};
 use crate::theme::{self, PARTS};
 use eframe::egui::*;
 use keymaster_core::glam::{DVec2, DVec3, Vec3 as Vec3f};
+use keymaster_core::layout::USUAL;
 use keymaster_core::mesh::Aabb;
 use std::sync::Arc;
 
@@ -29,16 +30,12 @@ pub enum Drag {
 const HANDLE: f32 = 74.0;
 
 impl App {
-    fn spread_mm(&self) -> f64 {
-        self.spread * bounds(&self.parts).size().max_element().max(1.0) * 0.45
-    }
-
     pub fn part_offset(&self, p: &Part) -> DVec3 {
-        p.spread * self.spread_mm()
+        p.spread * (self.spread / USUAL)
     }
 
     pub fn piece_offset(&self, r: &Ready, i: usize) -> DVec3 {
-        if self.pulled() { plan_spread(&r.plan.pieces, i) * self.spread_mm() } else { DVec3::ZERO }
+        if self.pulled() { r.plan.apart.get(i).copied().unwrap_or_default() * (self.spread / USUAL) } else { DVec3::ZERO }
     }
 
     /// True while the planned cut is shown pulled apart.
@@ -235,8 +232,8 @@ impl App {
         }
         let home = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
         if let Some(r) = ready {
-            let detail: Vec<usize> = r.plan.pieces.parts.iter().map(|m| m.t.len()).collect();
-            let colors = self.current().map_or(vec![], |p| self.piece_colors(p, &detail));
+            let main = r.plan.apart.iter().position(|by| *by == DVec3::ZERO).unwrap_or(0);
+            let colors = self.current().map_or(vec![], |p| self.piece_colors(p, r.plan.pieces.parts.len(), main));
             if split {
                 for (i, g) in r.pieces.iter().enumerate() {
                     items.push(Item {
@@ -321,7 +318,8 @@ impl App {
 
         let ppp = ui.ctx().pixels_per_point();
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
-        let span = all.size().length().max(300.0) + self.spread_mm() * 2.0;
+        let far = self.parts.iter().map(|p| self.part_offset(p).length()).fold(0.0, f64::max) + ready.map_or(0.0, |r| (0..r.pieces.len()).map(|i| self.piece_offset(r, i).length()).fold(0.0, f64::max));
+        let span = all.size().length().max(300.0) + far * 2.0;
         let view = View {
             clip: self.cam.matrix(rect.aspect_ratio() as f64, span),
             eye: self.cam.eye(),
@@ -333,7 +331,7 @@ impl App {
             see_through: self.see_through,
             wire: self.wire,
             cut: self.section.map(|s| s.plane()),
-            mid: (all.center(), all.size().length() + self.spread_mm() * 2.0),
+            mid: (all.center(), all.size().length() + far * 2.0),
             aim: ([accent, rgba(pal.erase)], match self.drag {
                 Drag::Frame { erase, .. } | Drag::Paint { erase } => erase,
                 _ => self.erasing(),

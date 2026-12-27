@@ -3,6 +3,7 @@
 use keymaster_core::cut::{self, Pieces};
 use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::joints::{self, Joint, Settings};
+use keymaster_core::layout::{Layout, Body};
 use keymaster_core::mesh::{Aabb, TriMesh};
 use keymaster_core::parts::{join_places, Place};
 use keymaster_core::recess::{recess, Recess};
@@ -23,8 +24,10 @@ pub struct Part {
     pub color: usize,
     pub surf: Arc<Surface>,
     pub bounds: Aabb,
-    /// Direction this part moves when the view is spread.
+    /// How far this part stands from its place in the model with the view spread as usual, mm.
     pub spread: DVec3,
+    /// The room it takes up, to keep others clear of it.
+    pub body: Arc<Body>,
     pub visible: bool,
     /// A loose dowel rather than a piece of the model.
     pub pin: bool,
@@ -42,6 +45,7 @@ impl Part {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let bounds = m.bounds();
+        let body = Arc::new(Body::new(&m));
         let surf = Arc::new(Surface::new(m));
         // Worked out here, on a background thread, rather than at the first click.
         surf.shells();
@@ -52,6 +56,7 @@ impl Part {
             surf,
             bounds,
             spread: DVec3::ZERO,
+            body,
             visible: true,
             pin: false,
             keys: vec![],
@@ -66,6 +71,28 @@ impl Part {
 
 pub fn bounds<'a>(parts: impl IntoIterator<Item = &'a Part>) -> Aabb {
     parts.into_iter().fold(Aabb::EMPTY, |b, p| b.union(p.bounds))
+}
+
+/// The parts that stay as they are while one is changed.
+#[derive(Clone, Default)]
+pub struct Beside {
+    parts: Vec<(Arc<Body>, DVec3)>,
+    /// All parts where they belong, the changed one too.
+    all: Option<Aabb>,
+}
+
+impl Beside {
+    /// Everything but the parts with these ids.
+    pub fn new(parts: &[Part], but: &[u64]) -> Beside {
+        let others = parts.iter().filter(|p| !but.contains(&p.id));
+        Beside { parts: others.map(|p| (p.body.clone(), p.spread)).collect(), all: Some(bounds(parts)) }
+    }
+
+    fn layout(&self, own: Aabb) -> Layout {
+        let mut l = Layout::new(own.union(self.all.unwrap_or(own)).size().max_element());
+        self.parts.iter().for_each(|(s, by)| l.stand(s, *by));
+        l
+    }
 }
 
 /// Hands each key to the part it sits in or nearest to.
@@ -119,9 +146,18 @@ pub struct Plan {
     pub stray: bool,
     /// Where the cut doesn't run along the edge of the paint itself.
     pub edge: Edge,
+    /// How far each piece moves away from where the part stands, to be clear of everything else.
+    pub apart: Vec<DVec3>,
 }
 
 impl Plan {
+    /// Finds where the pieces go when they are shown apart. The largest stays.
+    pub fn lay_out(&mut self, from: DVec3, beside: &Beside) {
+        let shapes: Vec<Body> = self.pieces.parts.iter().map(Body::new).collect();
+        let list: Vec<(&Body, f64, DVec3)> = shapes.iter().enumerate().map(|(i, s)| (s, self.pieces.parts[i].volume(), way_out(&self.pieces, i))).collect();
+        self.apart = beside.layout(self.surf.m.bounds()).split(&list, from).into_iter().map(|by| by - from).collect();
+    }
+
     /// Pairs of parts that get no key: those that are too small for one where they meet, and those
     /// that fit into each other, which lines them up already.
     pub fn unkeyed(&self) -> (usize, usize) {
@@ -308,7 +344,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<(Plan, Vec<f64
     let joints = if peel.is_some() { vec![] } else { joints::place(&s.m, &s.tree, &pieces.faces, k) };
     let crossed = rings.iter().flat_map(|r| r.crossed()).collect();
     let rings = rings.into_iter().map(|r| r.p).collect();
-    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, layer, stray: stray.get(), edge: vec![] }, field, crossed))
+    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, layer, stray: stray.get(), edge: vec![], apart: vec![] }, field, crossed))
 }
 
 /// The seams among the lines round a painted area. Crumbs where the brush just missed a triangle
@@ -327,7 +363,7 @@ fn skin(m: &TriMesh) -> Option<f64> {
 }
 
 /// Turns finished meshes into parts named after the one they came from.
-pub fn finish(from: &Part, plan: &Plan) -> (Vec<Part>, Vec<String>) {
+pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<String>) {
     let b = joints::build(&plan.pieces, &plan.joints, &plan.settings);
     let n = b.parts.len();
     let mut seams = from.seams.clone();
@@ -340,7 +376,7 @@ pub fn finish(from: &Part, plan: &Plan) -> (Vec<Part>, Vec<String>) {
         .enumerate()
         .map(|(i, m)| {
             let mut p = Part::new(format!("{} {}", from.name, i + 1), if i == 0 { from.color } else { from.color + i }, m);
-            p.spread = from.spread + plan_spread(&plan.pieces, i);
+            p.spread = from.spread + plan.apart.get(i).copied().unwrap_or_default();
             p.seams = seams.clone();
             p.places = places.clone();
             p.surf.came_from(&from.surf);
@@ -356,32 +392,46 @@ pub fn finish(from: &Part, plan: &Plan) -> (Vec<Part>, Vec<String>) {
             out[own].keys.push(Arc::new(joints::preview(f, j, &plan.settings)));
         }
     }
-    // Dowels stand in a row beside the model.
-    let mut x = from.bounds.max.x + 10.0;
-    for (i, mut m) in b.pins.into_iter().enumerate() {
-        let w = m.bounds().size().x;
-        let to = DVec3::new(x + w / 2.0, from.bounds.center().y, from.bounds.min.z);
-        m = m.transformed(&DAffine3::from_translation(to));
-        x += w + 4.0;
+    out.extend(dowels(from, b.pins, &out, beside));
+    (out, b.warnings)
+}
+
+/// Loose dowels, in a row beside the model and clear of the parts.
+fn dowels(from: &Part, pins: Vec<TriMesh>, parts: &[Part], beside: &Beside) -> Vec<Part> {
+    let mut x = beside.all.unwrap_or(from.bounds).max.x + 10.0;
+    let mut row = TriMesh::default();
+    let mut out = Vec::new();
+    for (i, m) in pins.into_iter().enumerate() {
+        let b = m.bounds();
+        let to = DVec3::new(x + b.size().x / 2.0, from.bounds.center().y, from.bounds.min.z);
+        let m = m.transformed(&DAffine3::from_translation(to - b.center().with_z(b.min.z)));
+        x += b.size().x + 4.0;
+        row.append(&m);
         let mut p = Part::new(format!("{} dowel {}", from.name, i + 1), 5, m);
         p.pin = true;
         out.push(p);
     }
-    (out, b.warnings)
+    if !out.is_empty() {
+        let mut l = beside.layout(from.bounds);
+        parts.iter().for_each(|p| l.stand(&p.body, p.spread));
+        let row = Body::new(&row);
+        let by = if l.clear(&row, DVec3::ZERO) { DVec3::ZERO } else { l.place(&row, DVec3::ZERO, DVec3::X) };
+        out.iter_mut().for_each(|p| p.spread = by);
+    }
+    out
 }
 
-/// Which way a planned piece moves when spread.
-pub fn plan_spread(p: &Pieces, i: usize) -> DVec3 {
+/// Which way a planned piece comes off.
+fn way_out(p: &Pieces, i: usize) -> DVec3 {
     p.faces
         .iter()
         .map(|f| if f.a == i { -f.frame.n } else if f.b == i { f.frame.n } else { DVec3::ZERO })
-        .sum::<DVec3>()
-        .clamp_length_max(1.0)
+        .sum()
 }
 
 /// Cuts along several planes in turn, with keys on every face. Tiny tips stay on their
 /// neighbor where they reach no further than `spare`, the room left on each axis.
-pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings) -> (Vec<Part>, Vec<String>) {
+pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings, beside: &Beside) -> (Vec<Part>, Vec<String>) {
     let mut parts = vec![from.clone()];
     let mut warnings = Vec::new();
     let tiny = from.mesh().volume() * 0.005;
@@ -396,8 +446,8 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings) 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings: vec![], peel: None, layer: None, stray: false, edge: vec![] };
-                    let (got, w) = finish(&p, &pl);
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings: vec![], peel: None, layer: None, stray: false, edge: vec![], apart: vec![] };
+                    let (got, w) = finish(&p, &pl, &Beside::default());
                     warnings.extend(w);
                     next.extend(got);
                 }
@@ -412,26 +462,22 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings) 
     }
     let mid = from.bounds.center();
     let size = from.bounds.size().max(DVec3::splat(1.0));
-    let (mut a, mut b) = (0, 0);
-    let mut x = from.bounds.max.x + 10.0;
-    for p in &mut parts {
-        if p.pin {
-            b += 1;
-            p.name = format!("{} dowel {b}", from.name);
-            let w = p.bounds.size().x;
-            let to = DVec3::new(x + w / 2.0, mid.y, from.bounds.min.z);
-            let at = DVec3::new(p.bounds.center().x, p.bounds.center().y, p.bounds.min.z);
-            let mut q = Part::new(p.name.clone(), 5, p.mesh().transformed(&DAffine3::from_translation(to - at)));
-            q.pin = true;
-            *p = q;
-            x += w + 4.0;
-        } else {
-            p.color = from.color + a;
-            a += 1;
-            p.name = format!("{} {a}", from.name);
-            p.spread = (p.bounds.center() - mid) / size * 2.0;
-        }
+    // All of them move away from the middle, so that every block can be seen.
+    let far = size.max_element() * 0.32;
+    let (pins, mut parts): (Vec<Part>, Vec<Part>) = parts.into_iter().partition(|p| p.pin);
+    for (i, p) in parts.iter_mut().enumerate() {
+        p.color = from.color + i;
+        p.name = format!("{} {}", from.name, i + 1);
+        p.spread = from.spread + (p.bounds.center() - mid) / size * far;
     }
+    // Together they take more room than the part did.
+    if let Some(out) = from.spread.try_normalize() {
+        let l = beside.layout(from.bounds);
+        let step = size.max_element() * 0.05;
+        let more = (0..40).map(|i| out * (i as f64 * step)).find(|by| parts.iter().all(|p| l.clear(&p.body, p.spread + *by)));
+        parts.iter_mut().for_each(|p| p.spread += more.unwrap_or_default());
+    }
+    parts.extend(dowels(from, pins.iter().map(|p| p.mesh().clone()).collect(), &parts, beside));
     warnings.dedup();
     (parts, warnings)
 }
@@ -510,7 +556,7 @@ fn shared_name(parts: &[Part]) -> String {
 }
 
 /// Makes one part of several, with the color of the largest.
-pub fn combine(mut parts: Vec<Part>) -> Done {
+pub fn combine(mut parts: Vec<Part>, beside: &Beside) -> Done {
     let ids: Vec<u64> = parts.iter().map(|p| p.id).collect();
     parts.sort_by(|a, b| b.mesh().volume().total_cmp(&a.mesh().volume()));
     let mut seams: Vec<Arc<Seam>> = Vec::new();
@@ -520,7 +566,6 @@ pub fn combine(mut parts: Vec<Part>) -> Done {
         }
     }
     let meshes: Vec<&TriMesh> = parts.iter().map(|p| p.mesh()).collect();
-    let sum: f64 = meshes.iter().map(|m| m.volume()).sum();
     let all = bounds(&parts);
     let solid = solid::rejoin(&meshes, &seams.iter().map(|s| s.as_ref()).collect::<Vec<_>>());
     // Overlaps count once in the result, so its reach tells more than its volume.
@@ -539,7 +584,14 @@ pub fn combine(mut parts: Vec<Part>) -> Done {
         }
     };
     let mut q = Part::new(shared_name(&parts), parts[0].color, m);
-    q.spread = parts.iter().map(|p| p.spread * (p.mesh().volume() / sum)).sum();
+    // It stays where the largest of them stood, unless the others got it into something's way there.
+    q.spread = parts[0].spread;
+    if q.spread != DVec3::ZERO {
+        let mut l = beside.layout(q.bounds);
+        if !l.clear(&q.body, q.spread) {
+            q.spread = l.place(&q.body, q.spread, q.spread);
+        }
+    }
     q.seams = seams;
     q.places = join_places(parts.iter().map(|p| p.places.clone()));
     // A key with solid all around it has melted into the part.
@@ -551,31 +603,33 @@ pub fn combine(mut parts: Vec<Part>) -> Done {
     Done::Combined { ids, part: Box::new(q), note }
 }
 
-pub fn separate(p: &Part) -> Done {
+pub fn separate(p: &Part, beside: &Beside) -> Done {
     let l = repair::loose_pieces(p.mesh());
     if l.len() < 2 {
         return Done::Failed("This part is all one piece.".into());
     }
-    let mid = p.bounds.center();
-    let size = p.bounds.size().length();
     let mut parts: Vec<Part> = l
         .into_iter()
         .enumerate()
         .map(|(i, m)| {
             let mut q = Part::new(format!("{} {}", p.name, i + 1), p.color + i, m);
-            q.spread = p.spread + (q.bounds.center() - mid) / size;
             q.seams = p.seams.clone();
             q.places = p.places.clone();
             q
         })
         .collect();
+    let volumes: Vec<f64> = parts.iter().map(|q| q.mesh().volume()).collect();
+    let mid = (0..parts.len()).max_by(|&a, &b| volumes[a].total_cmp(&volumes[b])).map_or(DVec3::ZERO, |i| parts[i].bounds.center());
+    let list: Vec<(&Body, f64, DVec3)> = parts.iter().zip(&volumes).map(|(q, v)| (&*q.body, *v, q.bounds.center() - mid)).collect();
+    let by = beside.layout(p.bounds).split(&list, p.spread);
+    parts.iter_mut().zip(by).for_each(|(q, by)| q.spread = by);
     share_keys(&p.keys, &mut parts);
     Done::Replaced { id: p.id, parts, warnings: vec![], what: "Loose pieces separated.", was_cut: true }
 }
 
 pub fn transform(p: &Part, m: DAffine3) -> Done {
     let mut q = Part::new(p.name.clone(), p.color, p.mesh().transformed(&m));
-    q.spread = m.transform_vector3(p.spread).normalize_or_zero() * p.spread.length();
+    q.spread = m.transform_vector3(p.spread);
     q.pin = p.pin;
     q.places = p.places.iter().map(|k| k.transformed(&m)).collect();
     q.keys = p.keys.iter().map(|k| Arc::new(k.transformed(&m))).collect();
@@ -637,6 +691,9 @@ pub struct Request {
     pub surf: Arc<Surface>,
     pub spec: Spec,
     pub settings: Settings,
+    /// How far the part stands from its place, and what stands around it.
+    pub from: DVec3,
+    pub beside: Beside,
 }
 
 type Planned = (u64, Result<Plan, String>);
@@ -660,7 +717,12 @@ impl Previewer {
                 }
                 g.take().unwrap()
             };
-            let p = guarded(|| plan(&r.surf, &r.spec, &r.settings)).unwrap_or_else(Err);
+            let p = guarded(|| {
+                let mut p = plan(&r.surf, &r.spec, &r.settings)?;
+                p.lay_out(r.from, &r.beside);
+                Ok(p)
+            });
+            let p = p.unwrap_or_else(Err);
             if tx.send((r.ticket, p)).is_err() {
                 return;
             }
@@ -692,7 +754,7 @@ mod tests {
         let from = Part::new("box".into(), 0, box_mesh(DVec3::ZERO, DVec3::new(30.0, 30.0, 80.0)));
         let cut = |p: &Part, z: f64| {
             let spec = Spec::Plane { o: DVec3::new(0.0, 0.0, z), n: DVec3::Z, only: vec![] };
-            finish(p, &plan(&p.surf, &spec, &Settings::default()).unwrap()).0
+            finish(p, &plan(&p.surf, &spec, &Settings::default()).unwrap(), &Beside::default()).0
         };
         let parts = cut(&from, 40.0);
         let owner = parts.iter().find(|p| !p.keys.is_empty()).expect("a part with a key");
@@ -701,7 +763,7 @@ mod tests {
             let (k, p) = (k.bounds(), owner.bounds);
             assert!(k.min.cmpge(p.min - 1e-3).all() && k.max.cmple(p.max + 1e-3).all(), "the key is part of its owner");
         }
-        let Done::Combined { part: alone, .. } = combine(vec![owner.clone()]) else { panic!() };
+        let Done::Combined { part: alone, .. } = combine(vec![owner.clone()], &Beside::default()) else { panic!() };
         assert_eq!(alone.keys.len(), owner.keys.len(), "a key that still sticks out stays");
         let n = owner.keys.len();
         assert!(parts.iter().all(|p| p.places.len() == 1 && p.places[0].kind == Was::Cut), "and the cut is known to both");
@@ -751,18 +813,92 @@ mod tests {
         let whole = Part::new("Robot".into(), 3, box_mesh(DVec3::splat(-20.0), DVec3::splat(20.0)));
         let k = Settings::default();
         let cut = |p: &Part, o: DVec3, n: DVec3| {
-            finish(p, &plan(&p.surf, &Spec::Plane { o, n, only: vec![] }, &k).unwrap()).0
+            finish(p, &plan(&p.surf, &Spec::Plane { o, n, only: vec![] }, &k).unwrap(), &Beside::default()).0
         };
         let mut parts = cut(&whole, DVec3::Z * 3.0, DVec3::Z);
         let low = parts.pop().unwrap();
         parts.extend(cut(&low, DVec3::X * 2.0, DVec3::X));
         assert_eq!(parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Robot 1", "Robot 2 1", "Robot 2 2"]);
-        let Done::Combined { ids, part, .. } = combine(parts) else { panic!("not combined") };
+        let Done::Combined { ids, part, .. } = combine(parts, &Beside::default()) else { panic!("not combined") };
         assert_eq!((ids.len(), part.name.as_str()), (3, "Robot"));
         assert!(part.keys.is_empty(), "the keys melted into the part");
         assert!(part.mesh().health().closed());
         assert!((part.mesh().volume() - 64000.0).abs() < 0.1, "{}", part.mesh().volume());
         assert_eq!(part.surf.shells().count, 1);
+    }
+
+    /// Cutting parts off one after another leaves the model where it is, and what came off before.
+    /// Dowels, a part cut in two and parts combined again keep clear of the rest too.
+    #[test]
+    fn what_comes_off_keeps_out_of_the_way() {
+        let mut m = box_mesh(DVec3::new(-15.0, -10.0, 0.0), DVec3::new(15.0, 10.0, 80.0));
+        m = solid::combine(&m, &[box_mesh(DVec3::new(-40.0, -5.0, 50.0), DVec3::new(40.0, 5.0, 60.0))], &[]).unwrap();
+        let mut parts = vec![Part::new("Model".into(), 0, m)];
+        let meet = |parts: &[Part], slider: f64| {
+            let at = |p: &Part| (p.bounds.min + p.spread * slider + 0.01, p.bounds.max + p.spread * slider - 0.01);
+            parts.iter().enumerate().any(|(i, a)| {
+                let ((lo, hi), l) = (at(a), &parts[..i]);
+                // The model's own box holds the room under its arms, so only small parts are compared.
+                l.iter().filter(|b| a.id != b.id && a.mesh().volume().max(b.mesh().volume()) < 20000.0).any(|b| lo.cmplt(at(b).1).all() && at(b).0.cmplt(hi).all())
+            })
+        };
+        let k = Settings { kind: keymaster_core::joints::Kind::Dowel, ..Settings::default() };
+        let cut = |parts: &mut Vec<Part>, i: usize, o: DVec3, n: DVec3| {
+            let beside = Beside::new(parts, &[parts[i].id]);
+            let from = parts.remove(i);
+            let mut p = plan(&from.surf, &Spec::Plane { o, n, only: vec![] }, &k).unwrap();
+            p.lay_out(from.spread, &beside);
+            assert_eq!(p.apart.iter().filter(|by| **by == DVec3::ZERO).count(), 1, "one piece stays");
+            let stood: Vec<(u64, DVec3)> = parts.iter().map(|p| (p.id, p.spread)).collect();
+            let new = finish(&from, &p, &beside).0;
+            let big = new.iter().max_by(|a, b| a.mesh().volume().total_cmp(&b.mesh().volume())).unwrap();
+            assert_eq!(big.spread, from.spread, "the largest piece stays where the part was");
+            for (q, by) in new.iter().filter(|q| !q.pin).zip(&p.apart) {
+                assert_eq!(q.spread, from.spread + *by, "as the preview showed it");
+            }
+            parts.extend(new);
+            assert!(stood.iter().all(|(id, by)| parts.iter().any(|p| p.id == *id && p.spread == *by)), "nothing jumps");
+            assert!([1.0, 1.4, 2.0, 1.0 / keymaster_core::layout::USUAL].iter().all(|s| !meet(parts, *s)), "nothing meets");
+        };
+        let whole = |parts: &[Part]| (0..parts.len()).max_by(|&a, &b| parts[a].mesh().volume().total_cmp(&parts[b].mesh().volume())).unwrap();
+        cut(&mut parts, 0, DVec3::X * 16.0, DVec3::X);
+        let i = whole(&parts);
+        cut(&mut parts, i, DVec3::X * -16.0, DVec3::X);
+        let i = whole(&parts);
+        cut(&mut parts, i, DVec3::Z * 65.0, DVec3::Z);
+        assert_eq!(parts[whole(&parts)].spread, DVec3::ZERO);
+        // An arm that came off is cut in two, where it stands now.
+        let arm = parts.iter().position(|p| !p.pin && p.bounds.min.x > 10.0).unwrap();
+        let stood = parts[arm].spread;
+        cut(&mut parts, arm, DVec3::X * 30.0, DVec3::X);
+        let (both, rest): (Vec<Part>, Vec<Part>) = parts.into_iter().partition(|p| !p.pin && p.bounds.min.x > 10.0);
+        assert_eq!(both.len(), 2);
+        let ids: Vec<u64> = both.iter().map(|p| p.id).collect();
+        let all: Vec<Part> = both.iter().chain(&rest).cloned().collect();
+        let Done::Combined { part, .. } = combine(both, &Beside::new(&all, &ids)) else { panic!("not combined") };
+        // Dowels came to stand beside it meanwhile, so it may move on a little.
+        assert!(part.spread.x >= stood.x && part.spread.with_x(0.0) == DVec3::ZERO, "{} after {stood}", part.spread);
+        let together: Vec<Part> = rest.into_iter().chain([*part]).collect();
+        assert!([1.0, 2.0].iter().all(|s| !meet(&together, *s)), "nothing meets");
+    }
+
+    /// Blocks for the printer all move away from the middle, loose pieces away from the largest.
+    #[test]
+    fn blocks_and_loose_pieces_move_apart() {
+        let from = Part::new("Box".into(), 0, box_mesh(DVec3::ZERO, DVec3::new(90.0, 30.0, 60.0)));
+        let planes = [(DVec3::X * 30.0, DVec3::X), (DVec3::X * 60.0, DVec3::X), (DVec3::Z * 30.0, DVec3::Z)];
+        let (parts, _) = many(&from, &planes, DVec3::ZERO, &Settings::default(), &Beside::new(&[from.clone()], &[from.id]));
+        assert_eq!(parts.len(), 6);
+        for p in &parts {
+            let out = (p.bounds.center() - from.bounds.center()).normalize();
+            assert!(p.spread.dot(out) > 2.0, "{} moves {}", p.name, p.spread);
+        }
+        let mut two = box_mesh(DVec3::ZERO, DVec3::splat(40.0));
+        two.append(&box_mesh(DVec3::new(41.0, 0.0, 0.0), DVec3::new(50.0, 40.0, 40.0)));
+        let p = Part::new("Two".into(), 0, two);
+        let Done::Replaced { parts, .. } = separate(&p, &Beside::default()) else { panic!("not separated") };
+        let by: Vec<DVec3> = parts.iter().map(|p| p.spread).collect();
+        assert!(by.contains(&DVec3::ZERO) && by.iter().any(|by| by.x > 2.0), "{by:?}");
     }
 
     #[test]

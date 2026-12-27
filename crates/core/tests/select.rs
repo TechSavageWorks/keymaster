@@ -154,6 +154,41 @@ fn missed_spots_are_found_and_nothing_else() {
     assert_eq!(s.gaps(&vec![false; on.len()], 4.0, true), Vec::<usize>::new());
 }
 
+/// How much of a spot is found missing beside what is painted. Nothing else may be.
+fn found(m: &TriMesh, painted: &dyn Fn(DVec3) -> bool, spot: &dyn Fn(DVec3) -> bool) -> f64 {
+    let s = Surface::new(m.clone());
+    let on: Vec<bool> = (0..s.m.t.len()).map(|t| painted(s.m.centroid(t))).collect();
+    let gaps = s.gaps(&on, 4.0, true);
+    let area = |t: usize| s.m.cross(t).length() / 2.0;
+    assert!(gaps.iter().all(|&t| !on[t] && spot(s.m.centroid(t))), "something else was found too");
+    gaps.iter().map(|&t| area(t)).sum::<f64>() / (0..on.len()).filter(|&t| spot(s.m.centroid(t))).map(area).sum::<f64>()
+}
+
+/// A helmet's shell: its walls are painted, the ledge between them and the dome isn't.
+#[test]
+fn a_ledge_beside_the_paint_is_missed_and_the_dome_is_not() {
+    let shell = box_mesh(DVec3::new(-20., -15., 0.), DVec3::new(20., 15., 20.));
+    let hollow = box_mesh(DVec3::new(-17., -12., 15.), DVec3::new(17., 12., 25.));
+    let dome = box_mesh(DVec3::new(-14., -9., 10.), DVec3::new(14., 9., 40.));
+    let m = solid::combine(&solid::combine(&shell, &[], &[hollow]).unwrap(), &[dome], &[]).unwrap();
+    let inside = |c: DVec3| c.x.abs() < 16.9 && c.y.abs() < 11.9 && c.z > 14.9;
+    let ledge = |c: DVec3| inside(c) && c.z < 15.1;
+    near(found(&m, &|c| !inside(c), &ledge), 1.0, 1e-6, "the whole ledge");
+    // The other way round it lies along the whole edge of the paint, so it isn't a gap.
+    near(found(&m, &|c| inside(c) && !ledge(c), &ledge), 0.0, 1e-9, "beside the dome");
+}
+
+/// A groove between an arm and the body, with the arm painted: its floor is open on one side.
+#[test]
+fn the_floor_of_a_groove_is_missed() {
+    let body = box_mesh(DVec3::new(10.6, -10., -10.), DVec3::new(40., 24., 30.));
+    let arm = box_mesh(DVec3::ZERO, DVec3::new(11., 14., 10.));
+    let groove = box_mesh(DVec3::new(10., 1., 7.), DVec3::new(10.6, 13., 12.));
+    let m = solid::combine(&solid::combine(&arm, &[], &[groove]).unwrap(), &[body], &[]).unwrap();
+    let floor = |c: DVec3| c.x > 10.01 && c.x < 10.59 && c.y > 1.01 && c.y < 12.99 && (c.z - 7.0).abs() < 0.01;
+    near(found(&m, &|c| c.x < 10.59 && !floor(c), &floor), 1.0, 1e-6, "the floor");
+}
+
 #[test]
 fn growing_takes_the_next_area() {
     let s = sculpt();

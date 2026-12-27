@@ -275,6 +275,12 @@ impl Areas {
         all.fold / all.long.max(1e-12)
     }
 
+    /// How far the surface bends where two patches meet, in radians, by the numbers of both, the
+    /// lower one first. It counts whether the bend is an edge or a fold spread over some way.
+    pub fn bends(&self) -> HashMap<(u32, u32), f64> {
+        self.borders.iter().map(|(a, b, e)| ((*a, *b), e.bend.max(e.fold) / e.long.max(1e-12))).collect()
+    }
+
     /// The same areas on a surface with other triangles.
     pub fn on(&self, patch: Vec<u32>) -> Areas {
         Areas { patch, count: self.count, nodes: self.nodes.clone(), borders: self.borders.clone(), all: self.all, read: self.read }
