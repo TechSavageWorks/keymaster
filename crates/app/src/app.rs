@@ -864,13 +864,7 @@ impl App {
         let Some(Ok(mut r)) = self.ready.take_if(|r| matches!(r, Ok(r) if same(r))) else { return self.preview() };
         let p = &mut r.plan;
         if self.keys_by_hand && k.kind != Kind::None && p.settings.kind == k.kind {
-            let faces = &p.pieces.faces;
-            for i in 0..p.joints.len() {
-                let old = p.joints[i].clone();
-                let mut j = joints::at_spot(&p.surf.m, &p.surf.tree, faces, old.face, old.at, &p.joints[..i], &k);
-                j.angle = old.angle;
-                p.joints[i] = j;
-            }
+            p.joints = joints::again(&p.surf.m, &p.surf.tree, &p.pieces.faces, &p.joints, &k);
         } else {
             self.keys_by_hand = false;
             p.joints = joints::place(&p.surf.m, &p.surf.tree, &p.pieces.faces, &k);
@@ -883,12 +877,22 @@ impl App {
         self.ready = Some(Ok(r));
     }
 
-    /// Keys were moved, added or removed by hand.
+    /// Keys were added or removed by hand.
     pub fn recheck_keys(&mut self) {
+        self.change_keys(|p| joints::check_all(&p.surf.m, &p.surf.tree, &p.pieces.faces, &mut p.joints, &p.settings));
+    }
+
+    pub fn drag_key(&mut self, i: usize, face: usize, at: keymaster_core::glam::DVec2) {
+        self.change_keys(|p| {
+            p.joints[i].face = face;
+            joints::drag(&p.surf.m, &p.surf.tree, &p.pieces.faces, &mut p.joints, i, at, &p.settings, &mut p.room);
+        });
+    }
+
+    fn change_keys(&mut self, change: impl FnOnce(&mut Plan)) {
         self.keys_by_hand = true;
         let Some(Ok(mut r)) = self.ready.take() else { return };
-        let p = &mut r.plan;
-        joints::check_all(&p.surf.m, &p.surf.tree, &p.pieces.faces, &mut p.joints, &p.settings);
+        change(&mut r.plan);
         r.keys = self.key_meshes(&r.plan);
         self.ready = Some(Ok(r));
     }
@@ -940,7 +944,8 @@ impl App {
         let what = match r.plan.pieces.faces.len() {
             _ if !bare => "",
             0 => "Cut. The parts are separate blocks that only touch, so there is no key between them.",
-            _ => "Cut without a key: where the parts meet is too narrow for one. Glue them there.",
+            _ if r.plan.unkeyed().1 > 0 => "Cut. The parts fit into each other, which lines them up without a key.",
+            _ => "Cut without a key: where the parts meet is too small for one. Glue them there.",
         };
         self.work("Cutting and adding keys", move || {
             let (parts, warnings) = model::finish(&part, &r.plan);
@@ -1533,19 +1538,35 @@ impl App {
         }
     }
 
+    /// How far beside a fold a single point of the outline is a slip.
+    fn snap_height(&self) -> Option<f64> {
+        let size = self.current()?.bounds.size().length();
+        self.prefs.snap.then(|| (size / 60.0).max(self.prefs.material().thinnest * 3.0))
+    }
+
+    /// Where a point of the outline lands that is clicked close to a fold or an edge.
+    pub fn fold_near(&self, h: &keymaster_core::bvh::Hit) -> Option<DVec3> {
+        let p = self.current().filter(|_| self.prefs.snap)?;
+        let reach = self.cam.pixel(self.view, h.p + self.part_offset(p)) * 14.0;
+        // Closer than the thinnest wall there is nothing to print between the seam and the fold.
+        let reach = reach.max(self.prefs.material().thinnest);
+        self.paint.as_ref().map_or(&p.surf, |p| &p.surf).crease_near(h, reach.min(p.bounds.size().length() / 40.0))
+    }
+
     /// Next corner of a drawn outline; clicking the first one again closes it.
     pub fn outline_click(&mut self, eye: DVec3, dir: DVec3, close: bool) {
-        let snap = self.prefs.snap;
+        let snap = self.snap_height();
         let Some(size) = self.current().map(|p| p.bounds.size().length()) else { return };
         let Some(p) = self.paint_on() else { return };
         let fine = size / 90.0;
         if !close {
             let Some(h) = p.surf.pick(eye, dir) else { return };
-            let at = h.p;
+            let fold = self.fold_near(&h);
+            let at = fold.unwrap_or(h.p);
             self.refine(move |m, i| if closest_on_tri(at, m.tri(i)).distance(at) < fine * 2.0 { fine } else { f64::INFINITY });
             let p = self.paint.as_mut().unwrap();
             let Some(h) = p.surf.pick(eye, dir) else { return };
-            let c = p.surf.nearest_corner(&h);
+            let c = fold.and_then(|q| p.surf.creased_corner(q, h.tri, q.distance(h.p).max(fine))).unwrap_or_else(|| p.surf.nearest_corner(&h));
             if p.stops.last() == Some(&c) {
                 return;
             }
@@ -1583,7 +1604,7 @@ impl App {
     }
 
     pub fn outline_back(&mut self) {
-        let snap = self.prefs.snap;
+        let snap = self.snap_height();
         if let Some(p) = &mut self.paint {
             p.stops.pop();
             p.line = route(&p.surf, &p.stops, false, snap);
@@ -1606,19 +1627,22 @@ impl App {
     }
 }
 
-fn route(s: &Surface, stops: &[u32], close: bool, snap: bool) -> Vec<u32> {
+fn route(s: &Surface, stops: &[u32], close: bool, snap: Option<f64>) -> Vec<u32> {
     let n = stops.len();
     let legs = if close { n } else { n.saturating_sub(1) };
     let mut out = Vec::new();
     for i in 0..legs {
-        if let Some(p) = s.path(stops[i], stops[(i + 1) % n], snap) {
+        if let Some(p) = s.path(stops[i], stops[(i + 1) % n], snap.is_some()) {
             out.extend(&p[..p.len() - 1]);
         }
     }
     if !close {
         out.extend(stops.last());
     }
-    out
+    match snap {
+        Some(high) => s.without_spurs(&out, stops, close, high),
+        None => out,
+    }
 }
 
 impl eframe::App for App {

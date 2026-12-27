@@ -786,7 +786,9 @@ impl App {
                     let bad = p.joints.iter().filter(|j| j.problem.is_some()).count();
                     let good = p.joints.len() - bad;
                     let faces = p.pieces.faces.len();
-                    let bare = (0..faces).filter(|&f| !p.joints.iter().any(|j| j.face == f && j.problem.is_none())).count();
+                    let (bare, wrapped) = p.unkeyed();
+                    let small = if p.joints.iter().any(|j| j.rail > 0.0) { "small " } else { "" };
+                    let keys = format!("{good} {small}{}", if good == 1 { "key" } else { "keys" });
                     let n = p.pieces.parts.len();
                     if let Some(t) = p.peel {
                         (format!("Only the surface is painted, so this would peel off a skin {t:.1} mm thick. Paint all the way around the part, or take it whole."), pal.bad)
@@ -797,14 +799,16 @@ impl App {
                         (format!("{bad} {} won't be made: {}.", if bad == 1 { "key" } else { "keys" }, w.to_lowercase()), pal.bad)
                     } else if faces == 0 {
                         (format!("Not cut yet. The {n} parts are separate blocks that only touch, so they get no key."), pal.muted)
-                    } else if p.settings.kind == Kind::None {
+                    } else if p.settings.kind == Kind::None || self.keys_by_hand && good == 0 {
                         (format!("Not cut yet. Press Cut to make {n} parts, without keys."), pal.muted)
-                    } else if bare == faces {
-                        (format!("Not cut yet. Where the parts meet is too narrow for a key, so the {n} parts get none. Glue them there."), pal.muted)
+                    } else if good == 0 && wrapped > 0 {
+                        (format!("Not cut yet. The {n} parts fit into each other, which lines them up without a key."), pal.good)
+                    } else if good == 0 {
+                        (format!("Not cut yet. Where the parts meet is too small even for a small key, so the {n} parts get none. Glue them there."), pal.muted)
                     } else if bare > 0 {
-                        (format!("{n} parts, {good} {}. {bare} of {faces} cut faces are too small for one.", if good == 1 { "key" } else { "keys" }), pal.muted)
+                        (format!("{n} parts, {keys}. {bare} {} too small for one.", if bare == 1 { "place where they meet is" } else { "places where they meet are" }), pal.muted)
                     } else {
-                        (format!("{} Press Cut to make {n} parts, held in line by {good} {}.", if p.stray { "Loose patches of paint are left out." } else { "Not cut yet." }, if good == 1 { "key" } else { "keys" }), pal.good)
+                        (format!("{} Press Cut to make {n} parts, held in line by {keys}.", if p.stray { "Loose patches of paint are left out." } else { "Not cut yet." }), pal.good)
                     }
                 }
                 None => (
