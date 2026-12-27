@@ -620,7 +620,7 @@ impl App {
         if !self.prefs.flat {
             again |= ui
                 .checkbox(&mut self.prefs.sturdy, "Sturdy edges")
-                .on_hover_text("Where an edge would come out thin and sharp, the part gets a small wall and drops into a matching recess")
+                .on_hover_text("Where an edge would come out thin or leaning, the part gets a small wall and drops into a matching recess, the same depth all round")
                 .changed();
         }
         if again && painted {
