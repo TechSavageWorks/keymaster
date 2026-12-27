@@ -620,14 +620,16 @@ impl App {
             });
         }
         if !self.prefs.flat {
-            again |= ui
-                .checkbox(&mut self.prefs.sturdy, "Sturdy edges")
-                .on_hover_text("Where an edge would come out thin or leaning, the part gets a small wall and drops into a matching recess, the same depth all round")
-                .changed();
-            again |= ui
-                .checkbox(&mut self.prefs.slide, "Slides on and off")
-                .on_hover_text("Shapes the cut so the part can be pulled straight off and pushed back on, with its keys pointing the same way. A part that would get stuck in one piece comes off in two")
-                .changed();
+            ui.horizontal(|ui| {
+                again |= ui
+                    .checkbox(&mut self.prefs.sturdy, "Sturdy edges")
+                    .on_hover_text("Where an edge would come out thin or leaning, the part gets a small wall and drops into a matching recess, the same depth all round")
+                    .changed();
+                again |= ui
+                    .checkbox(&mut self.prefs.slide, "Slides on and off")
+                    .on_hover_text("Shapes the cut so the part can be pulled straight off and pushed back on, with its keys pointing the same way. A part that would get stuck in one piece comes off in two")
+                    .changed();
+            });
         }
         if again && painted {
             self.preview();
