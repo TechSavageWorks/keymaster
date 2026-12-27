@@ -298,16 +298,14 @@ fn a_stepped_seam_gets_a_plain_face() {
     assert!(level > all * 0.75, "{level:.0} of {all:.0} mm2 are flat");
 }
 
-/// A leg that goes up into the flat underside of a hip, with a strap on its front and a block
-/// beside it, so the painted edge has steps and a deep dip on an otherwise level line.
-#[test]
-fn a_leg_gets_one_level_face() {
+/// A leg with a strap on its front, taken off a hip it goes up into. `block` hangs beside it, so
+/// the painted edge has steps and a dip on an otherwise level line.
+fn leg_off(block: TriMesh) -> keymaster_core::cut::Pieces {
     let lean = DAffine3::from_rotation_y(0.12) * DAffine3::from_rotation_x(-0.08);
     let leg = box_mesh(DVec3::new(-8.0, -6.0, -50.0), DVec3::new(8.0, 6.0, 6.0)).transformed(&lean);
     let strap = box_mesh(DVec3::new(-4.0, -6.8, -50.0), DVec3::new(3.0, -5.0, -0.6)).transformed(&lean);
     let hip = box_mesh(DVec3::new(-22.0, -16.0, 0.0), DVec3::new(22.0, 16.0, 24.0));
-    let block = box_mesh(DVec3::new(6.0, -9.0, -3.2), DVec3::new(16.0, -2.0, 6.0));
-    let s = Surface::new(solid::combine(&hip, &[block.clone(), leg.clone(), strap.clone()], &[]).unwrap());
+    let s = Surface::new(solid::combine(&hip, &[block, leg.clone(), strap.clone()], &[]).unwrap());
     let own = [leg, strap].map(|m| (Bvh::new(&m), m));
     let mut on: Vec<bool> =
         (0..s.m.t.len()).map(|t| s.m.centroid(t)).map(|c| c.z < -1e-6 && own.iter().any(|(b, m)| b.nearest(m, c).unwrap().p.distance(c) < 1e-6)).collect();
@@ -317,8 +315,26 @@ fn a_leg_gets_one_level_face() {
     recess(&mut p, &s.m, &s.tree, &Recess { depth: 1.2, gap: 0.1, wall: 0.8 });
     p.parts.iter().for_each(|m| assert_solid(m, "leg"));
     near(p.parts.iter().map(|m| m.volume()).sum(), s.m.volume(), s.m.volume() * 1e-6, "volume");
+    p
+}
+
+#[test]
+fn a_leg_gets_one_level_face() {
+    let p = leg_off(box_mesh(DVec3::new(6.0, -9.0, -3.2), DVec3::new(16.0, -2.0, 6.0)));
     let f = &p.faces[0];
     assert!(p.faces.len() == 1 && f.fill.is_none(), "square edges need no recess");
     let bends = cap::unrest(&f.skin);
     assert!(bends < 2.0, "the face bends by {bends:.2}");
+}
+
+/// Where the corner of a leg only just sinks into a block, the edge drops nearly straight down. A
+/// small wall there leaves the leg its corner, instead of a wide slope.
+#[test]
+fn a_sunk_corner_gets_a_small_wall() {
+    let p = leg_off(box_mesh(DVec3::new(7.4, -9.0, -2.6), DVec3::new(16.0, -1.0, 6.0)));
+    let f = &p.faces[0];
+    let area = |up: f64| (0..f.skin.t.len()).filter(|&t| f.skin.normal(t).dot(f.frame.n) >= up).map(|t| f.skin.cross(t).dot(f.frame.n) / 2.0).sum::<f64>();
+    let level = area(0.9999) / area(-1.0);
+    let worst = cap::worst_spot(&f.skin);
+    assert!(level > 0.93 && worst < 3.5, "{:.0} % of the face is level, worst spot {worst:.1}", level * 100.0);
 }
