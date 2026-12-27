@@ -171,6 +171,36 @@ pub struct Renderer {
     stride: u32,
 }
 
+/// For every triangle: the area of the flat side it belongs to.
+fn sides(unit: &[DVec3], cross: &[DVec3], nb: &[[u32; 3]]) -> Vec<f64> {
+    let mut out = vec![0.0; unit.len()];
+    let mut seen = vec![false; unit.len()];
+    let mut list: Vec<usize> = Vec::new();
+    for s in 0..unit.len() {
+        if seen[s] {
+            continue;
+        }
+        seen[s] = true;
+        list.clear();
+        list.push(s);
+        let (mut i, mut area) = (0, 0.0);
+        while i < list.len() {
+            let t = list[i];
+            i += 1;
+            area += cross[t].length();
+            for &o in nb[t].iter().filter(|o| **o != NONE) {
+                // Against the first one, so it doesn't creep round a curve.
+                if !seen[o as usize] && unit[o as usize].dot(unit[s]) > 0.99998 {
+                    seen[o as usize] = true;
+                    list.push(o as usize);
+                }
+            }
+        }
+        list.iter().for_each(|&t| out[t] = area);
+    }
+    out
+}
+
 impl Renderer {
     pub fn new(rs: &RenderState) -> Renderer {
         let d = &rs.device;
@@ -288,7 +318,8 @@ impl Renderer {
         }
     }
 
-    /// Uploads a mesh, smoothing across edges flatter than 40 degrees.
+    /// Uploads a mesh, smoothing across edges flatter than 30 degrees. A flat side keeps one shade
+    /// all over, whatever small triangles lie along its edge.
     pub fn upload(&self, m: &TriMesh, nb: Option<&[[u32; 3]]>) -> GpuMesh {
         let own;
         let nb = match nb {
@@ -301,6 +332,11 @@ impl Renderer {
         let mut cross = vec![DVec3::ZERO; m.t.len()];
         par_chunks(&mut cross, 1, |i, c| c[0] = m.cross(i));
         let unit: Vec<DVec3> = cross.iter().map(|c| c.normalize_or_zero()).collect();
+        let side = sides(&unit, &cross, nb);
+        let crease = |a: usize, b: usize| {
+            let dot = unit[a].dot(unit[b]);
+            dot < 0.866 || dot < 0.998 && side[a].max(side[b]) > side[a].min(side[b]) * 12.0
+        };
         let mut data = vec![Corner::default(); m.t.len() * 3];
         par_chunks(&mut data, 3, |i, out| {
             for k in 0..3 {
@@ -317,7 +353,7 @@ impl Renderer {
                         }
                         prev = t;
                         t = next as usize;
-                        if unit[t].dot(unit[i]) < 0.77 {
+                        if crease(i, t) {
                             break;
                         }
                         n += cross[t];
