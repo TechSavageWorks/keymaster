@@ -146,6 +146,142 @@ pub fn fitted(loops: &[Vec<DVec3>], f: &Frame, m: &TriMesh, tree: &Bvh, side: Si
     simple.map_or_else(|| (*f, fan(loops)), |s| s.1)
 }
 
+/// The face for a seam whose part has to come off along `-f.n`: every line in that direction runs
+/// through it once, so nothing hooks behind anything. The plain one where it stays inside, else one
+/// that hangs from the seam. `None` when the seam covers itself seen from there, or when the face
+/// would come out of the model. Comes with how restless it is.
+pub fn along(loops: &[Vec<DVec3>], f: &Frame, m: &TriMesh, tree: &Bvh, side: Side) -> Option<(Filled, f64)> {
+    /// Share of a face that may come out of the model, as at a rough seam.
+    const TRACE: f64 = 0.004;
+    let flat: Vec<Vec<DVec2>> = loops.iter().map(|l| l.iter().map(|p| f.to_2d(*p)).collect()).collect();
+    let whole = signed_area(&flat[0]);
+    if whole <= 0.0 || flat[1..].iter().any(|l| signed_area(l) >= 0.0) {
+        return None;
+    }
+    let out = |r: &Filled| {
+        let p: Vec<DVec3> = loops.iter().flatten().chain(&r.extra).copied().collect();
+        coming_out(&r.t, &p, loops, m, tree).0
+    };
+    let sided = |r: &Filled| r.extra.par_iter().filter(|p| gap_at(**p, f.n, m, tree, side).is_none_or(|(lo, hi)| lo > 1e-6 || hi < -1e-6)).count() as f64 <= r.extra.len() as f64 * TRACE;
+    let mut best: Option<(Filled, f64)> = None;
+    for soft in [false, true] {
+        if let Some((_, r)) = plain_in(loops, f, EASY, 0.0, soft, m, tree) {
+            if out(&r) <= whole * TRACE && sided(&r) {
+                let bent = bends(loops, &r);
+                if best.as_ref().is_none_or(|b| bent < b.1) {
+                    best = Some((r, bent));
+                }
+            }
+        }
+    }
+    if best.is_none() {
+        let r = hung(loops, &apart(flat)?, f, m, tree, side)?;
+        let bent = bends(loops, &r);
+        best = (out(&r) <= whole * TRACE * 2.0).then_some((r, bent));
+    }
+    best
+}
+
+/// Where a line along `n` through `q` changes from the piece below to the one above: from where to
+/// where it is solid there, as heights over `q`. The nearest such place.
+fn gap_at(q: DVec3, n: DVec3, m: &TriMesh, tree: &Bvh, side: Side) -> Option<(f64, f64)> {
+    let mut hits: Vec<(f64, usize)> = tree.through(m, q, n);
+    hits.extend(tree.through(m, q, -n).into_iter().map(|h| (-h.0, h.1)));
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut depth, mut from) = (0, None);
+    let mut best: Option<(f64, f64)> = None;
+    let off = |(lo, hi): (f64, f64)| lo.max(-hi).max(0.0);
+    for (t, tri) in hits {
+        let was = depth;
+        depth += if m.cross(tri).dot(n) < 0.0 { 1 } else { -1 };
+        if was <= 0 && depth > 0 {
+            from = Some((t, tri));
+        } else if let (true, true, Some((low, below))) = (was > 0, depth <= 0, from) {
+            if side(below) >= 0 && side(tri) <= 0 && best.is_none_or(|b| off((low, t)) < off(b)) {
+                best = Some((low, t));
+            }
+        }
+    }
+    best
+}
+
+/// A cloth held by the seam that gives way, up or down only, where the surface of the model is.
+fn hung(loops: &[Vec<DVec3>], flat: &[Vec<DVec2>], f: &Frame, m: &TriMesh, tree: &Bvh, side: Side) -> Option<Filled> {
+    /// How deep it lies for every step away from the seam, and at most, as a share of the way round.
+    const SLOPE: f64 = 0.7;
+    const DEEPEST: f64 = 0.03;
+    const FINER: usize = 5;
+    let (mut lo, mut hi) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
+    flat[0].iter().for_each(|p| (lo, hi) = (lo.min(*p), hi.max(*p)));
+    let step = (hi - lo).max_element() / 48.0;
+    let around: f64 = loops.iter().flat_map(|l| (0..l.len()).map(|i| l[i].distance(l[(i + 1) % l.len()]))).sum();
+    let (nx, ny) = (((hi.x - lo.x) / step) as i32 + 1, ((hi.y - lo.y) / (step * 0.866)) as i32 + 1);
+    let mut at: Vec<DVec2> = (0..=ny)
+        .flat_map(|j| (0..=nx).map(move |i| lo + DVec2::new((i as f64 + 0.5 * (j & 1) as f64) * step, j as f64 * step * 0.866)))
+        .filter(|p| clearance(*p, flat) > step * 0.55)
+        .collect();
+    let mut t = (0..2).find_map(|k| span(flat, &[], &at, k as f64 * 1e-7))?;
+    if !seals(loops, &t) {
+        return None;
+    }
+    let rim: Vec<DVec2> = flat.iter().flatten().copied().collect();
+    let given: Vec<Option<f64>> = loops.iter().flatten().map(|p| Some(f.height(*p))).collect();
+    let fixed = rim.len();
+    let mut h: Vec<f64> = vec![];
+    for round in 0..FINER {
+        let all: Vec<DVec2> = rim.iter().chain(&at).copied().collect();
+        let mut held = given.clone();
+        held.resize(all.len(), None);
+        let first = hang(&t, &all, &held);
+        // Which stretch of the line counts is found from where the cloth hangs freely.
+        let room: Vec<(f64, f64)> = (0..at.len())
+            .into_par_iter()
+            .map(|i| {
+                let from = first[fixed + i];
+                let Some((lo, hi)) = gap_at(f.at(at[i], from), f.n, m, tree, side) else { return (f64::NEG_INFINITY, f64::INFINITY) };
+                let edge = (clearance(at[i], flat).max(0.0) * SLOPE).min(around * DEEPEST).min((hi - lo) * 0.4);
+                (from + lo + edge, from + hi - edge)
+            })
+            .collect();
+        h = hang_within(&t, &all, &held, &first, &room);
+        if round + 1 == FINER {
+            break;
+        }
+        // More corners where it still comes out between them.
+        let p: Vec<DVec3> = loops.iter().flatten().copied().chain(at.iter().zip(&h[fixed..]).map(|(p, h)| f.at(*p, *h))).collect();
+        let (mut tris, mut q, mut n) = (t.clone(), p.clone(), vec![f.n; p.len()]);
+        if !split_open(&mut tris, &mut q, &mut n, loops, m, tree) || q.len() > p.len() * 4 {
+            break;
+        }
+        // Split in the plan as well: the new corners lie halfway between two old ones there.
+        at.extend(q[p.len()..].iter().map(|p| f.to_2d(*p)));
+        t = tris;
+    }
+    let extra = at.iter().zip(&h[fixed..]).map(|(p, h)| f.at(*p, *h)).collect();
+    Some(Filled { t, extra, rough: false })
+}
+
+/// Like `hang`, from a first guess and with a lowest and highest place for every free corner.
+fn hang_within(t: &[[u32; 3]], at: &[DVec2], given: &[Option<f64>], first: &[f64], room: &[(f64, f64)]) -> Vec<f64> {
+    let nb = pulls(t, at, given);
+    let fixed = given.len() - room.len();
+    let mut h = first.to_vec();
+    for _ in 0..1500 {
+        let mut change: f64 = 0.0;
+        for (i, nb) in nb.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
+            let (sum, all) = nb.iter().fold((0.0, 0.0), |(s, a), (k, w)| (s + h[*k as usize] * w, a + w));
+            let (lo, hi) = room[i - fixed];
+            let to = (h[i] + (sum / all - h[i]) * 1.6).max(lo).min(hi);
+            change = change.max((to - h[i]).abs());
+            h[i] = to;
+        }
+        if change < 1e-5 {
+            break;
+        }
+    }
+    h
+}
+
 /// How restless a face for these loops is, see `unrest`.
 fn bends(loops: &[Vec<DVec3>], r: &Filled) -> f64 {
     let v: Vec<DVec3> = loops.iter().flatten().chain(&r.extra).copied().collect();
@@ -809,8 +945,26 @@ fn relax(loops: &[Vec<DVec3>], f: &Frame, pts: &[DVec2], t: &[[u32; 3]]) -> Vec<
 fn hang(t: &[[u32; 3]], at: &[DVec2], given: &[Option<f64>]) -> Vec<f64> {
     let (sum, count) = given.iter().flatten().fold((0.0, 0), |(s, n), h| (s + h, n + 1));
     let mut h: Vec<f64> = given.iter().map(|h| h.unwrap_or(sum / count.max(1) as f64)).collect();
+    let nb = pulls(t, at, given);
+    for _ in 0..600 {
+        let mut change: f64 = 0.0;
+        for (i, nb) in nb.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
+            let (sum, all) = nb.iter().fold((0.0, 0.0), |(s, a), (k, w)| (s + h[*k as usize] * w, a + w));
+            let d = (sum / all - h[i]) * 1.7;
+            h[i] += d;
+            change = change.max(d.abs());
+        }
+        if change < 1e-6 {
+            break;
+        }
+    }
+    h
+}
+
+/// How much the corners round each free one pull on it.
+fn pulls(t: &[[u32; 3]], at: &[DVec2], given: &[Option<f64>]) -> Vec<Vec<(u32, f64)>> {
     // How much two corners pull on each other, from the angles across from their side.
-    let mut nb: Vec<Vec<(u32, f64)>> = vec![Vec::new(); h.len()];
+    let mut nb: Vec<Vec<(u32, f64)>> = vec![Vec::new(); given.len()];
     for t in t {
         for k in 0..3 {
             let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
@@ -827,19 +981,7 @@ fn hang(t: &[[u32; 3]], at: &[DVec2], given: &[Option<f64>]) -> Vec<f64> {
         }
     }
     nb.iter_mut().flatten().for_each(|n| n.1 = n.1.max(1e-3));
-    for _ in 0..600 {
-        let mut change: f64 = 0.0;
-        for (i, nb) in nb.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
-            let (sum, all) = nb.iter().fold((0.0, 0.0), |(s, a), (k, w)| (s + h[*k as usize] * w, a + w));
-            let d = (sum / all - h[i]) * 1.7;
-            h[i] += d;
-            change = change.max(d.abs());
-        }
-        if change < 1e-6 {
-            break;
-        }
-    }
-    h
+    nb
 }
 
 /// The same in all three directions, for a seam no height over a plane can describe.

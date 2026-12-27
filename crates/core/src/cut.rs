@@ -93,6 +93,7 @@ pub enum CutError {
     NoRingChosen,
     StillJoined,
     OpenMesh,
+    NoWay,
 }
 
 impl std::fmt::Display for CutError {
@@ -104,6 +105,7 @@ impl std::fmt::Display for CutError {
                 "The two sides are still joined somewhere else. Include the other rings too, or close the outline all the way around."
             }
             CutError::OpenMesh => "This part has holes in its surface. Repair it first.",
+            CutError::NoWay => "No cut face lets the part go that way.",
         })
     }
 }
@@ -157,13 +159,29 @@ pub fn cut_but_tips(
 /// Cuts along the edge of a painted area. Crumbs the paint leaves or misses at one short ring
 /// stay with their neighbor instead of coming off. Also gives the rings that were cut.
 pub fn cut_painted(s: &Surface, field: &[f64]) -> Result<(Pieces, Vec<Ring>), CutError> {
+    cut_toward(s, field, &[])
+}
+
+/// A ring is short up to this share of the longest.
+const SHORT: f64 = 0.04;
+
+/// The way a part has to come off, for the seam that runs through a spot, or for all of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Toward {
+    pub spot: Option<DVec3>,
+    /// Where the painted part goes.
+    pub d: DVec3,
+}
+
+/// [`cut_painted`], where the faces at some seams leave their part free to go one way. Fails when
+/// there is no such face.
+pub fn cut_toward(s: &Surface, field: &[f64], toward: &[Toward]) -> Result<(Pieces, Vec<Ring>), CutError> {
     /// A piece smaller than this share of the whole is a crumb.
     const CRUMB: f64 = 5e-6;
     /// So is one up to this share, at a ring that is short next to the longest.
     const SMALL: f64 = 2e-3;
-    const SHORT: f64 = 0.04;
     let (m, nb) = (&s.m, &s.nb);
-    let cut = |chosen: Option<&[usize]>| cut_within(m, nb, s.shells(), field, chosen, false, Reach::Painted, Some(&s.tree));
+    let cut = |chosen: Option<&[usize]>| cut_within(m, nb, s.shells(), field, chosen, false, Reach::Painted, Some((&s.tree, toward)));
     let all = rings(m, nb, field);
     let whole = cut(None)?;
     let (total, long) = (m.volume(), all.first().map_or(0.0, |r| r.length));
@@ -372,7 +390,7 @@ pub fn cut_shells(
 /// [`cut_shells`], where curved faces keep inside the model when its tree is given.
 #[allow(clippy::too_many_arguments)]
 fn cut_within(
-    m: &TriMesh, nb: &[[u32; 3]], shells: &Shells, field: &[f64], chosen: Option<&[usize]>, flat: bool, reach: Reach, tree: Option<&Bvh>,
+    m: &TriMesh, nb: &[[u32; 3]], shells: &Shells, field: &[f64], chosen: Option<&[usize]>, flat: bool, reach: Reach, curved: Option<(&Bvh, &[Toward])>,
 ) -> Result<Pieces, CutError> {
     if nb.iter().any(|n| n.contains(&NONE)) {
         return Err(CutError::OpenMesh);
@@ -512,8 +530,18 @@ fn cut_within(
             _ => 0,
         };
         // The face looks away from the positive piece.
-        let (frame, filled) = match tree.filter(|_| !flat) {
-            Some(tree) => cap::fitted(&loops, &frame, m, tree, &side),
+        let (frame, filled) = match curved.filter(|_| !flat) {
+            Some((tree, toward)) => {
+                let on = toward.iter().find(|w| w.spot.is_none_or(|s| loops.iter().flatten().any(|p| p.distance_squared(s) < 1e-12)));
+                let led = on.and_then(|w| {
+                    let frame = Frame::new(c, -w.d);
+                    cap::along(&loops, &frame, m, tree, &side).map(|r| (frame, r.0))
+                });
+                if on.is_some() && led.is_none() && rings[group[0]].length > all[0].length * SHORT {
+                    return Err(CutError::NoWay);
+                }
+                led.unwrap_or_else(|| cap::fitted(&loops, &frame, m, tree, &side))
+            }
             None => (frame, cap::fill(&loops, &frame, !flat)),
         };
         if filled.rough {

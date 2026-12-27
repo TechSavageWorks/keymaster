@@ -159,7 +159,7 @@ fn into(skins: &[TriMesh]) -> DVec3 {
 }
 
 /// A contact as a cut face, with keys along `way` where it faces there.
-fn face(skin: TriMesh, way: DVec3, a: usize, b: usize) -> Option<CutFace> {
+pub(crate) fn face(skin: TriMesh, way: DVec3, a: usize, b: usize) -> Option<CutFace> {
     let own = (0..skin.t.len()).map(|t| skin.cross(t)).sum::<DVec3>().normalize_or_zero();
     let keys = own.dot(way) > 0.5 && facing(&skin, way) > 0.85;
     let n = if keys { way } else { own };

@@ -103,6 +103,8 @@ pub struct Prefs {
     pub flat: bool,
     /// Lets a part into the body where its edge would be thin.
     pub sturdy: bool,
+    /// Every part has to come straight off.
+    pub slide: bool,
     pub snap: bool,
     pub printer: usize,
     pub bed: [f64; 3],
@@ -146,6 +148,7 @@ impl Default for Prefs {
             smooth: 14.0,
             flat: false,
             sturdy: true,
+            slide: true,
             snap: true,
             printer: 1,
             bed: fit::PRINTERS[1].bed,
@@ -202,6 +205,7 @@ impl Prefs {
             wall: self.wall,
             thinnest: self.material().thinnest,
             recess: if self.sturdy { self.material().recess } else { 0.0 },
+            slide: self.slide,
             magnet_width: self.magnet_width,
             magnet_height: self.magnet_height,
             swap,

@@ -53,6 +53,8 @@ pub struct Settings {
     pub thinnest: f64,
     /// How deep a part is let into the other where its edge would be sharp. Zero for never.
     pub recess: f64,
+    /// Whether the cut has to let every part slide straight off the others.
+    pub slide: bool,
     pub magnet_width: f64,
     pub magnet_height: f64,
     /// Put pegs on the other piece.
@@ -74,6 +76,7 @@ impl Default for Settings {
             wall: 1.2,
             thinnest: 0.8,
             recess: 1.2,
+            slide: true,
             magnet_width: 6.0,
             magnet_height: 2.0,
             swap: false,
@@ -247,6 +250,21 @@ struct Room<'a> {
     tree: &'a Bvh,
     face: &'a CutFace,
     tol: f64,
+    /// The other cut faces, which a key must not come through.
+    others: Option<(TriMesh, Bvh)>,
+}
+
+/// The cut faces of one plan but for one of them. A flat cut has them all in one plane.
+fn beside(faces: &[CutFace], i: usize) -> Option<(TriMesh, Bvh)> {
+    if faces.iter().all(|f| f.flat) {
+        return None;
+    }
+    let mut m = TriMesh::default();
+    faces.iter().enumerate().filter(|(k, _)| *k != i).for_each(|(_, f)| m.append(&f.skin));
+    (!m.t.is_empty()).then(|| {
+        let tree = Bvh::new(&m);
+        (m, tree)
+    })
 }
 
 impl Room<'_> {
@@ -261,6 +279,9 @@ impl Room<'_> {
                 if self.tree.ray(self.skin, o, f.n * dir, 1e-6, best).is_some() {
                     // Something is in the way, but maybe only a shell sunk into this one.
                     best = best.min(self.tree.way_out(self.skin, o, f.n * dir, self.tol).unwrap_or(0.0));
+                }
+                if let Some((m, tree)) = &self.others {
+                    best = tree.ray(m, o, f.n * dir, 1e-6, best).map_or(best, |h| h.t);
                 }
             }
         }
@@ -328,7 +349,7 @@ pub fn place(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], s: &Settings) -> Vec
         .par_iter()
         .enumerate()
         .filter(|(_, f)| f.keys)
-        .flat_map_iter(|(i, f)| place_on(&Room { skin, tree, face: f, tol }, i, s))
+        .flat_map_iter(|(i, f)| place_on(&Room { skin, tree, face: f, tol, others: beside(faces, i) }, i, s))
         .collect();
     // Where overlapping shells are cut at one spot, their faces lie over each other. One key
     // there is enough; the largest stays.
@@ -524,7 +545,7 @@ fn check_with(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint
             }
             continue;
         }
-        let room = Room { skin, tree, face: &faces[j.face], tol };
+        let room = Room { skin, tree, face: &faces[j.face], tol, others: beside(faces, j.face) };
         (j.length, j.problem) = match room.check(s, j.at, j.angle, j.width, &others) {
             Ok(l) => (l, None),
             Err(e) => (lengths(s, j.width).1, Some(e)),
@@ -565,7 +586,7 @@ pub fn again(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &[Joint], s:
 
 /// A key at a hand-picked spot, as large as fits there.
 pub fn at_spot(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], face: usize, at: DVec2, others: &[Joint], s: &Settings) -> Joint {
-    let room = Room { skin, tree, face: &faces[face], tol: tolerance(&skin.bounds()) };
+    let room = Room { skin, tree, face: &faces[face], tol: tolerance(&skin.bounds()), others: beside(faces, face) };
     let near: Vec<_> = others
         .iter()
         .filter(|o| o.face == face)

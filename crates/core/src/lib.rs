@@ -17,6 +17,7 @@ pub mod repair;
 pub mod seat;
 pub mod select;
 pub mod shells;
+pub mod slide;
 pub mod solid;
 pub mod thin;
 

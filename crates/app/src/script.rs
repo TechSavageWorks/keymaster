@@ -156,6 +156,10 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             a.prefs.sturdy = n(1) > 0.0;
             a.preview();
         }
+        "slide" => {
+            a.prefs.slide = n(1) > 0.0;
+            a.preview();
+        }
         "preview" => a.preview(),
         "point" => a.outline_click(v(1), v(4), false),
         "close" => a.outline_click(DVec3::ZERO, DVec3::X, true),
