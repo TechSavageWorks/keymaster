@@ -95,6 +95,45 @@ fn a_recess_makes_thin_edges_sturdy() {
     near(whole.volume(), s.m.volume(), s.m.volume() * 2e-4, "volume");
 }
 
+/// A knob on a panel. The triangles beside a seam are often needles that point anywhere, and they
+/// must not make the recess deep in one place and shallow in the next.
+#[test]
+fn a_recess_is_the_same_all_round() {
+    let panel = box_mesh(DVec3::new(-20.0, -20.0, -10.0), DVec3::new(20.0, 20.0, 0.0));
+    let mut m = solid::combine(&panel, &[ball(DVec3::Z * -0.6, 7.0, 40)], &[]).unwrap();
+    // Every other triangle of the knob along the seam gets a needle beside it, folded over.
+    let round = |t: usize, m: &TriMesh| m.normal(t).dot((m.centroid(t) + DVec3::Z * 0.6).normalize()) > 0.99;
+    let mut needles = 0;
+    for t in 0..m.t.len() {
+        let Some(k) = (0..3).find(|&k| [k, (k + 1) % 3].iter().all(|&k| m.v[m.t[t][k] as usize].z.abs() < 1e-6)) else { continue };
+        let [a, b, c] = [0, 1, 2].map(|i| m.t[t][(k + i) % 3]);
+        let [p, q, r] = [a, b, c].map(|i| m.v[i as usize]);
+        if !round(t, &m) || (p + q).x < 0.0 {
+            continue;
+        }
+        let n = m.v.len() as u32;
+        m.v.push((p + q) / 2.0 + (r - (p + q) / 2.0) * 1e-5 + m.normal(t) * 3e-5);
+        m.t[t] = [a, b, n];
+        m.t.extend([[b, c, n], [c, a, n]]);
+        needles += 1;
+    }
+    assert!(needles > 5 && m.health().closed(), "{needles} needles");
+    let s = Surface::new(m);
+    let on = mask(&s, |c| c.z > 1e-7 && c.truncate().length() < 7.1);
+    let (mut p, _) = cut_painted(&s, &s.seam_moved(&on, 1, 0.0)).unwrap();
+    recess(&mut p, &s.m, &s.tree, &Recess { depth: 1.2, gap: 0.1, wall: 1.0 });
+    p.parts.iter().for_each(|m| assert_solid(m, "knob"));
+    let f = &p.faces[0];
+    assert!(p.faces.len() == 1 && f.fill.is_some(), "it goes in");
+    let area = |on: &dyn Fn(usize) -> bool| (0..f.skin.t.len()).filter(|&t| on(t)).map(|t| f.skin.cross(t).length() / 2.0).sum::<f64>();
+    let floor = area(&|t| f.skin.normal(t).z.abs() > 0.999 && (f.skin.centroid(t).z + 1.2).abs() < 0.01);
+    let wall = area(&|t| f.skin.normal(t).z.abs() < 0.2);
+    let r2 = 48.64;
+    near(floor, std::f64::consts::PI * r2, 8.0, "floor");
+    near(wall, std::f64::consts::TAU * f64::sqrt(r2) * 1.2, 2.0, "wall");
+    assert!(shared(&p.parts[0], &p.parts[1]) < 1e-3, "they run into each other");
+}
+
 #[test]
 fn a_sturdy_edge_gets_no_recess() {
     // An arm comes off at a right angle.

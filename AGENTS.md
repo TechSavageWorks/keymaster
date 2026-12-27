@@ -54,7 +54,7 @@ Many models are dozens of closed shells pushed into each other. A flat cut at on
 
 What is painted, the yellow line and the real cut must agree (owner's rule, 2026-12-26). `Plan::edge` says where the cut leaves the paint, and the view paints that.
 
-`recess` and `seat` work on finished `Pieces`, before the keys are placed. `recess` puts a wall and a new floor in both parts, `CutFace::fill` closes the room between them again, and keys start from the floor. Keys between the same two parts all point one way, or the parts can't go together.
+`recess` and `seat` work on finished `Pieces`, before the keys are placed. `recess` puts a wall and a new floor in both parts, `CutFace::fill` closes the room between them again, and keys start from the floor. A recess is one depth all round (`dig`, `even`); only a thin edge without room for that gets a partial one. Measure edges in the solid (`angles`), never from the normals of triangles beside a seam: many are needles that point anywhere, and that once warped the floor. Keys between the same two parts all point one way, or the parts can't go together.
 
 `joints::place` finds the roomiest spots on each face, `check_all` measures the wall around each key, and `build` carves the keys with exact booleans. It also returns a `Seam` per face; parts carry these so `solid::rejoin` can close the cut. It fills key gaps before the parts meet, because booleans on two faces that agree only up to rounding go wrong.
 
