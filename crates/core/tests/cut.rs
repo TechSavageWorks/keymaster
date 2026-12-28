@@ -457,3 +457,31 @@ fn specks_are_dropped_and_parts_kept() {
     near(clean.volume(), 8000.0 + 0.03 + 0.729, 1e-6, "volume");
     assert!(box_mesh(DVec3::ZERO, DVec3::splat(0.1)).without_specks(0.4).is_none(), "never all of it");
 }
+
+#[test]
+fn booleans_on_many_shells_leave_the_ones_they_miss_alone() {
+    // A block with a field of loose beads beside it, as supports or scales are.
+    let mut m = box_mesh(DVec3::ZERO, DVec3::splat(20.0));
+    let beads = 80;
+    for i in 0..beads {
+        let at = DVec3::new(30.0 + (i % 10) as f64 * 3.0, (i / 10) as f64 * 3.0, 0.0);
+        m.append(&box_mesh(at, at + DVec3::splat(2.0)));
+    }
+    let hole = box_mesh(DVec3::new(8.0, 8.0, 15.0), DVec3::new(12.0, 12.0, 25.0));
+    let cut = solid::combine(&m, &[], &[hole.clone()]).unwrap();
+    assert!(cut.health().closed());
+    assert_eq!(cut.shells(&cut.neighbors()).1, beads + 1, "every bead is still there");
+    near(cut.volume(), 8000.0 - 4.0 * 4.0 * 5.0 + beads as f64 * 8.0, 1e-6, "volume");
+    // A tool that reaches a bead takes from that bead only.
+    let bite = box_mesh(DVec3::new(29.0, -1.0, -1.0), DVec3::new(31.0, 1.0, 1.0));
+    let bitten = solid::combine(&m, &[], &[bite]).unwrap();
+    assert!(bitten.health().closed());
+    near(bitten.volume(), m.volume() - 1.0, 1e-6, "one corner of one bead");
+    // What a tool has in common with it comes from the shells it reaches.
+    near(solid::common(&hole, &m).unwrap().volume(), 4.0 * 4.0 * 5.0, 1e-6, "in common");
+    assert!(solid::common(&box_mesh(DVec3::splat(100.0), DVec3::splat(101.0)), &m).is_err(), "nothing in common");
+    // Something added where nothing is stands by itself.
+    let added = solid::combine(&m, &[box_mesh(DVec3::splat(100.0), DVec3::splat(101.0))], &[]).unwrap();
+    assert!(added.health().closed());
+    near(added.volume(), m.volume() + 1.0, 1e-6, "added");
+}
