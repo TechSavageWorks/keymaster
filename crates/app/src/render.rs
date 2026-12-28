@@ -133,6 +133,8 @@ pub struct View {
     pub scale: f32,
     pub sky: [[f32; 4]; 2],
     pub see_through: bool,
+    /// Whether lines behind something show as pale dashes.
+    pub behind: bool,
     /// Shows the edges of the triangles.
     pub wire: bool,
     /// Hides everything beyond a plane, given by its normal and distance.
@@ -584,7 +586,9 @@ impl Renderer {
                 }
             }
             // Once the skin is known, seams on the far side can look different, also through glass.
-            draw(&mut p, &seams, &self.ghost_line);
+            if v.behind {
+                draw(&mut p, &seams, &self.ghost_line);
+            }
             draw(&mut p, &seams, &self.line);
         }
         q.submit([enc.finish()]);

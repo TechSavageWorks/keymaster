@@ -2,7 +2,7 @@
 
 use crate::app::{App, BrushKind, Ready, Section, Tool};
 use crate::folds::Aim;
-use crate::model::{bounds, Part};
+use crate::model::{bounds, Fit, Part};
 use crate::render::{rgba, Act, Item, ItemKind, Line, View};
 use crate::theme::{self, PARTS};
 use eframe::egui::*;
@@ -255,10 +255,18 @@ impl App {
             if let Some(g) = r.left.as_ref().filter(|_| split && !self.pulled()) {
                 items.push(Item { mesh: g, offset: home, color: rgba(pal.bad), paint: accent, glow: 0.0, kind: ItemKind::Key, until: None, act: Act::Faces });
             }
+            if !self.pulled() {
+                // The second of two pieces gets a color of its own, and what stays on the model that of
+                // the model.
+                let more = r.pieces.iter().enumerate().filter(|(i, _)| !split && r.plan.fit == Fit::InTwo && r.plan.pieces.positive[*i]).skip(1);
+                let more = more.map(|(i, g)| (g, colors.get(i).copied().unwrap_or(i)));
+                let stays = r.stays.iter().filter(|_| !split).zip(self.current().map(|p| p.color));
+                items.extend(more.chain(stays).map(|(g, c)| Item { mesh: g, offset: home, color: rgba(PARTS[c % PARTS.len()]), paint: accent, glow: 0.0, kind: ItemKind::Key, until: None, act: Act::Faces }));
+            }
             for (g, j) in r.keys.iter().zip(&r.plan.joints) {
                 let f = &r.plan.pieces.faces[j.face];
                 let own = if j.swapped(&r.plan.settings) { f.b } else { f.a };
-                let c = if j.problem.is_some() { pal.bad } else { pal.accent };
+                let c = if j.problem.is_some() { pal.bad } else { pal.key };
                 items.push(Item {
                     mesh: g,
                     offset: home + if split { self.piece_offset(r, own) } else { DVec3::ZERO },
@@ -332,10 +340,13 @@ impl App {
             scale: ppp,
             sky: pal.sky.map(rgba),
             see_through: self.see_through,
+            // Round a painted part they cross each other all over it.
+            behind: self.see_through || !self.paint_shown(),
             wire: self.wire,
             cut: self.section.map(|s| s.plane()),
             mid: (all.center(), all.size().length() + far * 2.0),
-            aim: ([accent, rgba(pal.erase)], match self.drag {
+            // What would be painted has the color it gets then.
+            aim: ([if self.tool == Tool::Paint { paint } else { accent }, rgba(pal.erase)], match self.drag {
                 Drag::Frame { erase, .. } | Drag::Paint { erase } => erase,
                 _ => self.erasing(),
             }),
@@ -420,6 +431,7 @@ impl App {
                 }
             }
         }
+        self.explain(paint, rect, pal);
         for (i, p) in self.key_dots(rect).into_iter().enumerate() {
             let hot = self.drag == Drag::Key(i) || self.hover.is_some_and(|h| h.distance(p) < 10.0);
             paint.circle(p, if hot { 7.0 } else { 5.0 }, pal.text, Stroke::new(2.0, pal.bg));
@@ -456,7 +468,7 @@ impl App {
                 if !self.prefs.brush.frame() {
                     self.brush_shape(paint, rect, h, pal);
                 }
-                let col = if self.erasing() && self.drag == Drag::None || matches!(self.drag, Drag::Paint { erase: true } | Drag::Frame { erase: true, .. }) { pal.erase } else { pal.accent };
+                let col = if self.erasing() && self.drag == Drag::None || matches!(self.drag, Drag::Paint { erase: true } | Drag::Frame { erase: true, .. }) { pal.erase } else { PARTS[self.current().map_or(1, |p| self.piece_colors(p, 2, 0)[1]) % PARTS.len()] };
                 if let Some(t) = self.brush_words() {
                     tag(paint, h, t, col, pal);
                 }
@@ -477,6 +489,89 @@ impl App {
         }
     }
 
+    /// Says on the model what the planned cut does: which way the part comes off and where it would
+    /// get stuck, and what the colors mean.
+    fn explain(&self, paint: &Painter, rect: Rect, pal: &theme::Palette) {
+        let (Some(Ok(r)), Some(p)) = (&self.ready, self.current()) else { return };
+        if !matches!(self.drag, Drag::None | Drag::Orbit | Drag::Pan) || r.plan.peel.is_some() || !Arc::ptr_eq(&p.surf, &r.plan.surf) || !self.paint_shown() {
+            return;
+        }
+        let home = self.part_offset(p);
+        let words = |at: Pos2, text: &str| {
+            let g = paint.layout_no_wrap(text.into(), FontId::proportional(12.5), pal.text);
+            let b = Rect::from_min_size(at, g.size()).expand2(vec2(7.0, 4.0));
+            let b = b.translate(vec2((rect.right() - 6.0 - b.right()).min(0.0) + (rect.left() + 6.0 - b.left()).max(0.0), (rect.top() + 6.0 - b.top()).max(0.0)));
+            paint.rect(b, 6.0, pal.panel.gamma_multiply(0.92), Stroke::new(1.0, pal.line), StrokeKind::Inside);
+            paint.galley(b.min + vec2(7.0, 4.0), g, pal.text);
+        };
+        if r.plan.fit == Fit::Stuck {
+            for (i, q) in r.plan.caught.iter().filter_map(|q| self.cam.project(rect, home + *q)).enumerate() {
+                paint.circle(q, 8.0, pal.bad.gamma_multiply(0.25), Stroke::new(2.5, pal.bad));
+                if i == 0 {
+                    words(q + vec2(16.0, -10.0), "Gets stuck here");
+                }
+            }
+        } else if self.prefs.slide {
+            for (i, m) in r.plan.pieces.parts.iter().enumerate().filter(|(i, _)| r.plan.pieces.positive[*i]) {
+                let d = crate::model::way_out(&r.plan.pieces, i);
+                let b = m.bounds();
+                // From where the part ends that way.
+                let c = b.center();
+                let out = b.size().dot(d.abs()) / 2.0;
+                let from = home + self.piece_offset(r, i) + c + d * out * 0.9;
+                let long = self.cam.pixel(rect, from) * 74.0;
+                let (Some(a), Some(z)) = (self.cam.project(rect, from), self.cam.project(rect, from + d * long)) else { continue };
+                let way = (z - a).normalized();
+                if d == DVec3::ZERO || (z - a).length() < 12.0 {
+                    // It points at the viewer or straight away.
+                    paint.circle(a, 9.0, Color32::TRANSPARENT, Stroke::new(3.0, pal.good));
+                    paint.circle_filled(a, 3.5, pal.good);
+                    if d != DVec3::ZERO {
+                        words(a + vec2(20.0, -9.0), "Slides off this way");
+                    }
+                    continue;
+                }
+                let w = vec2(-way.y, way.x);
+                let head = |grow: f32| vec![z + way * (10.0 + grow), z - way * (9.0 + grow) + w * (10.0 + grow), z - way * (9.0 + grow) - w * (10.0 + grow)];
+                paint.line_segment([a, z - way * 6.0], Stroke::new(8.0, pal.bg));
+                paint.add(Shape::convex_polygon(head(3.0), pal.bg, Stroke::NONE));
+                paint.line_segment([a, z - way * 6.0], Stroke::new(4.5, pal.good));
+                paint.add(Shape::convex_polygon(head(0.0), pal.good, Stroke::NONE));
+                // Over the arrow, never on it.
+                let g = paint.layout_no_wrap("Slides off this way".into(), FontId::proportional(12.5), pal.text).size();
+                let top = a.y.min(z.y - 12.0);
+                words(pos2((a.x + z.x - g.x) / 2.0, top - g.y - 14.0), "Slides off this way");
+            }
+        }
+        // What the colors mean.
+        let own = r.plan.pieces.positive.iter().filter(|x| **x).count();
+        let colors = self.piece_colors(p, r.plan.pieces.parts.len(), r.plan.apart.iter().position(|by| *by == DVec3::ZERO).unwrap_or(0));
+        let part = |i: usize| PARTS[i % PARTS.len()];
+        let mut rows: Vec<(Color32, &str)> = Vec::new();
+        if r.plan.fit == Fit::InTwo && own == 2 {
+            let l: Vec<usize> = (0..colors.len()).filter(|&i| r.plan.pieces.positive[i]).map(|i| colors[i]).collect();
+            rows.extend([(part(l[0]), "First piece"), (part(l[1]), "Second piece")]);
+        } else {
+            rows.push((part(self.piece_colors(p, 2, 0)[1]), "Comes off"));
+        }
+        rows.push((part(p.color), "Stays"));
+        if r.plan.joints.iter().any(|j| j.problem.is_none()) {
+            rows.push((pal.key, "Key inside"));
+        }
+        rows.push((pal.accent, "Where it is cut"));
+        let b = Rect::from_min_size(rect.min + vec2(14.0, 14.0), vec2(138.0, 12.0 + rows.len() as f32 * 21.0));
+        paint.rect(b, 8.0, pal.panel.gamma_multiply(0.92), Stroke::new(1.0, pal.line), StrokeKind::Inside);
+        for (i, (col, text)) in rows.into_iter().enumerate() {
+            let at = b.min + vec2(18.0, 17.0 + i as f32 * 21.0);
+            if col == pal.accent {
+                paint.line_segment([at - vec2(6.0, 0.0), at + vec2(6.0, 0.0)], Stroke::new(3.0, col));
+            } else {
+                paint.rect_filled(Rect::from_center_size(at, vec2(12.0, 12.0)), 3.0, col);
+            }
+            paint.text(at + vec2(14.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(12.5), pal.text);
+        }
+    }
+
     pub fn brush(&self) -> f64 {
         if self.prefs.brush == BrushKind::Fill { self.prefs.fill_size } else { self.prefs.brush_size }
     }
@@ -488,7 +583,7 @@ impl App {
         let Some(h) = p.surf.pick(o, d) else { return };
         let (c, n, r) = (h.p + self.part_offset(p), p.surf.m.normal(h.tri), self.brush());
         let erase = if let Drag::Paint { erase } = self.drag { erase } else { self.erasing() };
-        let own = if erase { pal.erase } else { pal.accent };
+        let own = if erase { pal.erase } else { PARTS[self.piece_colors(p, 2, 0)[1] % PARTS.len()] };
         let round = |axis: DVec3, r: f64| -> Vec<Pos2> { ring(axis, c, r).iter().filter_map(|q| self.cam.project(rect, *q)).collect() };
         let draw = |l: Vec<Pos2>, w: f32, col: Color32| {
             paint.add(Shape::line(l.clone(), Stroke::new(w + 1.6, pal.bg.gamma_multiply(0.7))));

@@ -299,6 +299,84 @@ impl Surface {
         open.into_iter().enumerate().filter(|(i, _)| fill[*i]).map(|(_, t)| t).collect()
     }
 
+    /// The painted area with slivers too narrow to see on whichever side makes its edge shorter.
+    /// Models have them along folds, and painted or bare by accident, one leads the seam across a
+    /// face that is not painted. Those as wide as `width` stay, and so does whatever many of them
+    /// make up together. Returns `None` when nothing changes.
+    pub fn without_slivers(&self, painted: &[bool], width: f64) -> Option<Vec<bool>> {
+        const MOST: usize = 300_000;
+        let m = &self.m;
+        let long = |t: usize, k: usize| m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize]);
+        let thin = |t: usize| m.cross(t).length() < width * (0..3).map(|k| long(t, k)).fold(0.0, f64::max);
+        let seam = |t: usize| self.nb[t].iter().any(|&o| o != NONE && painted[o as usize] != painted[t]);
+        let mut line: Vec<usize> = (0..painted.len()).into_par_iter().filter(|&t| seam(t) && thin(t)).collect();
+        let mut place: HashMap<usize, usize> = line.iter().enumerate().map(|(i, &t)| (t, i)).collect();
+        let mut i = 0;
+        while i < line.len() {
+            for &o in self.nb[line[i]].iter().filter(|o| **o != NONE) {
+                let o = o as usize;
+                if !place.contains_key(&o) && thin(o) {
+                    place.insert(o, line.len());
+                    line.push(o);
+                }
+            }
+            i += 1;
+            if line.len() > MOST {
+                return None;
+            }
+        }
+        let (paint, rest) = (line.len(), line.len() + 1);
+        let mut flow = Flow::new(line.len() + 2);
+        for (i, &t) in line.iter().enumerate() {
+            for k in (0..3).filter(|&k| self.nb[t][k] != NONE) {
+                let o = self.nb[t][k] as usize;
+                match place.get(&o) {
+                    Some(&j) if i < j => flow.join(i, j, long(t, k)),
+                    Some(_) => {}
+                    None if painted[o] => flow.join(paint, i, long(t, k)),
+                    None => flow.join(i, rest, long(t, k)),
+                }
+            }
+        }
+        let side = flow.cut(paint, rest);
+        let mut out = painted.to_vec();
+        let mut left: BTreeSet<usize> = line.iter().enumerate().filter(|(i, t)| side[*i] != painted[**t]).map(|x| *x.1).collect();
+        let changed: HashSet<usize> = left.iter().copied().collect();
+        while let Some(first) = left.pop_first() {
+            let to = !painted[first];
+            let (mut spot, mut i) = (vec![first], 0);
+            // Its edges against the side it goes to.
+            let mut edges: Vec<[DVec3; 2]> = Vec::new();
+            while i < spot.len() {
+                let t = spot[i];
+                for k in (0..3).filter(|&k| self.nb[t][k] != NONE) {
+                    let o = self.nb[t][k] as usize;
+                    if painted[o] != to && left.remove(&o) {
+                        spot.push(o);
+                    } else if painted[o] == to && !changed.contains(&o) {
+                        edges.push([m.v[m.t[t][k] as usize], m.v[m.t[t][(k + 1) % 3] as usize]]);
+                    }
+                }
+                i += 1;
+            }
+            // Many side by side can be a face.
+            let near = |p: DVec3| {
+                edges.iter().any(|[a, b]| {
+                    let d = *b - *a;
+                    p.distance(*a + d * ((p - *a).dot(d) / d.length_squared().max(1e-18)).clamp(0.0, 1.0)) < width
+                })
+            };
+            let narrow = spot.par_iter().all(|&t| {
+                let [a, b, c] = m.tri(t);
+                near((a + b + c) / 3.0) && near((a + b) * 0.5) && near((b + c) * 0.5) && near((c + a) * 0.5)
+            });
+            if narrow {
+                spot.into_iter().for_each(|t| out[t] = to);
+            }
+        }
+        (out != painted).then_some(out)
+    }
+
     /// The painted area with its edge moved outward, along the surface. Large triangles at the
     /// edge are divided first; then there is a new mesh too.
     pub fn grow(&self, painted: &[bool], by: f64) -> (Option<TriMesh>, Vec<bool>) {

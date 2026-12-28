@@ -799,20 +799,28 @@ impl App {
                     let small = if p.joints.iter().any(|j| j.rail > 0.0) { "small " } else { "" };
                     let keys = format!("{good} {small}{}", if good == 1 { "key" } else { "keys" });
                     let n = p.pieces.parts.len();
-                    if let Some(t) = p.peel {
-                        let by = if self.prefs.resin { "in resin".into() } else { format!("with a {} mm nozzle", self.prefs.nozzle) };
-                        (format!("This would come off as a skin about {t:.1} mm thick, too thin to print {by}. Paint around to the other side of the part too, or take it whole."), pal.bad)
+                    if p.peel.is_some() {
+                        ("Too thin to print, with no room to go deeper here. Paint the sides too, or take the whole part.".into(), pal.bad)
                     } else if let Some(t) = p.layer {
                         let t = if t < 0.1 { "less than 0.1".into() } else { format!("{t:.1}") };
-                        (format!("This leaves a layer {t} mm thick, too thin to print {}. Move the cut a little.", if self.prefs.resin { "in resin".into() } else { format!("with a {} mm nozzle", self.prefs.nozzle) }), pal.bad)
+                        (format!("This leaves a layer {t} mm thick, too thin to print. Move the cut a little."), pal.bad)
                     } else if p.fit == Fit::Stuck {
-                        (format!("Not cut yet. The {n} parts hook into each other and won't slide apart. Paint a smaller area, or cut it off in several parts."), pal.bad)
+                        ("In one piece this gets stuck at the red marks. Leave those spots unpainted, or cut it in two.".into(), pal.bad)
                     } else if let Some(w) = p.joints.iter().find_map(|j| j.problem) {
                         (format!("{bad} {} won't be made: {}.", if bad == 1 { "key" } else { "keys" }, w.to_lowercase()), pal.bad)
+                    } else if let Some(d) = p.sunk {
+                        let gaps = match p.filled {
+                            0 => "",
+                            1 => "The spot you missed comes along. ",
+                            _ => "Spots you missed come along. ",
+                        };
+                        (format!("{gaps}Goes {d:.1} mm into the model, so it is solid. {n} parts{}.", if good > 0 { format!(", with {keys}") } else { String::new() }), pal.good)
+                    } else if p.filled > 0 {
+                        (format!("{} along. Press Cut to make {n} parts, with {keys}.", if p.filled == 1 { "One missed spot comes".into() } else { format!("{} missed spots come", p.filled) }), pal.good)
                     } else if p.fit == Fit::InTwo {
-                        (format!("In one piece this would get stuck, so it comes off in two that slide on, with {keys}. {n} parts in all."), pal.good)
+                        (format!("Two pieces, each off along its arrow, with {keys}. {n} parts in all."), pal.good)
                     } else if p.fit == Fit::BitStays {
-                        (format!("A small bit of the paint stays on the model, or the part would get stuck. {n} parts, {keys}."), pal.good)
+                        (format!("One piece, off along the arrow, with {keys}. A small bit stays on the model so it won't get stuck."), pal.good)
                     } else if faces == 0 {
                         (format!("Not cut yet. The {n} parts are separate blocks that only touch, so they get no key."), pal.muted)
                     } else if p.settings.kind == Kind::None || self.keys_by_hand && good == 0 {
@@ -865,8 +873,22 @@ impl App {
                 if primary(ui, icon::PLUS, "Bigger part", true).clicked() {
                     self.resize_part(true);
                 }
-            } else if self.tool != Tool::Part && primary(ui, icon::HAND_POINTING, "Take the whole part instead", true).clicked() {
-                self.whole_part_instead();
+            } else {
+                self.whole_part_button(ui, true);
+            }
+        } else if self.paint_shown() && matches!(&self.ready, Some(Ok(r)) if r.plan.sunk.is_some()) {
+            // It can be cut like this, but may not be what was meant.
+            self.whole_part_button(ui, false);
+        } else if let Some(two) = self.paint.as_ref().map(|p| p.two).filter(|_| self.paint_shown()) {
+            let fit = self.ready.iter().flatten().map(|r| r.plan.fit).next();
+            let offered = !two && matches!(fit, Some(Fit::Stuck | Fit::BitStays)) || two && fit.is_some();
+            let (sign, what) = if two { (icon::ARROW_U_UP_LEFT, "Keep it in one piece") } else { (icon::SQUARE_SPLIT_HORIZONTAL, "Cut it in two pieces instead") };
+            let b = Button::new(format!("{sign}  {what}")).corner_radius(9);
+            if offered && ui.add_sized(vec2(ui.available_width(), 34.0), b).clicked() {
+                if let Some(p) = &mut self.paint {
+                    p.two = !two;
+                }
+                self.preview();
             }
         }
         ui.horizontal(|ui| {
@@ -878,6 +900,21 @@ impl App {
                 self.cut();
             }
         });
+    }
+
+    /// Takes the part the paint is on. Pointing at it shows that part first.
+    fn whole_part_button(&mut self, ui: &mut Ui, only: bool) {
+        if self.tool == Tool::Part {
+            return;
+        }
+        let what = "Take the whole part instead";
+        let b = if only { primary(ui, icon::HAND_POINTING, what, true) } else { ui.add_sized(vec2(ui.available_width(), 34.0), Button::new(format!("{}  {what}", icon::HAND_POINTING)).corner_radius(9)) };
+        let b = b.on_hover_text(if self.finding_parts() { "Finding the parts of this model…" } else { "The model shows what this takes while you point here." });
+        self.natural.asked = b.hovered();
+        if b.clicked() {
+            self.natural.asked = false;
+            self.whole_part_instead();
+        }
     }
 
     // ---- Over the 3D view

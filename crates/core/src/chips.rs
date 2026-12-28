@@ -488,7 +488,8 @@ struct Block {
 impl Block {
     /// The blocks to take a chip off with. Each may hardly take anything sturdy along. Where one
     /// round all of it would, as along an edge that runs out thin round a bend, only the tips that
-    /// stick out furthest go. An even edge stays: cutting that up would leave a ragged one.
+    /// stick out furthest go. An even edge stays, and so does one that sticks out little and can't
+    /// be taken off whole: cutting that up would leave a ragged one.
     fn all(g: &Grid, f: &Found, inside: &[bool], thin: &[u32], limit: u32) -> Vec<Block> {
         /// Sturdy cells that may go along, for each one of the chip.
         const MORE: f64 = 0.35;
@@ -496,6 +497,9 @@ impl Block {
         const LEAST: usize = 40;
         /// How many cells wider a block is than the chip.
         const WIDER: [f64; 3] = [1.5, 2.2, 3.0];
+        /// How far a thin edge may stick out and still stay, against where a chip begins.
+        const EVEN: f64 = 2.5;
+        let even = f.out as f64 <= limit as f64 * EVEN;
         let mut out = Vec::new();
         let mut todo = vec![(f.cells.clone(), limit, 0)];
         while let Some((cells, limit, halves)) = todo.pop() {
@@ -511,6 +515,10 @@ impl Block {
                 .unwrap();
             if own * 2 > cells.len() && also as f64 <= own as f64 * MORE + 12.0 {
                 out.push(block);
+                continue;
+            }
+            // It hardly sticks out and lies along the edge, so it is better left whole.
+            if even {
                 continue;
             }
             // Halves of a bent one can be plain.

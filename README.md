@@ -53,7 +53,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Outline:** click points around an area. The line can follow creases and folds, points close to one snap to it, a dot shows where the next one lands, and around something that stands on a flat face the cut comes out flat and flush.
 - **Printer:** pick your printer or type its size, and get the fewest cuts that fit. Tiny tips stay on their neighbor where there is room.
 - **Made of many blocks? No problem:** a cut goes through every overlapping piece at that spot, and the rest stays with what it is attached to.
-- **No peeled-off skins:** when only the surface is painted, Keymaster says so and offers the whole part instead.
+- **Paint a surface, get a solid part:** when only the front of something is painted, Keymaster lets the part into the model, so it is thick enough to print, lifts straight out and gets a key where there is room. Small spots you missed come along. **Take the whole part instead** shows on the model what it would take.
 - **Put parts back together:** choose the parts that belong together and press **Combine into one**. The cut and its keys close again.
 - **Wireframe:** see the triangles over the model, together with any tool.
 - **See it first:** the parts, seams and keys show before you cut, and **Together / Apart** moves the parts away from each other. The model stays where it is while you cut, and what comes off stands clear of it. Nothing is cut until you press **Cut**.

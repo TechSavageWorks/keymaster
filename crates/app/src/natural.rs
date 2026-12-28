@@ -51,6 +51,8 @@ pub struct Parts {
     pub choice: Option<(Vec<usize>, usize)>,
     /// Part under the pointer.
     pub hover: Option<usize>,
+    /// The pointer is on the button that takes the whole part instead of the paint.
+    pub asked: bool,
     /// Surface and part tinted on the graphics card, and whether what is picked already shows on
     /// that surface, which then keeps its color.
     tint: Option<(usize, usize, bool)>,
@@ -69,7 +71,7 @@ impl App {
 
     /// Looks for the parts of the chosen model, unless that is done or under way.
     pub fn find_parts(&mut self) {
-        if self.tool != Tool::Part || !self.prefs.whole || self.natural.seeking.is_some() {
+        if !self.natural.asked && (self.tool != Tool::Part || !self.prefs.whole) || self.natural.seeking.is_some() {
             return;
         }
         let Some(p) = self.current().filter(|p| !p.pin) else { return };
@@ -219,6 +221,11 @@ impl App {
     pub fn point_at_part(&mut self, rect: Rect, idle: bool) {
         self.find_parts();
         let on = || {
+            if self.natural.asked {
+                let (s, (at, n, t)) = (&self.current()?.surf, self.painted_spot()?);
+                let (l, first) = self.found()?.picks.at(s, at, n, t)?;
+                return Some(l[first]);
+            }
             let p = self.hover.filter(|_| idle && self.tool == Tool::Part && self.prefs.whole && self.also.is_empty())?;
             let (o, d) = match self.split_ray(rect, p) {
                 Some(r) => r,
@@ -231,6 +238,8 @@ impl App {
         };
         self.natural.hover = on();
         self.show_tint(self.natural.hover);
+        // The button says so again while the pointer stays on it.
+        self.natural.asked = false;
     }
 
     /// Whether the part under the pointer is the one being cut off already.
@@ -319,18 +328,23 @@ impl App {
 
     /// Swaps a painted patch for the whole part it is on.
     pub fn whole_part_instead(&mut self) {
-        let Some(p) = self.paint.as_ref() else { return };
+        let Some((at, n, _)) = self.painted_spot() else { return };
+        self.prefs.whole = true;
+        self.use_tool(Tool::Part);
+        self.take_part(at + n * 1e-3, -n);
+    }
+
+    /// The painted triangle nearest to the middle of the paint, with its middle and direction.
+    fn painted_spot(&self) -> Option<(DVec3, DVec3, usize)> {
+        let p = self.paint.as_ref()?;
         let m = &p.surf.m;
         let on: Vec<usize> = (0..m.t.len()).filter(|&t| p.mask[t]).collect();
         let area = |t: usize| m.cross(t).length();
         let mid = |t: usize| m.tri(t).iter().sum::<DVec3>() / 3.0;
         let all: f64 = on.iter().map(|&t| area(t)).sum();
         let c = on.iter().map(|&t| mid(t) * area(t)).sum::<DVec3>() / all.max(1e-12);
-        let Some(t) = on.into_iter().min_by(|&a, &b| mid(a).distance(c).total_cmp(&mid(b).distance(c))) else { return };
-        let (at, n) = (mid(t), m.normal(t));
-        self.prefs.whole = true;
-        self.use_tool(Tool::Part);
-        self.take_part(at + n * 1e-3, -n);
+        let t = on.into_iter().min_by(|&a, &b| mid(a).distance(c).total_cmp(&mid(b).distance(c)))?;
+        Some((mid(t), m.normal(t), t))
     }
 }
 

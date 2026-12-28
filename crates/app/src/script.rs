@@ -156,6 +156,12 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             a.prefs.sturdy = n(1) > 0.0;
             a.preview();
         }
+        "two" => {
+            if let Some(p) = &mut a.paint {
+                p.two = n(1) > 0.0;
+            }
+            a.preview();
+        }
         "slide" => {
             a.prefs.slide = n(1) > 0.0;
             a.preview();
