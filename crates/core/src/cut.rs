@@ -129,33 +129,44 @@ fn settle(f: &[f64], scale: f64) -> Vec<f64> {
 pub fn cut_but_tips(
     s: &Surface, o: DVec3, n: DVec3, volume: f64, reach: f64,
 ) -> Result<Option<Pieces>, CutError> {
+    Ok(but_tips(s, o, n, volume, reach)?.map(|p| p.0))
+}
+
+/// The same, with the lines that are cut: those of the tips are not among them.
+pub fn but_tips(s: &Surface, o: DVec3, n: DVec3, volume: f64, reach: f64) -> Result<Option<(Pieces, Vec<Ring>)>, CutError> {
     let (m, nb) = (&s.m, &s.nb);
     let field = plane_field(m, o, n);
-    let whole = cut_shells(m, nb, s.shells(), &field, None, true, Reach::Everywhere)?;
-    let all = rings(m, nb, &field);
-    let mut keep: Vec<bool> = vec![true; all.len()];
-    for (i, p) in whole.parts.iter().enumerate() {
-        let far = p.v.iter().map(|v| (*v - o).dot(n).abs()).fold(0.0, f64::max);
-        let mut on = whole.faces.iter().filter(|f| f.a == i || f.b == i);
-        let (Some(f), None) = (on.next(), on.next()) else { continue };
-        if p.volume() >= volume || far > reach || f.outline.len() != 1 {
-            continue;
+    let mut whole = cut_shells(m, nb, s.shells(), &field, None, true, Reach::Everywhere)?;
+    let mut all = rings(m, nb, &field);
+    // A tip that comes off leaves another piece with one face less, which may be a tip then.
+    for _ in 0..4 {
+        let mut keep: Vec<bool> = vec![true; all.len()];
+        for (i, p) in whole.parts.iter().enumerate() {
+            let far = p.v.iter().map(|v| (*v - o).dot(n).abs()).fold(0.0, f64::max);
+            let mut on = whole.faces.iter().filter(|f| f.a == i || f.b == i);
+            let (Some(f), None) = (on.next(), on.next()) else { continue };
+            if p.volume() >= volume || far > reach || f.outline.len() != 1 {
+                continue;
+            }
+            let at = f.frame.at(f.outline[0][0], 0.0);
+            let near = |r: &Ring| r.p.iter().map(|q| q.distance_squared(at)).fold(f64::INFINITY, f64::min);
+            if let Some(r) = (0..all.len()).min_by(|&a, &b| near(&all[a]).total_cmp(&near(&all[b]))) {
+                keep[r] = false;
+            }
         }
-        let at = f.frame.at(f.outline[0][0], 0.0);
-        let near = |r: &Ring| r.p.iter().map(|q| q.distance_squared(at)).fold(f64::INFINITY, f64::min);
-        if let Some(r) = (0..all.len()).min_by(|&a, &b| near(&all[a]).total_cmp(&near(&all[b]))) {
-            keep[r] = false;
+        if keep.iter().all(|k| *k) {
+            return Ok(Some((whole, all)));
         }
+        let chosen: Vec<usize> = (0..all.len()).filter(|&i| keep[i]).collect();
+        if chosen.is_empty() {
+            return Ok(None);
+        }
+        // Where what is left doesn't separate anything, the plain cut stands.
+        let Ok(fewer) = cut_shells(m, nb, s.shells(), &field, Some(&chosen), true, Reach::Everywhere) else { return Ok(Some((whole, all))) };
+        whole = fewer;
+        all = chosen.into_iter().map(|i| all[i].clone()).collect();
     }
-    if keep.iter().all(|k| *k) {
-        return Ok(Some(whole));
-    }
-    let chosen: Vec<usize> = (0..all.len()).filter(|&i| keep[i]).collect();
-    if chosen.is_empty() {
-        return Ok(None);
-    }
-    // Where what is left doesn't separate anything, the plain cut stands.
-    Ok(Some(cut_shells(m, nb, s.shells(), &field, Some(&chosen), true, Reach::Everywhere).unwrap_or(whole)))
+    Ok(Some((whole, all)))
 }
 
 /// Cuts along the edge of a painted area. Crumbs the paint leaves or misses at one short ring

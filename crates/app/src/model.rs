@@ -133,6 +133,8 @@ pub enum Spec {
 
 const PATCH: &str = "Only a flat patch is painted. Paint the sides too, or take the whole part.";
 
+const TIP: &str = "This cut only takes off a tip too small to print. Move it further into the part.";
+
 /// A checked cut, waiting for the person to press Cut.
 pub struct Plan {
     pub surf: Arc<Surface>,
@@ -426,7 +428,16 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
         })
     };
     let done = match spec {
-        Spec::Plane { o, n, only } => run(cut::plane_field(&s.m, *o, *n), (!only.is_empty()).then(|| (*o, *n, only.clone())), true),
+        // A flat cut all the way through leaves tips too small to print on their neighbor.
+        Spec::Plane { o, n, only } if only.is_empty() => {
+            let reach = (k.thinnest * 3.0).max(1.5);
+            match cut::but_tips(s, *o, *n, 8.0 * reach.powi(3), reach) {
+                Ok(Some((p, rings))) => Ok((p, rings, cut::plane_field(&s.m, *o, *n))),
+                Ok(None) => return Err(TIP.into()),
+                Err(e) => Err(e),
+            }
+        }
+        Spec::Plane { o, n, only } => run(cut::plane_field(&s.m, *o, *n), Some((*o, *n, only.clone())), true),
         Spec::Painted { mask, smooth, flat, shift } => {
             let f = s.seam_moved(mask, *smooth, *shift);
             let rings = cut::rings(&s.m, &s.nb, &f);
@@ -468,7 +479,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
     let total: f64 = s.m.volume();
     let sunk = if sink { Some(sunk(&mut pieces, s, k).ok_or(PATCH)?) } else { None };
     if pieces.parts.iter().any(|p| p.volume() < total * 1e-7) {
-        return Err(PATCH.into());
+        return Err(if matches!(spec, Spec::Plane { .. }) { TIP } else { PATCH }.into());
     }
     let peel = if let Spec::Painted { .. } = spec { peeled(&pieces, k.thinnest) } else { None };
     let mut fit = fit.get();
@@ -995,6 +1006,30 @@ mod tests {
         let again = cut(owner, if z > 40.0 { 20.0 } else { 60.0 });
         assert!(again.iter().map(|p| p.keys.len()).sum::<usize>() > n, "old and new keys are all kept");
         assert!(again.iter().all(|p| p.mesh().health().closed() && p.mesh().volume() > 0.0));
+    }
+
+    /// A flat cut that also clips the tip of something leaves that tip where it is, and one that
+    /// takes nothing but a tip says so in words that fit a flat cut.
+    #[test]
+    fn a_flat_cut_leaves_tips_on_their_neighbor() {
+        let block = box_mesh(DVec3::ZERO, DVec3::splat(40.0));
+        let v = |x: f64, y: f64, z: f64| DVec3::new(x, y, z);
+        // An arm that comes out of the upper half and droops to just below the cut.
+        let arm = crate::review::tube(&[(v(38.0, 20.0, 30.0), 1.5), (v(48.0, 20.0, 30.0), 1.5), (v(50.0, 20.0, 24.0), 1.2), (v(50.0, 20.0, 19.4), 0.4)], 12);
+        let spike = crate::review::tube(&[(v(20.0, 20.0, 38.0), 2.0), (v(20.0, 20.0, 46.0), 0.3)], 12);
+        let mut all = block;
+        all.append(&arm);
+        all.append(&spike);
+        let s = Arc::new(Surface::new(solid::unite(&all).unwrap()));
+        let k = Settings::default();
+        let p = plan(&s, &Spec::Plane { o: v(0.0, 0.0, 20.0), n: DVec3::Z, only: vec![] }, &k).unwrap();
+        assert_eq!(p.pieces.parts.len(), 2, "the tip of the arm is no part of its own");
+        assert_eq!(p.rings.len(), 1, "and no line is shown round it");
+        assert!(p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 1000.0));
+        let total: f64 = p.pieces.parts.iter().map(|m| m.volume()).sum();
+        assert!((total - s.m.volume()).abs() < 1e-6 * total);
+        let e = plan(&s, &Spec::Plane { o: v(0.0, 0.0, 45.6), n: DVec3::Z, only: vec![] }, &k).err().expect("only a tip");
+        assert_eq!(e, TIP);
     }
 
     /// Painting one side of a block gives a part, as long as that part is thick enough to print.

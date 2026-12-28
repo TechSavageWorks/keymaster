@@ -108,7 +108,85 @@ pub fn fill(loops: &[Vec<DVec3>], f: &Frame, membrane: bool) -> Filled {
             }
         }
     }
-    fan(loops)
+    untangled(loops, &flat).unwrap_or_else(|| fan(loops))
+}
+
+/// Two sides of a closed line that cross, by their first corners, the earlier one first.
+fn crossing(l: &[u32], at: &[DVec2]) -> Option<(usize, usize)> {
+    let n = l.len();
+    let p = |i: usize| at[l[i % n] as usize];
+    let side = |a: DVec2, b: DVec2, c: DVec2| (b - a).perp_dot(c - a);
+    (0..n).into_par_iter().find_map_first(|i| {
+        let (a, b) = (p(i), p(i + 1));
+        (i + 2..n).filter(|&j| (j + 1) % n != i).find(|&j| {
+            let (c, d) = (p(j), p(j + 1));
+            side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
+        }).map(|j| (i, j))
+    })
+}
+
+/// The face for an outline that crosses itself, as the cross section of blocks does that run into
+/// each other without being joined. It is taken apart where it crosses, each loop is filled by
+/// itself, and two slivers at each crossing join them into one face again. So where the blocks
+/// overlap there are two layers, as there are two blocks. `None` where that doesn't close it.
+fn untangled(loops: &[Vec<DVec3>], flat: &[Vec<DVec2>]) -> Option<Filled> {
+    let outline = &flat[0];
+    let mut t: Vec<[u32; 3]> = Vec::new();
+    let mut todo: Vec<Vec<u32>> = vec![(0..outline.len() as u32).collect()];
+    let mut plain = Vec::new();
+    while let Some(l) = todo.pop() {
+        if l.len() < 3 {
+            continue;
+        }
+        if plain.len() + todo.len() > 400 {
+            return None;
+        }
+        let Some((i, j)) = crossing(&l, outline) else {
+            plain.push(l);
+            continue;
+        };
+        t.push([l[i], l[i + 1], l[j]]);
+        t.push([l[i], l[j], l[(j + 1) % l.len()]]);
+        todo.push(l[i + 1..=j].to_vec());
+        todo.push(l[j + 1..].iter().chain(&l[..=i]).copied().collect());
+    }
+    if t.is_empty() {
+        return None;
+    }
+    // Holes go with the loop they lie in.
+    let mut starts = vec![0u32];
+    flat.iter().for_each(|l| starts.push(starts.last().unwrap() + l.len() as u32));
+    let mut holes: Vec<Vec<usize>> = vec![Vec::new(); plain.len()];
+    let shape = |l: &[u32]| -> Vec<DVec2> { l.iter().map(|k| outline[*k as usize]).collect() };
+    for h in 1..flat.len() {
+        let own = (0..plain.len()).filter(|&k| inside(flat[h][0], &shape(&plain[k]))).min_by(|&a, &b| signed_area(&shape(&plain[a])).abs().total_cmp(&signed_area(&shape(&plain[b])).abs()))?;
+        holes[own].push(h);
+    }
+    let mut rough = false;
+    for (l, holes) in plain.iter().zip(&holes) {
+        let mut ids = l.clone();
+        let turned = signed_area(&shape(l)) < 0.0;
+        if turned {
+            // A loop the other way round, as half of a figure eight, faces the other way.
+            if !holes.is_empty() {
+                return None;
+            }
+            ids.reverse();
+            // A kink is nothing to speak of.
+            rough |= signed_area(&shape(l)).abs() > signed_area(outline).abs() * 0.02;
+        }
+        let mut parts = vec![shape(&ids)];
+        for &h in holes {
+            parts.push(flat[h].clone());
+            ids.extend(starts[h]..starts[h + 1]);
+        }
+        let found = (0..3).find_map(|attempt| span(&parts, &[], &[], attempt as f64 * 1e-7))?;
+        t.extend(found.into_iter().map(|x| {
+            let x = x.map(|k| ids[k as usize]);
+            if turned { [x[0], x[2], x[1]] } else { x }
+        }));
+    }
+    seals(loops, &t).then_some(Filled { t, extra: Vec::new(), rough })
 }
 
 /// How steeply a plain face leaves the seam where that lies off its plane, and the share of the face
