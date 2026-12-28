@@ -1,7 +1,7 @@
 //! Top bar, parts list, tool settings, messages and dialogs.
 
 use crate::app::{App, BrushKind, Dialog, Tool, KINDS, SHAPES};
-use crate::model::Format;
+use crate::model::{Fit, Format};
 use crate::theme::{self, bold, heading, hint, icon_button, number, primary, row, segmented, slider, PARTS};
 use crate::update;
 use eframe::egui::*;
@@ -620,10 +620,16 @@ impl App {
             });
         }
         if !self.prefs.flat {
-            again |= ui
-                .checkbox(&mut self.prefs.sturdy, "Sturdy edges")
-                .on_hover_text("Where an edge would come out thin or leaning, the part gets a small wall and drops into a matching recess, the same depth all round")
-                .changed();
+            ui.horizontal(|ui| {
+                again |= ui
+                    .checkbox(&mut self.prefs.sturdy, "Sturdy edges")
+                    .on_hover_text("Where an edge would come out thin or leaning, the part gets a small wall and drops into a matching recess, the same depth all round")
+                    .changed();
+                again |= ui
+                    .checkbox(&mut self.prefs.slide, "Slides on and off")
+                    .on_hover_text("Shapes the cut so the part can be pulled straight off and pushed back on, with its keys pointing the same way. A part that would get stuck in one piece comes off in two")
+                    .changed();
+            });
         }
         if again && painted {
             self.preview();
@@ -797,8 +803,14 @@ impl App {
                     } else if let Some(t) = p.layer {
                         let t = if t < 0.1 { "less than 0.1".into() } else { format!("{t:.1}") };
                         (format!("This leaves a layer {t} mm thick, too thin to print {}. Move the cut a little.", if self.prefs.resin { "in resin".into() } else { format!("with a {} mm nozzle", self.prefs.nozzle) }), pal.bad)
+                    } else if p.fit == Fit::Stuck {
+                        (format!("Not cut yet. The {n} parts hook into each other and won't slide apart. Paint a smaller area, or cut it off in several parts."), pal.bad)
                     } else if let Some(w) = p.joints.iter().find_map(|j| j.problem) {
                         (format!("{bad} {} won't be made: {}.", if bad == 1 { "key" } else { "keys" }, w.to_lowercase()), pal.bad)
+                    } else if p.fit == Fit::InTwo {
+                        (format!("In one piece this would get stuck, so it comes off in two that slide on, with {keys}. {n} parts in all."), pal.good)
+                    } else if p.fit == Fit::BitStays {
+                        (format!("A small bit of the paint stays on the model, or the part would get stuck. {n} parts, {keys}."), pal.good)
                     } else if faces == 0 {
                         (format!("Not cut yet. The {n} parts are separate blocks that only touch, so they get no key."), pal.muted)
                     } else if p.settings.kind == Kind::None || self.keys_by_hand && good == 0 {

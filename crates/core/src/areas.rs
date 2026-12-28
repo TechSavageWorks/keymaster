@@ -258,6 +258,12 @@ impl Areas {
         out
     }
 
+    /// Where patches meet: how long that is, how far the surface folds inward there and how far it
+    /// bends either way, on average.
+    pub(crate) fn seams(&self) -> impl Iterator<Item = (u32, u32, [f64; 3])> + '_ {
+        self.borders.iter().map(|(a, b, e)| (*a, *b, [e.long / 2.0, e.fold / e.long.max(1e-12), e.bend / e.long.max(1e-12)]))
+    }
+
     /// The patches next to every patch.
     pub fn beside_each(&self) -> Vec<Vec<u32>> {
         let mut out = vec![Vec::new(); self.count as usize];

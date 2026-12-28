@@ -9,6 +9,7 @@ use keymaster_core::parts::{join_places, Place};
 use keymaster_core::recess::{recess, Recess};
 use keymaster_core::repair;
 use keymaster_core::seat::seat;
+use keymaster_core::slide;
 use keymaster_core::select::Surface;
 use keymaster_core::solid::Seam;
 use keymaster_core::{io, solid};
@@ -144,10 +145,23 @@ pub struct Plan {
     pub layer: Option<f64>,
     /// Only the largest painted area is cut off. The others are just patches.
     pub stray: bool,
+    /// How the parts come apart.
+    pub fit: Fit,
     /// Where the cut doesn't run along the edge of the paint itself.
     pub edge: Edge,
     /// How far each piece moves away from where the part stands, to be clear of everything else.
     pub apart: Vec<DVec3>,
+}
+
+/// Whether the parts of a cut can be slid apart, and what it took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    Slides,
+    /// The painted part comes off in two, as it would get stuck in one.
+    InTwo,
+    /// A small bit of the paint stays on the body, or it would hook behind something.
+    BitStays,
+    Stuck,
 }
 
 impl Plan {
@@ -274,10 +288,30 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<(Plan, Vec<f64
     };
     // A patch hardly deeper than its paint stays with its surroundings, which the person should know.
     let stray = std::cell::Cell::new(false);
+    let fit = std::cell::Cell::new(Fit::Slides);
     let along = |f: Vec<f64>| {
         cut::cut_painted(s, &f).map(|(p, r)| {
             stray.set(seams(&cut::rings(&s.m, &s.nb, &f)).len() > seams(&r).len());
-            (p, r, f)
+            let Spec::Painted { mask, smooth, shift, .. } = spec else { return (p, r, f) };
+            if !k.slide || peeled(&p).is_some() {
+                return (p, r, f);
+            }
+            let c = slide::loosened(s, &f, p, r);
+            if c.stuck.is_empty() {
+                return (c.pieces, c.rings, f);
+            }
+            let seam = slide::Seam { rounds: *smooth, shift: *shift };
+            match slide::divided(s, mask, &c, seam) {
+                Some(d) => {
+                    fit.set(if d.less.is_some() { Fit::BitStays } else { Fit::InTwo });
+                    let f = d.less.map_or(f, |mask| s.seam_moved(&mask, *smooth, *shift));
+                    (d.pieces, d.rings, f)
+                }
+                None => {
+                    fit.set(Fit::Stuck);
+                    (c.pieces, c.rings, f)
+                }
+            }
         })
     };
     let done = match spec {
@@ -324,27 +358,52 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<(Plan, Vec<f64
     if pieces.parts.iter().any(|p| p.volume() < total * 1e-7) {
         return Err(PATCH.into());
     }
-    // A wing painted all over is thin too, but it comes off at a small face.
-    let area = |m: &TriMesh| (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum::<f64>();
-    let cut: f64 = pieces.faces.iter().map(|f| area(&f.skin)).sum();
-    let peel = match spec {
-        Spec::Painted { .. } => pieces.parts.iter().filter(|m| cut > area(m) * 0.33).filter_map(skin).reduce(f64::min),
-        _ => None,
-    };
+    let peel = if let Spec::Painted { .. } = spec { peeled(&pieces) } else { None };
+    let mut fit = fit.get();
     let layer = keymaster_core::thin::layer(&s.m, &s.tree, &pieces.faces, k.thinnest);
     if peel.is_none() {
         seat(&mut pieces);
+        if k.slide && matches!(spec, Spec::Painted { .. }) {
+            slide::aligned(&mut pieces);
+        }
         if k.recess > 0.0 {
             // Small models get a shallower one.
             let depth = k.recess.min(s.m.bounds().size().max_element() * 0.02);
+            let was = (k.slide && fit != Fit::Stuck).then(|| pieces.clone());
             recess(&mut pieces, &s.m, &s.tree, &Recess { depth, gap: k.gap, wall: k.wall });
+            // A wall must not hold the part it is there for.
+            if let Some(was) = was.filter(|_| pieces.faces.iter().any(|f| f.fill.is_some()) && !slides(&pieces)) {
+                if slides(&was) {
+                    pieces = was;
+                }
+            }
+        }
+        if k.slide && matches!(spec, Spec::Painted { .. }) && matches!(fit, Fit::Slides | Fit::Stuck) {
+            fit = if slides(&pieces) { Fit::Slides } else { Fit::Stuck };
         }
     }
     // Nobody wants keys on a skin.
     let joints = if peel.is_some() { vec![] } else { joints::place(&s.m, &s.tree, &pieces.faces, k) };
-    let crossed = rings.iter().flat_map(|r| r.crossed()).collect();
+    // The parts may have been cut on surfaces of their own, so the lines are looked up on this one.
+    let crossed = match fit {
+        Fit::InTwo | Fit::BitStays => cut::rings(&s.m, &s.nb, &field).iter().flat_map(|r| r.crossed()).collect(),
+        _ => rings.iter().flat_map(|r| r.crossed()).collect(),
+    };
     let rings = rings.into_iter().map(|r| r.p).collect();
-    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, layer, stray: stray.get(), edge: vec![], apart: vec![] }, field, crossed))
+    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, layer, stray: stray.get(), fit, edge: vec![], apart: vec![] }, field, crossed))
+}
+
+/// Whether all parts of a cut come off each other.
+fn slides(p: &Pieces) -> bool {
+    slide::ways(p).iter().all(|w| w.2.free())
+}
+
+/// Average thickness of a painted piece that is only the surface peeled off. A wing painted all over
+/// is thin too, but it comes off at a small face.
+fn peeled(p: &Pieces) -> Option<f64> {
+    let area = |m: &TriMesh| (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum::<f64>();
+    let cut: f64 = p.faces.iter().map(|f| area(&f.skin)).sum();
+    p.parts.iter().filter(|m| cut > area(m) * 0.33).filter_map(skin).reduce(f64::min)
 }
 
 /// The seams among the lines round a painted area. Crumbs where the brush just missed a triangle
@@ -355,11 +414,13 @@ fn seams(rings: &[cut::Ring]) -> Vec<usize> {
 }
 
 /// How thick a piece is when it is only a skin peeled off the surface, not something with a
-/// body of its own.
+/// body of its own. A large plate can be thin next to its size and still be a part.
 fn skin(m: &TriMesh) -> Option<f64> {
+    /// Whatever is thicker than this, in millimeters, is a part.
+    const PLATE: f64 = 2.0;
     let area: f64 = (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum();
     let thick = 2.0 * m.volume() / area.max(1e-12);
-    (thick < (area / 2.0).sqrt() * 0.09).then_some(thick)
+    (thick < ((area / 2.0).sqrt() * 0.09).min(PLATE)).then_some(thick)
 }
 
 /// Turns finished meshes into parts named after the one they came from.
@@ -421,12 +482,14 @@ fn dowels(from: &Part, pins: Vec<TriMesh>, parts: &[Part], beside: &Beside) -> V
     out
 }
 
-/// Which way a planned piece comes off.
+/// Which way a planned piece comes off: straight off the largest piece it meets.
 fn way_out(p: &Pieces, i: usize) -> DVec3 {
-    p.faces
-        .iter()
-        .map(|f| if f.a == i { -f.frame.n } else if f.b == i { f.frame.n } else { DVec3::ZERO })
-        .sum()
+    let other = |f: &cut::CutFace| if f.a == i { f.b } else { f.a };
+    let area = |f: &cut::CutFace| (0..f.skin.t.len()).map(|t| f.skin.cross(t).length()).sum::<f64>();
+    let faces: Vec<&cut::CutFace> = p.faces.iter().filter(|f| f.a != f.b && (f.a == i || f.b == i)).collect();
+    let Some(from) = faces.iter().map(|f| other(f)).max_by(|a, b| p.parts[*a].volume().total_cmp(&p.parts[*b].volume())) else { return DVec3::ZERO };
+    let most = faces.into_iter().filter(|f| other(f) == from).max_by(|f, g| area(f).total_cmp(&area(g)));
+    most.map_or(DVec3::ZERO, |f| if f.a == i { -f.frame.n } else { f.frame.n })
 }
 
 /// Cuts along several planes in turn, with keys on every face. Tiny tips stay on their
@@ -446,7 +509,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings, 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings: vec![], peel: None, layer: None, stray: false, edge: vec![], apart: vec![] };
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings: vec![], peel: None, layer: None, stray: false, fit: Fit::Slides, edge: vec![], apart: vec![] };
                     let (got, w) = finish(&p, &pl, &Beside::default());
                     warnings.extend(w);
                     next.extend(got);
