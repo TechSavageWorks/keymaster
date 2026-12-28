@@ -46,8 +46,47 @@ fn from_kernel(m: &Manifold) -> TriMesh {
     out
 }
 
+/// From this many loose shells on, only those a tool reaches go to the kernel.
+const MANY: usize = 48;
+
+/// A solid of many loose shells as the ones that reach into the tools' boxes and the rest. The
+/// kernel takes all memory there is when a sculpt of thousands of shells goes in whole, and what a
+/// tool doesn't reach comes out as it went in anyway. `None` where there are few.
+fn reached(base: &TriMesh, tools: &[&TriMesh]) -> Option<(TriMesh, TriMesh)> {
+    let (of, n) = base.shells(&base.neighbors());
+    if n < MANY {
+        return None;
+    }
+    let mut size = vec![Aabb::EMPTY; n];
+    for (t, s) in of.iter().enumerate() {
+        base.tri(t).into_iter().for_each(|p| size[*s as usize].add(p));
+    }
+    let boxes: Vec<Aabb> = tools.iter().map(|t| t.bounds().grown(1e-3)).collect();
+    let hit: Vec<bool> = size.iter().map(|b| boxes.iter().any(|t| t.overlaps(b))).collect();
+    let part = |want: bool| base.subset((0..base.t.len()).filter(|t| hit[of[*t] as usize] == want));
+    Some((part(true), part(false)))
+}
+
 /// `base` plus every solid in `add`, minus every solid in `cut`.
 pub fn combine(base: &TriMesh, add: &[TriMesh], cut: &[TriMesh]) -> Result<TriMesh, String> {
+    if add.is_empty() && cut.is_empty() {
+        return Ok(base.clone());
+    }
+    let tools: Vec<&TriMesh> = add.iter().chain(cut).collect();
+    if let Some((near, rest)) = reached(base, &tools) {
+        let mut out = match (near.t.is_empty(), add.is_empty()) {
+            (false, _) => combine_all(&near, add, cut)?,
+            // Nothing there to cut from, and what is added stands by itself.
+            (true, false) => combine_all(&add[0], &add[1..], cut)?,
+            (true, true) => TriMesh::default(),
+        };
+        out.append(&rest);
+        return Ok(out);
+    }
+    combine_all(base, add, cut)
+}
+
+fn combine_all(base: &TriMesh, add: &[TriMesh], cut: &[TriMesh]) -> Result<TriMesh, String> {
     if add.is_empty() && cut.is_empty() {
         return Ok(base.clone());
     }
@@ -68,6 +107,13 @@ pub fn combine(base: &TriMesh, add: &[TriMesh], cut: &[TriMesh]) -> Result<TriMe
 
 /// What two solids have in common.
 pub fn common(a: &TriMesh, b: &TriMesh) -> Result<TriMesh, String> {
+    if let Some((near, _)) = reached(b, &[a]) {
+        return if near.t.is_empty() { Err("Nothing in common.".into()) } else { common_all(a, &near) };
+    }
+    common_all(a, b)
+}
+
+fn common_all(a: &TriMesh, b: &TriMesh) -> Result<TriMesh, String> {
     let m = to_kernel(a)?.boolean_with_engine(&to_kernel(b)?, OpType::Intersect, BooleanEngine::Auto);
     match m.status() {
         Error::NoError if !m.is_empty() => Ok(from_kernel(&m)),
