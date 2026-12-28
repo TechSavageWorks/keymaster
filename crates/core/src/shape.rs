@@ -174,7 +174,7 @@ impl Relief {
             .collect()
     }
 
-    /// Lowers everything above zero until no wall is steeper than allowed.
+    /// Lowers what stands up until no wall is steeper than allowed.
     fn eased(&self, t: &mut [f64]) {
         let (nx, ny) = (self.nx, self.ny);
         let (one, two) = (self.step * STEEP, self.step * STEEP * std::f64::consts::SQRT_2);
@@ -187,13 +187,22 @@ impl Relief {
                         let (i, j) = if back { (-i, -j) } else { (i, j) };
                         let (a, b) = (x as i64 + i, y as i64 + j);
                         if (0..nx as i64).contains(&a) && (0..ny as i64).contains(&b) {
-                            t[k] = t[k].min(t[(b * nx as i64 + a) as usize].max(0.0) + by);
+                            t[k] = t[k].min(t[(b * nx as i64 + a) as usize] + by);
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// Spots under a key, with its socket and a little around it.
+fn beneath(g: &Relief, j: &Joint, s: &Settings) -> Vec<usize> {
+    let room = s.gap + 2.0 * g.step;
+    let o = [joints::form(j, s, j.width, room)];
+    let back = DVec2::from_angle(-j.angle);
+    let far = o[0].iter().map(|p| p.length()).fold(0.0, f64::max);
+    g.around(j.at, far).map(|q| q.0).filter(|k| cap::clearance(back.rotate(g.node(*k) - j.at), &o) > 0.0).collect()
 }
 
 fn extent(outline: &[Vec<DVec2>]) -> (DVec2, DVec2) {
@@ -335,10 +344,11 @@ impl Bench {
         diffuse(&start, &mut cap);
 
         // Where the parts really end, which a pocket or an earlier change puts apart.
-        let under = |k: usize| {
-            let p = start.node(k);
-            contact.joints.iter().any(|j| j.problem.is_none() && p.distance(j.at) < joints::room_of(j, s) + s.gap + 2.0 * start.step)
-        };
+        let mut below = vec![false; n];
+        for j in contact.joints.iter().filter(|j| j.problem.is_none()) {
+            beneath(&start, j, s).into_iter().for_each(|k| below[k] = true);
+        }
+        let under = |k: usize| below[k];
         let after = start.spread(s.gap);
         let trees = [Bvh::new(a), Bvh::new(b)];
         let measure = |i: usize| -> Vec<f64> {
@@ -351,16 +361,22 @@ impl Bench {
                     }
                     let near = cap[k] + if i == 0 { start.t[k] } else { after[k] };
                     let from = low - 1000.0;
-                    let hits = tree.hits(m, f.at(start.node(k), from), f.n);
-                    let mut inside: i32 = 0;
+                    // Beside the spot rather than on it: an earlier change left corners and edges
+                    // right on the grid, and a ray that meets one of those may miss the surface.
                     let mut best = f64::NAN;
-                    for (t, enters) in hits {
-                        let was = inside;
-                        inside += if enters { 1 } else { -1 };
-                        let edge = if i == 0 { was > 0 && inside <= 0 } else { was <= 0 && inside > 0 };
-                        let off = t + from - near;
-                        if edge && off.abs() < s.gap + FROM && !(off.abs() >= best.abs()) {
-                            best = off;
+                    for by in [DVec2::new(0.013, 0.0071), DVec2::new(-0.0093, 0.0172), DVec2::new(0.0061, -0.0214)] {
+                        let mut inside: i32 = 0;
+                        for (t, enters) in tree.hits(m, f.at(start.node(k) + by * start.step, from), f.n) {
+                            let was = inside;
+                            inside += if enters { 1 } else { -1 };
+                            let edge = if i == 0 { was > 0 && inside <= 0 } else { was <= 0 && inside > 0 };
+                            let off = t + from - near;
+                            if edge && off.abs() < s.gap + FROM && !(off.abs() >= best.abs()) {
+                                best = off;
+                            }
+                        }
+                        if !best.is_nan() {
+                            break;
                         }
                     }
                     best
@@ -385,17 +401,18 @@ impl Bench {
         // Measured from the seam itself rather than from the grid, which would leave steps along it.
         let rim: Vec<f64> = (0..n).into_par_iter().map(|k| cap::clearance(start.node(k), &face.outline)).collect();
         let walls = start.away(|k| !good[k] && rim[k] > clear);
-        let inner: Vec<f64> = (0..n).map(|k| if good[k] { rim[k].min(walls[k]) - clear } else { 0.0 }).collect();
+        // `need` stays between what is shaped and the outside.
+        let need = s.thinnest + s.gap;
+        let inner: Vec<f64> = (0..n).map(|k| if good[k] { (rim[k] - clear.max(need)).min(walls[k] - clear) } else { 0.0 }).collect();
         let free: Vec<bool> = inner.iter().map(|d| *d > 0.0).collect();
 
-        // How far each spot can go. `need` stays between it and the outside.
-        let need = s.thinnest + s.gap;
+        // How far each spot can go.
         let most = { let (lo, hi) = extent(&face.outline); (hi - lo).max_element() * FAR };
-        let range = (0..n)
+        let range: Vec<(f64, f64)> = (0..n)
             .into_par_iter()
             .map(|k| {
                 if !free[k] {
-                    return (0.0, 0.0);
+                    return (start.t[k], start.t[k]);
                 }
                 let at = |h: f64| f.at(start.node(k), cap[k] + start.t[k] + h);
                 let way = |dir: f64| {
@@ -414,6 +431,10 @@ impl Bench {
                 ((start.t[k] - way(-1.0)).max(-edge).min(start.t[k]), (start.t[k] + way(1.0)).min(edge).max(start.t[k]))
             })
             .collect();
+        // Room that ends all at once would leave a step in what is shaped up to it.
+        let (mut low, mut high): (Vec<f64>, Vec<f64>) = range.into_iter().map(|r| (-r.0, r.1)).unzip();
+        rayon::join(|| start.eased(&mut low), || start.eased(&mut high));
+        let range = (0..n).map(|k| ((-low[k]).min(start.t[k]), high[k].max(start.t[k]))).collect();
 
         let mut bench = Bench { bare: [a.clone(), b.clone()], whole, tree, contact: contact.clone(), old: seam.clone(), start, cap, ends, on, free, range };
         bench.undress()?;
@@ -430,9 +451,7 @@ impl Bench {
             let foot = face.height(j.at);
             let tip = j.length + s.gap + 0.1;
             let around = joints::form(j, &s, j.width, s.gap + 0.04);
-            for (k, _) in self.start.around(j.at, joints::room_of(j, &s) + s.gap + 2.0 * self.start.step) {
-                touched[k] = true;
-            }
+            beneath(&self.start, j, &s).into_iter().for_each(|k| touched[k] = true);
             let column = |of: usize, by: f64, end: f64, o: &[DVec2]| {
                 let height = |p: DVec2| self.start.read(&self.ends[of], p) + by;
                 column(&face.frame, j, o, self.start.step, height, end)
@@ -526,7 +545,7 @@ impl Bench {
     /// Makes what was shaped fit to print: no walls that are too thin or too steep, on either part.
     pub fn settled(&self, t: &[f64]) -> Vec<f64> {
         let g = &self.start;
-        if !t.iter().any(|t| t.abs() > SAME) {
+        if !t.iter().any(|t| t.abs() > SAME) && !g.shaped() {
             return vec![0.0; t.len()];
         }
         let bound = |t: &mut [f64]| t.iter_mut().zip(&self.range).for_each(|(t, r)| *t = t.clamp(r.0, r.1));
@@ -540,7 +559,7 @@ impl Bench {
         let mut up: Vec<f64> = t.iter().map(|t| t.max(0.0)).collect();
         let mut down: Vec<f64> = t.iter().map(|t| (-t).max(0.0)).collect();
         rayon::join(|| g.eased(&mut up), || g.eased(&mut down));
-        let only = |k: usize, h: f64| if self.free[k] { h } else { 0.0 };
+        let only = |k: usize, h: f64| if self.free[k] { h } else { g.t[k] };
         let mut t: Vec<f64> = (0..t.len()).map(|k| only(k, up[k] - down[k])).collect();
         // Steps of the grid would show as feathers along the edge.
         for _ in 0..3 {
@@ -571,10 +590,13 @@ impl Bench {
                 // Up is more of the first part and less of the second.
                 let raised = grown(g, |k| to[k] > from[k] + SAME);
                 let lowered = grown(g, |k| to[k] < from[k] - SAME);
-                let up = (0..now.len()).map(|k| (from[k] - PAST, if to[k] > from[k] + SAME { to[k] } else { from[k] - OFF }));
-                let up = prism(f, g, &raised, &up.collect::<Vec<_>>());
-                let down = (0..now.len()).map(|k| (if to[k] < from[k] - SAME { to[k] } else { from[k] + OFF }, from[k] + PAST));
-                let down = prism(f, g, &lowered, &down.collect::<Vec<_>>());
+                // Both follow the new surface on past their own spots, or a ridge stays between
+                // what is raised and what is lowered.
+                let changed = |k: usize| (to[k] - from[k]).abs() > SAME;
+                let up = |k: usize| (from[k].min(to[k]) - PAST, if to[k] > from[k] + SAME { to[k] } else if changed(k) { to[k] - OFF } else { from[k] - OFF });
+                let up = prism(f, g, &raised, &(0..now.len()).map(up).collect::<Vec<_>>());
+                let down = |k: usize| (if to[k] < from[k] - SAME { to[k] } else if changed(k) { to[k] + OFF } else { from[k] + OFF }, from[k].max(to[k]) + PAST);
+                let down = prism(f, g, &lowered, &(0..now.len()).map(down).collect::<Vec<_>>());
                 let (add, cut) = if i == 0 { (up, down) } else { (down, up) };
                 let some = |m: Option<TriMesh>| m.into_iter().collect::<Vec<_>>();
                 let (add, cut) = (some(add), some(cut));

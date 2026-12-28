@@ -156,6 +156,9 @@ fn find(parts: &[Part]) -> Vec<Spot> {
         let share = |second: bool| -> Vec<f64> { has.iter().map(|(p, l)| l.contact.share(p.mesh(), &p.surf.tree, second)).collect() };
         let all = [share(false), share(true)];
         let best = |k: usize| (0..has.len()).max_by(|&i, &j| all[k][i].total_cmp(&all[k][j])).filter(|&i| all[k][i] > 0.2);
+        if std::env::var("JOINTS").is_ok() {
+            println!("joint {id}: {all:.2?} size {:?} flat {} keys {}", l.contact.face.skin.bounds().size(), l.contact.face.flat, l.contact.joints.len());
+        }
         let (Some(i), Some(j)) = (best(0), best(1)) else { continue };
         if i == j {
             continue;
@@ -247,6 +250,75 @@ fn build(bench: &Bench, look: &Look, t: &[f64], joints: &[Joint], s: &Settings, 
     let shown = [0, 1].map(|i| Arc::new(Shown::new(parts[i].mesh(), i, bench, &t, s.gap, look)));
     let made_now = Made { surfs: [parts[0].surf.clone(), parts[1].surf.clone()], t, joints: c.joints.clone(), settings: s.clone(), shown };
     Ok(Box::new(Pair { parts, pins: made.pins, link, made: made_now }))
+}
+
+/// Changes every joint of finished parts as a person might: strokes that raise, carve and smooth,
+/// then a key that is moved, turned and widened. Twice, with the joint closed in between. For
+/// `--review` and tests. Says what couldn't be done.
+pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
+    let mut said = Vec::new();
+    let mut k = seed as f64 * 0.37;
+    let mut dice = || {
+        k += 0.618_033_988_75;
+        (k * 7.31).fract()
+    };
+    for round in 0..2 {
+        let list = find(&parts);
+        said.push(format!("{} joints, {} open", list.len(), list.iter().filter(|s| s.why.is_none()).count()));
+        for s in list.into_iter().filter(|s| s.why.is_none()).take(4) {
+            let at = s.parts.map(|id| parts.iter().position(|p| p.id == id).unwrap());
+            let [a, b] = at.map(|i| parts[i].clone());
+            let t = std::time::Instant::now();
+            let mut o = match open(a.clone(), b.clone(), s.link.clone(), DVec3::X, 1) {
+                Ok(o) => o,
+                Err(e) => {
+                    said.push(format!("NOT OPENED {e}"));
+                    continue;
+                }
+            };
+            let opened = t.elapsed().as_secs_f64();
+            let free: Vec<usize> = (0..o.t.len()).filter(|k| o.bench.free[*k]).collect();
+            let size = o.look.size;
+            for i in 0..6 {
+                if free.is_empty() {
+                    said.push("nothing to shape".into());
+                    break;
+                }
+                let c = o.bench.start.node(free[(dice() * free.len() as f64) as usize % free.len()]);
+                let way = DVec2::from_angle(dice() * 6.3) * size * 0.02;
+                let r = size * (0.08 + 0.25 * dice());
+                let (brush, by) = match i % 3 {
+                    0 => (Brush::Push, r * 0.09),
+                    1 => (Brush::Push, -r * 0.09),
+                    _ => (Brush::Smooth, 0.2),
+                };
+                for n in 0..12 {
+                    o.bench.dab(&mut o.t, brush, c + way * n as f64, r, by);
+                }
+            }
+            o.reshape();
+            let keep = o.joints.iter().filter(|j| j.problem.is_none()).count();
+            if !o.joints.is_empty() {
+                let at = o.joints[0].at + DVec2::from_angle(dice() * 6.3) * size * 0.1;
+                o.move_key(0, at);
+                o.joints[0].angle += 0.3;
+                o.wished = o.joints.clone();
+                o.reshape();
+            }
+            let t = std::time::Instant::now();
+            match build(&o.bench, &o.look, &o.t, &o.joints, &o.settings, &s.link, [&a, &b]) {
+                Err(e) => said.push(format!("NOT BUILT {e}")),
+                Ok(p) => {
+                    let high = p.made.t.iter().fold((0.0f64, 0.0f64), |r, t| (r.0.min(*t), r.1.max(*t)));
+                    let kept = p.made.joints.iter().filter(|j| j.problem.is_none()).count();
+                    said.push(format!("{round}: shaped {:.2} to {:.2}, keys {} then {keep} then {kept}, opened {opened:.1}s built {:.1}s", high.0, high.1, s.link.contact.joints.len(), t.elapsed().as_secs_f64()));
+                    let [a, b] = p.parts;
+                    (parts[at[0]], parts[at[1]]) = (a, b);
+                }
+            }
+        }
+    }
+    (parts, said)
 }
 
 impl Open {

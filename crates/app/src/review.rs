@@ -2,6 +2,7 @@
 //! `Keymaster --review <folder> model.stl ...`. One line per cut goes to `<folder>/review.tsv`,
 //! and a picture of both sides of each cut to `<folder>/<model>/`. CASES picks the kinds of cut
 //! (plane, part, area, blob, slice, printer), MOST how many of each, PICTURES=0 leaves pictures out.
+//! EDIT=1 also changes every joint by hand afterwards, twice, and measures the parts again.
 //!
 //! Everything is measured on the finished parts, keys included, with code of its own, so that it
 //! doesn't repeat what the cut believed while it was planned.
@@ -675,13 +676,33 @@ pub fn run(args: &[String]) {
                     if pictures {
                         picture(s, &plan, &parts, &dir.join(format!("{}-{}.png", c.tool, c.what.replace(' ', "_"))));
                     }
-                    Ok::<Seen, String>(seen)
+                    let edited = std::env::var("EDIT").is_ok().then(|| {
+                        let (parts, words) = crate::joint::tried(parts, count);
+                        let mut seen = measure(s, &plan, &parts, words);
+                        if pictures {
+                            picture(s, &plan, &parts, &dir.join(format!("{}-{}-edited.png", c.tool, c.what.replace(' ', "_"))));
+                        }
+                        let real: Vec<Part> = parts.into_iter().filter(|p| !p.pin).collect();
+                        if let (true, model::Done::Combined { part, .. }) = (real.len() > 1, model::combine(real, &Beside::default())) {
+                            let (m, was) = (part.mesh(), s.m.volume());
+                            seen.warnings.push(format!("again one: {} shells, closed {}, vol {:+.4}", part.surf.shells().count, m.health().closed(), (m.volume() - was) / was));
+                        }
+                        seen
+                    });
+                    Ok::<_, String>((seen, edited))
                 });
                 let r = match done {
                     Ok(r) => r,
                     Err(e) => Err(format!("PANIC {e}")),
                 };
+                let (r, edited) = match r {
+                    Ok((s, e)) => (Ok(s), e),
+                    Err(e) => (Err(e), None),
+                };
                 say(line(&name, c.tool, &c.what, &set, &r));
+                if let Some(e) = edited {
+                    say(line(&name, "  edited", &c.what, &set, &Ok(e)));
+                }
             }
             let has = |k: &str| kinds.is_empty() || kinds.contains(&k);
             // Slices and printer blocks: many flat cuts in turn.
