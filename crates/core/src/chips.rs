@@ -179,7 +179,8 @@ impl Grid {
         let first: Vec<(u32, u32)> = (0..inside.len())
             .into_par_iter()
             .filter(|&i| left[i] > 0)
-            .filter_map(|i| ways.iter().filter(|(d, _)| self.next(i, *d).is_some_and(|k| core[k])).map(|w| w.1).min().map(|w| (w, i as u32)))
+            // What goes on past the last cell isn't known to be thin.
+            .filter_map(|i| ways.iter().filter(|(d, _)| self.next(i, *d).is_none_or(|k| core[k])).map(|w| w.1).min().map(|w| (w, i as u32)))
             .collect();
         let mut heap: BinaryHeap<Reverse<(u32, u32)>> = first.into_iter().map(Reverse).collect();
         heap.iter().for_each(|Reverse((w, i))| left[*i as usize] = *w);

@@ -145,6 +145,83 @@ fn a_sturdy_edge_gets_no_recess() {
     assert_eq!(was, p.parts.iter().map(|m| m.volume()).collect::<Vec<_>>());
 }
 
+/// Cuts a post off a block it stands on, with a pocket.
+fn posted(m: TriMesh, top: impl Fn(DVec3) -> bool) -> (Surface, Pieces) {
+    let s = Surface::new(m);
+    let on = mask(&s, top);
+    let (mut p, _) = cut_painted(&s, &s.seam_moved(&on, 1, 0.0)).unwrap();
+    recess(&mut p, &s.m, &s.tree, &Recess { depth: 1.2, gap: 0.1, wall: 1.0 });
+    p.parts.iter().for_each(|m| assert_solid(m, "part"));
+    (s, p)
+}
+
+fn block(a: [f64; 3], b: [f64; 3]) -> TriMesh {
+    box_mesh(DVec3::from_array(a), DVec3::from_array(b))
+}
+
+/// An arm that stands on a flat wall: a seam with four corners, and a right angle all round.
+#[test]
+fn a_part_on_a_flat_wall_gets_a_pocket() {
+    let whole = solid::combine(&block([-20.0, -20.0, -15.0], [20.0, 20.0, 0.0]), &[block([-5.0, -4.0, -1.0], [5.0, 4.0, 20.0])], &[]).unwrap();
+    let (s, p) = posted(whole, |c| c.z > 0.01 && c.truncate().abs().max_element() < 5.01);
+    let f = &p.faces[0];
+    assert!(p.faces.len() == 1 && f.fill.is_some(), "it goes in");
+    // It is the post that goes in, all of it at one depth.
+    let post = if p.parts[0].volume() < p.parts[1].volume() { &p.parts[0] } else { &p.parts[1] };
+    near(post.bounds().min.z, -1.1, 0.02, "end of the post");
+    let at = |z: f64| (0..post.t.len()).filter(|&t| post.normal(t).z < -0.99 && (post.centroid(t).z - z).abs() < 0.02).map(|t| post.cross(t).length() / 2.0).sum::<f64>();
+    near(at(-1.1), 9.7 * 7.7, 0.3, "level end");
+    assert!(shared(&p.parts[0], &p.parts[1]) < 1e-3, "they run into each other");
+    // The room between them is only the gap.
+    let room = s.m.volume() - p.parts.iter().map(|m| m.volume()).sum::<f64>();
+    assert!(room > 0.0 && room < (80.0 + 36.0 * 1.2) * 0.12, "{room} between them");
+
+    let k = Settings::default();
+    let b = keyed(&p, &s, &k);
+    // It comes straight off with its key.
+    let own = |i: usize| b.parts[i].volume() == b.parts[0].volume().min(b.parts[1].volume());
+    let i = if own(0) { 0 } else { 1 };
+    for up in [0.05, 0.6, 1.3, 4.0] {
+        let moved = b.parts[i].transformed(&keymaster_core::glam::DAffine3::from_translation(DVec3::Z * up));
+        assert!(shared(&moved, &b.parts[1 - i]) < 1e-3, "it catches {up} mm up");
+    }
+    // And joining them again gives back the model.
+    let back = solid::rejoin(&b.parts.iter().collect::<Vec<_>>(), &b.seams.iter().collect::<Vec<_>>()).unwrap();
+    near(back.volume(), s.m.volume(), 0.01, "joined");
+}
+
+/// Close to an edge the pocket leaves a ledge, so there is no thin wall beside it.
+#[test]
+fn a_pocket_keeps_clear_of_an_edge() {
+    let whole = solid::combine(&block([-20.0, -20.0, -15.0], [5.3, 20.0, 0.0]), &[block([-5.0, -4.0, -1.0], [5.0, 4.0, 20.0])], &[]).unwrap();
+    let (_, p) = posted(whole, |c| c.z > 0.01 && c.truncate().abs().max_element() < 5.01);
+    assert!(p.faces[0].fill.is_some(), "it goes in");
+    let base = if p.parts[0].volume() > p.parts[1].volume() { &p.parts[0] } else { &p.parts[1] };
+    let floor = (0..base.t.len()).filter(|&t| (base.centroid(t).z + 1.2).abs() < 0.02 && base.normal(t).z > 0.99);
+    let far = floor.flat_map(|t| base.tri(t)).map(|p| p.x).fold(f64::MIN, f64::max);
+    assert!(far < 4.4 && far > 2.5, "the pocket ends at {far}, the edge is at 5.3");
+}
+
+/// The seam of a post in a corner climbs a slope beside it. The face gets level first, so nothing
+/// thin stays standing round the pocket.
+#[test]
+fn a_pocket_in_an_uneven_face_leaves_no_rim() {
+    let bump = block([-9.0, -9.0, -1.0], [0.0, 9.0, 0.4]);
+    let whole = solid::combine(&block([-20.0, -20.0, -15.0], [20.0, 20.0, 0.0]), &[bump, block([-5.0, -4.0, -1.0], [5.0, 4.0, 20.0])], &[]).unwrap();
+    let (_, p) = posted(whole, |c| c.z > 0.01 && c.x.abs() < 5.01 && c.y.abs() < 4.01 && (c.z > 0.41 || c.x > 0.01));
+    assert!(p.faces.iter().any(|f| f.fill.is_some()), "it goes in");
+    let base = if p.parts[0].volume() > p.parts[1].volume() { &p.parts[0] } else { &p.parts[1] };
+    // Seen from above, between the pocket and the seam.
+    let tree = keymaster_core::bvh::Bvh::new(base);
+    let top = |x: f64, y: f64| 30.0 - tree.ray(base, DVec3::new(x, y, 30.0), -DVec3::Z, 0.0, 60.0).unwrap().t;
+    for y in [-3.98, 3.98] {
+        for x in [-4.0, -2.0, 1.0, 3.0] {
+            assert!(top(x, y) < 0.41, "a rim at {x} {y}: {}", top(x, y));
+        }
+    }
+    assert!(shared(&p.parts[0], &p.parts[1]) < 1e-3, "they run into each other");
+}
+
 /// On a finely sculpted fold the painted edge goes up and down the triangles. The seam doesn't.
 #[test]
 fn a_seam_in_a_fine_fold_has_no_teeth() {

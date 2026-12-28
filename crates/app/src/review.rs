@@ -506,9 +506,11 @@ fn cases(s: &Arc<Surface>, kinds: &[&str], most: usize) -> Vec<Case> {
         let take: Vec<usize> = (0..all.len().min(most)).map(|i| i * all.len() / all.len().min(most)).collect();
         for i in take {
             let spec = match all[i].neck {
-                Some(k) => {
-                    let k = &natural.all()[k];
-                    Spec::Plane { o: k.at(), n: k.n, only: k.spots.clone() }
+                Some(j) => {
+                    let k = &natural.all()[j];
+                    let mut mask = vec![false; s.m.t.len()];
+                    tris[j].iter().for_each(|&t| mask[t as usize] = true);
+                    Spec::Joint { o: k.at(), n: k.n, only: k.spots.clone(), mask: Arc::new(mask), smooth: 14 }
                 }
                 None => Spec::Painted { mask: Arc::new(picks.triangles(s, i)), smooth: 14, flat: false, shift: 0.0 },
             };

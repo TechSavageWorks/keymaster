@@ -369,7 +369,10 @@ fn leg_off(block: TriMesh) -> keymaster_core::cut::Pieces {
     let (mut p, _) = cut_painted(s, &s.seam_moved(&on, 1, 0.0)).unwrap();
     recess(&mut p, &s.m, &s.tree, &Recess { depth: 1.2, gap: 0.1, wall: 0.8 });
     p.parts.iter().for_each(|m| assert_solid(m, "leg"));
-    near(p.parts.iter().map(|m| m.volume()).sum(), s.m.volume(), s.m.volume() * 1e-6, "volume");
+    // Nothing is missing but the gap round the leg.
+    let gap = p.faces.iter().filter(|f| f.fill.is_some()).map(|_| (16.0 * 14.0 + 60.0 * 1.2) * 0.11).sum::<f64>();
+    let lost = s.m.volume() - p.parts.iter().map(|m| m.volume()).sum::<f64>();
+    assert!(lost > -1e-6 * s.m.volume() && lost < gap + 1e-6 * s.m.volume(), "{lost} is missing");
     p
 }
 
@@ -377,7 +380,7 @@ fn leg_off(block: TriMesh) -> keymaster_core::cut::Pieces {
 fn a_leg_gets_one_level_face() {
     let p = leg_off(box_mesh(DVec3::new(6.0, -9.0, -3.2), DVec3::new(16.0, -2.0, 6.0)));
     let f = &p.faces[0];
-    assert!(p.faces.len() == 1 && f.fill.is_none(), "square edges need no recess");
+    assert!(p.faces.len() == 1 && f.fill.is_none(), "one corner lies too deep for a level floor");
     let bends = cap::unrest(&f.skin);
     assert!(bends < 2.0, "the face bends by {bends:.2}");
 }

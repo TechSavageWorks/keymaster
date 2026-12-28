@@ -10,6 +10,7 @@ use crate::bvh::Bvh;
 use crate::cap;
 use crate::cut::{CutFace, Pieces};
 use crate::mesh::{TriMesh, NONE};
+use crate::pocket::pocket;
 use crate::shells::tolerance;
 use glam::DVec3;
 use rayon::prelude::*;
@@ -40,7 +41,9 @@ const STEP: f64 = 0.15;
 /// A shallower recess isn't worth making.
 const LEAST: f64 = 0.15;
 /// Deepest it gets, as a share of the way round the face.
-const SMALL: f64 = 0.04;
+pub(crate) const SMALL: f64 = 0.04;
+/// The usual depth, in millimeters.
+const USUAL: f64 = 1.2;
 /// Share of the edge that has to be sharp.
 const ENOUGH: f64 = 0.2;
 /// An edge that comes out under this on average, in degrees, leans over like that of a dome. It
@@ -69,18 +72,32 @@ pub(crate) fn key(p: DVec3) -> Key {
     p.to_array().map(|x| (x + 0.0).to_bits())
 }
 
-/// Gives the parts of a cut sturdy edges. `m` is the model before the cut.
+/// How many times deeper than usual a recess is asked for. What keeps it shallow on small parts gives
+/// way as much.
+pub fn larger(depth: f64) -> f64 {
+    (depth / USUAL).max(1.0)
+}
+
+/// Lets the parts of a cut into each other, so their edges are sturdy and they line up. `m` is the
+/// model before the cut.
 pub fn recess(p: &mut Pieces, m: &TriMesh, tree: &Bvh, r: &Recess) {
-    for i in 0..p.faces.len() {
-        let f = &p.faces[i];
-        if f.flat || f.outline.len() != 1 || f.a == f.b {
-            continue;
-        }
-        if let Some((face, a, b)) = one(f, &p.parts[f.a], &p.parts[f.b], m, tree, r) {
-            (p.parts[f.a], p.parts[f.b]) = (a, b);
-            p.faces[i] = face;
-        }
+    (0..p.faces.len()).for_each(|i| {
+        recess_at(p, i, m, tree, r);
+    });
+}
+
+/// The same for one face. Says whether there was room for it.
+pub fn recess_at(p: &mut Pieces, i: usize, m: &TriMesh, tree: &Bvh, r: &Recess) -> bool {
+    let f = &p.faces[i];
+    if f.a == f.b {
+        return false;
     }
+    // Thin and leaning edges get a wall that starts right at the seam.
+    let done = if f.flat || f.outline.len() != 1 { None } else { one(f, &p.parts[f.a], &p.parts[f.b], m, tree, r) };
+    let Some((face, a, b)) = done.or_else(|| pocket(p, i, r)) else { return false };
+    (p.parts[face.a], p.parts[face.b]) = (a, b);
+    p.faces[i] = face;
+    true
 }
 
 /// The triangles of a part that make up a cut face.
@@ -197,7 +214,7 @@ fn one(f: &CutFace, pa: &TriMesh, pb: &TriMesh, m: &TriMesh, tree: &Bvh, r: &Rec
     let whole = line.whole;
     let length: Vec<f64> = (0..n).map(|i| at(i).distance(at(i + 1))).collect();
     // Small faces get a shallower one.
-    let r = &Recess { depth: r.depth.min(whole * SMALL), ..*r };
+    let r = &Recess { depth: r.depth.min(whole * SMALL * larger(r.depth)), ..*r };
     let own = Bvh::new(s);
     let both: Vec<[f64; 2]> = (0..n)
         .into_par_iter()

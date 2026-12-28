@@ -48,7 +48,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Plain cut faces:** every cut gets the simplest face its outline allows, flat or gently bent, so both parts are clean to print and glue. What is blue is what comes off.
 - **Parts that slide on and off:** Keymaster looks for a straight way to pull each part off, shapes the cut face for it and points the pegs that way. A part that wraps around the model, such as a helmet's shell, still comes off in one piece where that is possible: only the little that would catch stays on the model.
 - **No spikes or flecks:** thin spikes, walls and flecks a cut would leave, too thin for your resin or nozzle, go to the part next to them. Thin details of the model itself stay.
-- **Edges that don't break:** where a cut would leave a thin, sharp edge, **Sturdy edges** gives it a small wall and lets the part into a matching recess, as deep on one side as on the other.
+- **Parts that sit in a pocket:** wherever there is room around a cut, the part goes a little way into the other one, into a pocket in its own shape with a flat floor. That lines it up, hides the seam and leaves no thin, sharp edges.
 - **One selection for every tool:** take a part with **Part**, Ctrl+click or Shift+click to add more, then switch to **Paint** and keep going.
 - **Outline:** click points around an area. The line can follow creases and folds, points close to one snap to it, a dot shows where the next one lands, and around something that stands on a flat face the cut comes out flat and flush.
 - **Printer:** pick your printer or type its size, and get the fewest cuts that fit. Tiny tips stay on their neighbor where there is room.
@@ -164,7 +164,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Resize or turn a part:** use **Scale** and **Turn 90°** under **Selected part**.
 - **Combine parts:** hold Ctrl and click the other parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
 - **Move a seam:** after picking a part that is cut along its folds, or painting one, drag **Move seam**. To the right the part grows, to the left it shrinks.
-- **Keep edges sturdy:** leave **Sturdy edges** ticked under **Cut face**. A part that would end in a thin, sharp edge drops into a recess about 1 mm deep instead. Untick it for a plain face.
+- **Sink parts into a pocket:** leave **Sink into a pocket** ticked under **Keys**, and set how deep beside it. The usual depth is 1.2 mm, less on small parts. A cut through the middle of a limb has nothing around it to sink into and stays plain. Untick it for plain faces everywhere.
 - **Cut off something that wraps around:** leave **Slides on and off** ticked under **Cut face**. The part stays in one piece and an arrow shows the way off. The line above **Cut** says when a small bit stays on the model for that, and when the part would still get stuck. **Cut it in two pieces instead** looks for a split into two that slide on one after the other. Untick it to cut one piece whatever happens.
 - **Select something Part doesn't offer:** choose **Paint**, then **Fill**, and point at it. Raise or lower **Area size** until the right area shows, then click. What is striped gets painted. Drag to add more, and hold Shift to take some away.
 - **Take off a whole block of a model:** choose **Paint**, then **Fill** or the brush, and cover the block completely. It comes off in one piece, without a cut face or keys.

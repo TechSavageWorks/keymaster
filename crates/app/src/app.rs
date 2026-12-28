@@ -102,8 +102,11 @@ pub struct Prefs {
     pub behind: bool,
     pub smooth: f64,
     pub flat: bool,
-    /// Lets a part into the body where its edge would be thin.
+    /// Lets a part into the other one, in a pocket of its own shape.
     pub sturdy: bool,
+    /// How deep, mm. What suits the way of printing when 0.
+    #[serde(default)]
+    pub pocket: f64,
     /// Every part has to come straight off.
     pub slide: bool,
     pub snap: bool,
@@ -149,6 +152,7 @@ impl Default for Prefs {
             smooth: 14.0,
             flat: false,
             sturdy: true,
+            pocket: 0.0,
             slide: true,
             snap: true,
             printer: 1,
@@ -179,6 +183,9 @@ impl Prefs {
     pub fn material(&self) -> joints::Material {
         if self.resin { joints::RESIN } else { joints::Material::filament(self.nozzle) }
     }
+    pub fn pocket_depth(&self) -> f64 {
+        if self.pocket > 0.0 { self.pocket } else { self.material().recess }
+    }
     /// Moves what was never changed by hand to newer defaults.
     pub fn renew(mut self) -> Prefs {
         if self.since == 0 && self.length == 1.2 {
@@ -205,7 +212,7 @@ impl Prefs {
             taper: self.taper,
             wall: self.wall,
             thinnest: self.material().thinnest,
-            recess: if self.sturdy { self.material().recess } else { 0.0 },
+            recess: if self.sturdy { self.pocket_depth() } else { 0.0 },
             slide: self.slide,
             two: false,
             magnet_width: self.magnet_width,
@@ -853,7 +860,13 @@ impl App {
         self.peek = false;
         let settings = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
         let spec = match self.tool {
-            t if t.planar() && !self.paint_shown() => self.plane.map(|(o, n)| Spec::Plane { o, n, only: self.only.clone() }),
+            t if t.planar() && !self.paint_shown() => self.plane.map(|(o, n)| {
+                let only = self.only.clone();
+                match self.joint_mask(o, n) {
+                    Some(mask) => Spec::Joint { o, n, only, mask: Arc::new(mask), smooth: self.prefs.smooth as usize },
+                    None => Spec::Plane { o, n, only },
+                }
+            }),
             _ if self.paint_shown() => self.paint.as_ref().filter(|p| p.any()).map(|p| Spec::Painted {
                 mask: Arc::new(p.mask.clone()),
                 smooth: self.prefs.smooth as usize,
@@ -878,8 +891,9 @@ impl App {
     /// Key settings changed: the cut stays, only the keys are placed again.
     pub fn refresh_keys(&mut self) {
         let k = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
-        // The gap round a part that is let into the other belongs to the cut.
-        let same = |r: &Ready| r.plan.peel.is_none() && (r.plan.pieces.faces.iter().all(|f| f.fill.is_none()) || (r.plan.settings.gap, r.plan.settings.wall) == (k.gap, k.wall));
+        // The gap round a part that is let into the other belongs to the cut, and the wall says where
+        // there is room for that.
+        let same = |r: &Ready| r.plan.settings.recess == k.recess && (k.recess == 0.0 || r.plan.settings.wall == k.wall) && r.plan.peel.is_none() && (r.plan.pieces.faces.iter().all(|f| f.fill.is_none()) || (r.plan.settings.gap, r.plan.settings.wall) == (k.gap, k.wall));
         let Some(Ok(mut r)) = self.ready.take_if(|r| matches!(r, Ok(r) if same(r))) else { return self.preview() };
         let p = &mut r.plan;
         if self.keys_by_hand && k.kind != Kind::None && p.settings.kind == k.kind {
