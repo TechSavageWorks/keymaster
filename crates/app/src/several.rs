@@ -1,7 +1,7 @@
 //! Several parts picked or painted at once that don't touch: each is cut off by itself, one after
 //! the other, and all of them come off with one press.
 
-use crate::model::{plan_area, works, Edge, Fit, Plan, Spec};
+use crate::model::{plan_area, solid, works, Edge, Fit, Plan, Spec};
 use keymaster_core::bvh::Bvh;
 use keymaster_core::cut::{CutFace, Pieces};
 use keymaster_core::glam::DVec3;
@@ -16,9 +16,12 @@ use std::sync::Arc;
 const SLIP: f64 = 0.02;
 /// More areas than this aren't tried one by one.
 const MOST: usize = 12;
+/// And for no more than this many is it worth looking for a way to divide them, as that is slow.
+const FEW: usize = 3;
 
 /// Plans every separate area by itself where all at once doesn't work. `all` is what came of that.
-/// What is no part of its own is left out. `None` when there is only one area, or none works.
+/// What is no part of its own is left out. `None` when there is only one area, none works, or it
+/// comes to no more than what there was.
 pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan>) -> Option<Result<Plan, String>> {
     let Spec::Painted { mask, smooth, flat, shift } = spec else { return None };
     let areas = s.separate_areas(mask);
@@ -31,16 +34,29 @@ pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan
     groups.sort_by(|a, b| size(b).total_cmp(&size(a)));
     let least = size(&groups[0]) * SLIP;
     let tried = groups.iter().take(MOST).take_while(|g| size(g) >= least).count();
-    let of = |on: &[usize], n: usize| {
+    let of = &|on: &[usize], n: usize| {
         let mut mask = vec![false; n];
         on.iter().for_each(|&t| mask[t] = true);
         mask
     };
-    let painted = |mask: Vec<bool>| Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
-    let own: Vec<Option<Plan>> = std::thread::scope(|at_once| {
-        let jobs: Vec<_> = groups[..tried].iter().map(|g| at_once.spawn(|| plan_area(s, &painted(of(g, s.m.t.len())), k).ok().filter(works))).collect();
-        jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
-    });
+    let groups = &groups;
+    let painted = &|mask: Vec<bool>| Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
+    let planned = |which: &[usize], split: bool| -> Vec<Option<Plan>> {
+        std::thread::scope(|at_once| {
+            let jobs: Vec<_> = which.iter().map(|&i| at_once.spawn(move || plan_area(s, &painted(of(&groups[i], s.m.t.len())), k, split).ok().filter(solid))).collect();
+            jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
+        })
+    };
+    let mut own = planned(&(0..tried).collect::<Vec<_>>(), false);
+    let stuck: Vec<usize> = (0..tried).filter(|&i| own[i].as_ref().is_some_and(|p| !works(p))).collect();
+    // A box or lasso can catch bits of many things at once. Then it stays at saying so.
+    if stuck.len() <= FEW {
+        for (&i, p) in stuck.iter().zip(planned(&stuck, true)) {
+            if p.as_ref().is_some_and(works) {
+                own[i] = p;
+            }
+        }
+    }
     // The seams and what is painted are shown on the whole part, so those come from here.
     let mut left: Vec<usize> = groups[tried..].iter().flatten().copied().collect();
     let mut plan: Option<Plan> = None;
@@ -64,7 +80,7 @@ pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan
         let from = Arc::new(Surface::new(sum.pieces.parts[body].clone()));
         from.came_from(s);
         let on = carried(s, &of(g, s.m.t.len()), &from);
-        match plan_area(&from, &painted(on), k).ok().filter(works) {
+        match plan_area(&from, &painted(on), k, matches!(p.fit, Fit::InTwo | Fit::BitStays)).ok().filter(solid) {
             Some(next) => {
                 sum.pieces = joined(std::mem::take(&mut sum.pieces), body, next.pieces);
                 add(sum, p.rings, p.edge, next.layer, next.stray, next.fit);
@@ -73,6 +89,9 @@ pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan
         }
     }
     let mut plan = plan?;
+    if all.is_some_and(solid) && (plan.fit == Fit::Stuck || !left.is_empty()) {
+        return None;
+    }
     plan.joints = joints::place(&s.m, &s.tree, &plan.pieces.faces, k);
     plan.stray |= !left.is_empty();
     plan.left = left;

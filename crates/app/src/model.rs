@@ -229,7 +229,7 @@ fn edge(s: &Surface, mask: &[bool], field: &[f64], crossed: Vec<usize>) -> Edge 
 }
 
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
-    let all = plan_area(s, spec, k);
+    let all = plan_area(s, spec, k, true);
     if matches!(&all, Ok(p) if works(p)) {
         return all.map(|p| match spec {
             Spec::Painted { mask, .. } if p.stray => Plan { left: several::left_on(s, mask, &p.pieces), ..p },
@@ -243,20 +243,26 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
 
 /// Whether all of a cut comes off as parts worth having.
 pub(crate) fn works(p: &Plan) -> bool {
-    p.peel.is_none() && p.fit != Fit::Stuck && !dabbed(&p.pieces)
+    solid(p) && p.fit != Fit::Stuck
+}
+
+/// The same, though they may hook into each other.
+pub(crate) fn solid(p: &Plan) -> bool {
+    p.peel.is_none() && !dabbed(&p.pieces)
 }
 
 /// The plan for what is painted. A seam that has to keep to every corner of the paint can make a
 /// part hook in or fall into thin pieces. Where a smoother one doesn't, that is taken, and the view
-/// shows where it leaves the paint.
-pub(crate) fn plan_area(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
+/// shows where it leaves the paint. `split` also looks for a way to divide a part that would get
+/// stuck, which can take many seconds.
+pub(crate) fn plan_area(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<Plan, String> {
     /// As smooth as seams are unless the person chooses otherwise.
     const PLAIN: usize = 14;
-    let exact = plan_all(s, spec, k);
+    let exact = plan_all(s, spec, k, split);
     match spec {
         Spec::Painted { mask, smooth: 0 | 1, flat: false, shift } if !matches!(&exact, Ok(p) if works(p)) => {
             let spec = Spec::Painted { mask: mask.clone(), smooth: PLAIN, flat: false, shift: *shift };
-            plan_all(s, &spec, k).ok().filter(works).map_or(exact, Ok)
+            plan_all(s, &spec, k, split).ok().filter(works).map_or(exact, Ok)
         }
         _ => exact,
     }
@@ -273,13 +279,13 @@ fn dabbed(p: &Pieces) -> bool {
     })
 }
 
-fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
+fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<Plan, String> {
     if let Spec::Painted { mask, smooth, flat, shift } = spec {
         let mut mask = mask.to_vec();
         let own = mask.clone();
         let (on, from) = s.held(&mut mask, *smooth < 2).map_or((s.clone(), None), |(on, from)| (Arc::new(on), Some(from)));
         let spec = Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
-        let (p, field, mut crossed) = plan_on(&on, &spec, k)?;
+        let (p, field, mut crossed) = plan_on(&on, &spec, k, split)?;
         if let Some(from) = from {
             crossed.iter_mut().for_each(|t| *t = from[*t] as usize);
         }
@@ -287,11 +293,11 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
         let edge = if p.peel.is_none() { edge(s, &own, &field, crossed) } else { vec![] };
         return Ok(Plan { surf: s.clone(), edge, ..p });
     }
-    plan_on(s, spec, k).map(|p| p.0)
+    plan_on(s, spec, k, split).map(|p| p.0)
 }
 
 /// The plan, the field it cuts along and the triangles it runs over.
-fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<(Plan, Vec<f64>, Vec<usize>), String> {
+fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<(Plan, Vec<f64>, Vec<usize>), String> {
     // A plane through one spot of a seam.
     let through = |r: &cut::Ring, o: DVec3, n: DVec3| (cut::plane_field(&s.m, o, n), Some((o, n, vec![r.p[0]])));
     let run = |field: Vec<f64>, only: Option<(DVec3, DVec3, Vec<DVec3>)>, flat: bool| {
@@ -324,7 +330,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<(Plan, Vec<f64
                 return (c.pieces, c.rings, f);
             }
             let seam = slide::Seam { rounds: *smooth, shift: *shift };
-            match slide::divided(s, mask, &c, seam) {
+            match split.then(|| slide::divided(s, mask, &c, seam)).flatten() {
                 Some(d) => {
                     fit.set(if d.less.is_some() { Fit::BitStays } else { Fit::InTwo });
                     let f = d.less.map_or(f, |mask| s.seam_moved(&mask, *smooth, *shift));
