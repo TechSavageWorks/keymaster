@@ -278,6 +278,42 @@ fn overlapping_blocks_fit_after_a_cut() {
     near(whole.volume(), 30000.0, 6.0, "whole again");
 }
 
+/// A bar through a plate: neither has a corner inside the other, only edges that run through.
+#[test]
+fn a_bar_through_a_plate_fits_after_a_cut() {
+    let plate = box_mesh(DVec3::new(-20.0, -20.0, -3.0), DVec3::new(20.0, 20.0, 3.0));
+    let bar = box_mesh(DVec3::new(-5.0, -5.0, -30.0), DVec3::new(5.0, 5.0, 30.0));
+    let s = Surface::new(joined(&[plate, bar]));
+    let on: Vec<bool> = (0..s.m.t.len()).map(|t| t >= 12).collect();
+    let (mut p, _) = cut_painted(&s, &s.seam_field(&on, 14)).unwrap();
+    assert!(keymaster_core::seat::overlap(&p));
+    seat(&mut p);
+    p.parts.iter().for_each(|m| assert_solid(m, "seated"));
+    assert!(shared(&p.parts[0], &p.parts[1]) < 1e-3, "they still overlap");
+    near(p.parts.iter().map(|m| m.volume()).sum(), 9600.0 + 6000.0 - 600.0, 1e-3, "volume");
+}
+
+/// A second block of the body stands in the middle of the cut face. The part makes room for it,
+/// and no key may stand where that was.
+#[test]
+fn no_key_stands_where_a_part_gave_way() {
+    let bar = box_mesh(DVec3::new(-20.0, -20.0, -30.0), DVec3::new(20.0, 20.0, 30.0));
+    let post = box_mesh(DVec3::new(-9.0, -9.0, -12.0), DVec3::new(19.0, 9.0, 12.0));
+    let s = fine(joined(&[bar, post]), 4.0);
+    let post: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.t[t].iter().all(|&k| s.m.v[k as usize].z.abs() < 12.1 && s.m.v[k as usize].truncate().abs().max_element() < 19.1)).collect();
+    let on: Vec<bool> = (0..s.m.t.len()).map(|t| !post[t] && s.m.centroid(t).z < 0.0).collect();
+    let (mut p, _) = cut_painted(&s, &s.seam_field(&on, 14)).unwrap();
+    assert_eq!(p.parts.len(), 2);
+    seat(&mut p);
+    assert!(shared(&p.parts[0], &p.parts[1]) < 1e-2, "they still overlap");
+    let b = keyed(&p, &s, &Settings::default());
+    for m in &b.parts {
+        assert_solid(m, "keyed");
+        assert_eq!(m.shells(&m.neighbors()).1, 1, "nothing is loose");
+    }
+    assert!(shared(&b.parts[0], &b.parts[1]) < 1e-2, "a key stands in the other part");
+}
+
 /// Blocks that only touch, or overlap by a hair, are left alone.
 #[test]
 fn a_hair_of_overlap_is_left_alone() {

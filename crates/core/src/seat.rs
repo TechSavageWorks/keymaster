@@ -11,7 +11,7 @@ use crate::mesh::TriMesh;
 use crate::recess::rims;
 use crate::shells::tolerance;
 use crate::solid;
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use rayon::prelude::*;
 
 /// Contact areas smaller than this share of the largest are left without a face of their own.
@@ -56,8 +56,9 @@ pub fn seat(p: &mut Pieces) {
                     }
                 },
             };
-            p.parts[gave] = mesh;
+            let was = std::mem::replace(&mut p.parts[gave], mesh);
             trees[gave] = None;
+            trim(p, gave, &was);
             // Both parts go together in one direction, that of the keys already there if any.
             let n = p
                 .faces
@@ -81,11 +82,23 @@ pub fn overlap(p: &Pieces) -> bool {
 /// Parts that overlap by no more than this fit as they are, with a little sanding.
 const SNUG: f64 = 0.1;
 
-/// Whether a corner of `a` lies inside `b`, and not just under its surface.
+/// Whether a corner or an edge of `a` runs inside `b`, and not just under its surface. Two bars that
+/// cross have no corner in each other.
 fn sunk(a: &TriMesh, b: &TriMesh, tb: &Bvh) -> bool {
     let (room, tol) = (b.bounds(), tolerance(&a.bounds().union(b.bounds())).max(SNUG));
     let within = |p: &DVec3| p.cmpge(room.min).all() && p.cmple(room.max).all();
-    a.v.par_iter().any(|p| within(p) && tb.winding(b, *p) > 0 && !tb.within(b, *p, tol))
+    let deep = |p: &DVec3| within(p) && tb.winding(b, *p) > 0 && !tb.within(b, *p, tol);
+    a.v.par_iter().any(|p| deep(p)) || a.t.par_iter().any(|t| (0..3).any(|k| {
+        let (p, q) = (a.v[t[k] as usize], a.v[t[(k + 1) % 3] as usize]);
+        // Both triangles of an edge have it, once each way. A short one can't get deep.
+        if t[k] > t[(k + 1) % 3] || p.distance(q) < tol * 2.0 || p.max(q).cmplt(room.min).any() || p.min(q).cmpgt(room.max).any() {
+            return false;
+        }
+        let mut at: Vec<f64> = tb.hits(b, p, q - p).into_iter().map(|h| h.0).filter(|t| *t < 1.0).collect();
+        at.insert(0, 0.0);
+        at.push(1.0);
+        at.windows(2).any(|w| [0.25, 0.5, 0.75].iter().any(|x| deep(&p.lerp(q, w[0] + (w[1] - w[0]) * x))))
+    }))
 }
 
 /// `a` without the room `b` takes, and the surfaces where they meet now, facing out of `a`. None
@@ -107,12 +120,75 @@ fn give(a: &TriMesh, b: &TriMesh, tb: &Bvh, old: &[&TriMesh]) -> Option<(TriMesh
         })
         .collect();
     let skin = mesh.subset(on);
-    let (label, n) = skin.shells(&skin.neighbors());
+    let spots = spots(&skin);
+    let most = spots.iter().map(area).fold(0.0, f64::max);
+    Some((mesh, spots.into_iter().filter(|s| area(s) > most * SLIVER).collect()))
+}
+
+/// Cuts the faces of a part that gave way down to what is left of them, or a key would stand on
+/// nothing where the other part is now. `was` is the part before.
+fn trim(p: &mut Pieces, gave: usize, was: &TriMesh) {
+    /// A face that kept this much of itself is left as it is.
+    const SAME: f64 = 0.999;
+    let (m, eps) = (&p.parts[gave], tolerance(&was.bounds()) * 0.05);
+    let old = Bvh::new(was);
+    let mut out = Vec::with_capacity(p.faces.len());
+    for f in std::mem::take(&mut p.faces) {
+        if f.a != gave && f.b != gave || f.a == f.b {
+            out.push(f);
+            continue;
+        }
+        let (tree, side) = (Bvh::new(&f.skin), if f.a == gave { 1.0 } else { -1.0 });
+        // A part that was let in stands off the face by the gap.
+        let off = |t: usize| old.nearest(was, f.skin.centroid(t)).map_or(0.0, |h| h.t);
+        let off = if f.fill.is_some() { (0..f.skin.t.len()).into_par_iter().map(off).reduce(|| 0.0, f64::max) * 1.05 } else { 0.0 } + eps;
+        let room = f.skin.bounds().grown(off);
+        let on = |m: &TriMesh| {
+            let on = |t: &usize| {
+                let c = m.centroid(*t);
+                c.cmpge(room.min).all() && c.cmple(room.max).all() && tree.nearest(&f.skin, c).is_some_and(|h| h.t < off && f.skin.normal(h.tri).dot(m.normal(*t)) * side > 0.5)
+            };
+            m.subset((0..m.t.len()).into_par_iter().filter(on).collect::<Vec<_>>())
+        };
+        let mut left = on(m);
+        if area(&left) > area(&on(was)) * SAME {
+            out.push(f);
+            continue;
+        }
+        left.v.iter_mut().for_each(|v| *v = tree.nearest(&f.skin, *v).map_or(*v, |h| h.p));
+        if side < 0.0 {
+            left.t.iter_mut().for_each(|t| t.swap(1, 2));
+        }
+        let mut spots = spots(&left);
+        spots.sort_by(|a, b| area(b).total_cmp(&area(a)));
+        let most = spots.first().map_or(0.0, area);
+        for (i, skin) in spots.into_iter().filter(|s| area(s) > most * SLIVER).enumerate() {
+            let Some(outline) = outline(&skin, &f.frame) else { continue };
+            out.push(CutFace { frame: f.frame, outline, skin, a: f.a, b: f.b, flat: f.flat, keys: f.keys, fill: f.fill.clone().filter(|_| i == 0) });
+        }
+    }
+    p.faces = out;
+}
+
+/// The areas of a surface that don't touch each other.
+fn spots(m: &TriMesh) -> Vec<TriMesh> {
+    let (label, n) = m.shells(&m.neighbors());
     let mut tris = vec![Vec::new(); n];
     label.iter().enumerate().for_each(|(t, l)| tris[*l as usize].push(t));
-    let area = |l: &[usize]| l.iter().map(|&t| skin.cross(t).length()).sum::<f64>();
-    let most = tris.iter().map(|l| area(l)).fold(0.0, f64::max);
-    Some((mesh, tris.iter().filter(|l| area(l) > most * SLIVER).map(|l| skin.subset(l.iter().copied())).collect()))
+    tris.into_iter().map(|l| m.subset(l)).collect()
+}
+
+/// The rims of a surface as seen in a frame, the outer one first.
+fn outline(skin: &TriMesh, frame: &Frame) -> Option<Vec<Vec<DVec2>>> {
+    let loops = by_length(skin);
+    (!loops.is_empty()).then(|| loops.iter().map(|l| l.iter().map(|&k| frame.to_2d(skin.v[k as usize])).collect()).collect())
+}
+
+fn by_length(skin: &TriMesh) -> Vec<Vec<u32>> {
+    let mut loops = rims(skin);
+    let length = |l: &[u32]| (0..l.len()).map(|i| skin.v[l[i] as usize].distance(skin.v[l[(i + 1) % l.len()] as usize])).sum::<f64>();
+    loops.sort_by(|x, y| length(y).total_cmp(&length(x)));
+    loops
 }
 
 /// Drops the crumbs a part falls into. None when it falls apart for real.
@@ -170,12 +246,10 @@ pub(crate) fn face(skin: TriMesh, way: DVec3, a: usize, b: usize) -> Option<CutF
     let own = (0..skin.t.len()).map(|t| skin.cross(t)).sum::<DVec3>().normalize_or_zero();
     let keys = own.dot(way) > 0.5 && facing(&skin, way) > 0.85;
     let n = if keys { way } else { own };
-    let mut loops = rims(&skin);
-    let length = |l: &[u32]| (0..l.len()).map(|i| skin.v[l[i] as usize].distance(skin.v[l[(i + 1) % l.len()] as usize])).sum::<f64>();
-    loops.sort_by(|x, y| length(y).total_cmp(&length(x)));
+    let loops = by_length(&skin);
     let outer = loops.first().filter(|_| n != DVec3::ZERO)?;
     let c = outer.iter().map(|&k| skin.v[k as usize]).sum::<DVec3>() / outer.len() as f64;
     let frame = Frame::new(c, n);
-    let outline = loops.iter().map(|l| l.iter().map(|&k| frame.to_2d(skin.v[k as usize])).collect()).collect();
+    let outline = outline(&skin, &frame)?;
     Some(CutFace { frame, outline, skin, a, b, flat: false, keys, fill: None })
 }
