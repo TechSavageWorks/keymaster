@@ -9,6 +9,7 @@ mod natural;
 mod panels;
 mod render;
 mod script;
+mod several;
 mod theme;
 mod thinview;
 mod update;

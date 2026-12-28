@@ -29,6 +29,16 @@ const DEEP: f64 = 1.3;
 /// Where the surface bends more than this between two triangles, in radians, inward or outward, a
 /// patch ends, so an area never takes a bite out of what lies round the corner.
 const CREASE: f64 = 0.5;
+/// Across what way, in patches, a turn still is an edge, however finely it is rounded, and how
+/// little a surface may turn within that way, in radians, to be one of the faces beside it.
+const ROUNDED: f64 = 0.3;
+const CALM: f64 = 0.1;
+/// And how far it at least turns on a rounded edge.
+const ROUND: f64 = 0.2;
+/// Sides that turn no more than this, in radians, are one and the same.
+const FLAT: f64 = 0.002;
+/// What is smaller than this, in patches, is no face of its own beside a finely rounded edge.
+const CRUMB: f64 = 1.5;
 /// Directions are evened out only between triangles that look about the same way, so a crease
 /// stays a crease: in full up to the first angle's cosine, and not at all past the second's.
 const ALIKE: (f64, f64) = (0.94, 0.7);
@@ -57,6 +67,8 @@ pub struct Areas {
     /// Patches first, then everything they were joined into. What an area is part of comes later
     /// in the list than the area.
     nodes: Arc<Vec<Node>>,
+    /// Whether a patch is level all over.
+    flat: Vec<bool>,
     /// Where patches meet.
     borders: Vec<(u32, u32, Border)>,
     /// How much surface there is, and how much there was when the folds were read.
@@ -74,12 +86,13 @@ struct Node {
 }
 
 /// How long a border is, and that times how far the surface folds inward along it, and bends
-/// either way.
+/// either way. `step` is the bend right there, which is slight on an edge that is finely rounded.
 #[derive(Clone, Copy, Default)]
 struct Border {
     long: f64,
     fold: f64,
     bend: f64,
+    step: f64,
 }
 
 impl Border {
@@ -87,6 +100,7 @@ impl Border {
         self.long += o.long;
         self.fold += o.fold;
         self.bend += o.bend;
+        self.step += o.step;
     }
 
     /// How firmly it keeps two areas apart: by its fold, and by how narrow the place is where they
@@ -112,6 +126,85 @@ impl Ord for Item {
     }
 }
 
+/// The patches whose triangles all look the same way.
+fn level_patches(m: &TriMesh, patch: &[u32], count: u32) -> Vec<bool> {
+    let mut way = vec![DVec3::ZERO; count as usize];
+    let mut flat = vec![true; count as usize];
+    for (t, p) in patch.iter().enumerate() {
+        let (n, was) = (m.normal(t), &mut way[*p as usize]);
+        if *was == DVec3::ZERO {
+            *was = n;
+        } else if was.angle_between(n) > FLAT * 2.0 && n != DVec3::ZERO {
+            flat[*p as usize] = false;
+        }
+    }
+    flat
+}
+
+/// Which way the triangles on finely rounded edges would look if the edges were sharp: as the
+/// nearest face does. Every step across such an edge is slight, so without this a patch runs round
+/// it from one face to the next. `None` for all others, and for what is round over more than
+/// `width`.
+fn sharpened(s: &Surface, area: &[f64], way: &[DVec3], width: f64) -> Vec<Option<DVec3>> {
+    /// More triangles than this within so little way are grain.
+    const MOST: usize = 400;
+    /// Share of the width over which a face has to stay calm, so a narrow ledge is one too.
+    const STEADY: f64 = 0.35;
+    let across = |t: usize, k: usize| {
+        let v = s.m.t[t];
+        area[t] * 2.0 / s.m.v[v[k] as usize].distance(s.m.v[v[(k + 1) % 3] as usize]).max(1e-300)
+    };
+    // What lies within `most` of a triangle, nearest first, until `stop` says so. Sharp edges end it.
+    let round = |t: usize, most: f64, stop: &mut dyn FnMut(usize) -> bool| {
+        let mut heap = BinaryHeap::from([Item(0.0, t as u32, NONE)]);
+        let mut seen: HashSet<u32> = HashSet::new();
+        while let Some(Item(d, a, _)) = heap.pop() {
+            if !seen.insert(a) {
+                continue;
+            }
+            if stop(a as usize) || seen.len() > MOST {
+                return;
+            }
+            for (k, &o) in s.nb[a as usize].iter().enumerate().filter(|(_, o)| **o != NONE && !seen.contains(o)) {
+                let to = d + across(a as usize, k) * if a as usize == t { 1.0 / 3.0 } else { 0.5 };
+                if to <= most && way[a as usize].dot(way[o as usize]) > CREASE.cos() {
+                    heap.push(Item(to, o, NONE));
+                }
+            }
+        }
+    };
+    // How far the surface turns that close by. What is between calm and round is neither, or a pipe
+    // that gets a little thinner would be calm in one place and an edge in the next.
+    let turns: Vec<f64> = (0..way.len())
+        .into_par_iter()
+        .map(|t| {
+            let mut least: f64 = 1.0;
+            round(t, width * STEADY, &mut |o| {
+                least = least.min(way[t].dot(way[o]));
+                least < ROUND.cos()
+            });
+            least.clamp(-1.0, 1.0).acos()
+        })
+        .collect();
+    let calm = |t: usize| turns[t] <= CALM;
+    (0..way.len())
+        .into_par_iter()
+        .map(|t| {
+            let mut face = None;
+            let mut edge = false;
+            if turns[t] >= ROUND {
+                round(t, width * 2.0, &mut |o| {
+                    if calm(o) {
+                        edge = way[*face.get_or_insert(o)].dot(way[o]) < CREASE.cos();
+                    }
+                    edge
+                });
+            }
+            face.filter(|_| edge).map(|f| way[f])
+        })
+        .collect()
+}
+
 impl Areas {
     pub fn new(s: &Surface) -> Areas {
         let m = &s.m;
@@ -135,6 +228,7 @@ impl Areas {
             keen = (0..count).into_par_iter().map(|t| beside(t).fold(keen[t] * area[t], |n, o| n + keen[o] * grain[o] * alike(keen[t], keen[o])).normalize_or(keen[t])).collect();
             way = (0..count).into_par_iter().map(|t| beside(t).fold(way[t] * area[t], |n, o| n + way[o] * grain[o]).normalize_or(way[t])).collect();
         }
+        let sharp = sharpened(s, &area, &keen, size * ROUNDED);
         // How far the surface turns between two neighbors, less than zero where it folds inward.
         let turn = |a: usize, b: usize| {
             let by = way[a].dot(way[b]).clamp(-1.0, 1.0).acos();
@@ -199,26 +293,90 @@ impl Areas {
             }
         }
 
-        let mut nodes = vec![Node { up: NONE, area: 0.0, held: 0.0 }; starts.len()];
-        (0..count).for_each(|t| nodes[patch[t] as usize].area += area[t]);
-        let mut next: Vec<HashMap<u32, Border>> = vec![HashMap::new(); starts.len()];
+        // A patch that runs round a finely rounded edge is divided there. Its pieces belong together
+        // before anything else does, so only the smallest details know of them. The first piece keeps
+        // the number of its patch, and all that isn't divided stays exactly as it is.
+        let face = |t: usize| sharp[t].unwrap_or(keen[t]);
+        let runs_on = |a: usize, b: usize| (sharp[a].is_none() && sharp[b].is_none()) || face(a).dot(face(b)) > CREASE.cos();
+        let whole = std::mem::replace(&mut patch, vec![NONE; count]);
+        let mut pieces = vec![Vec::new(); starts.len()];
+        let mut number = starts.len() as u32;
         for t in 0..count {
-            for k in (0..3).filter(|&k| s.nb[t][k] != NONE) {
-                let o = s.nb[t][k] as usize;
-                if patch[o] != patch[t] {
-                    let long = m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize]);
-                    // All the way from one middle to the other, so a groove counts too.
-                    let fold = (folded[t] + folded[o] + (-turn(t, o)).max(0.0) - SLIGHT).clamp(0.0, DEEP);
-                    next[patch[t] as usize].entry(patch[o]).or_default().add(Border { long, fold: long * fold, bend: long * keen[t].angle_between(keen[o]) });
+            if patch[t] != NONE {
+                continue;
+            }
+            let own = &mut pieces[whole[t] as usize];
+            let id = if own.is_empty() { whole[t] } else { number };
+            number += (!own.is_empty()) as u32;
+            own.push(id);
+            patch[t] = id;
+            let mut left = vec![t];
+            while let Some(t) = left.pop() {
+                for o in beside(t).filter(|o| whole[*o] == whole[t] && runs_on(t, *o)) {
+                    if patch[o] == NONE {
+                        patch[o] = id;
+                        left.push(o);
+                    }
                 }
             }
         }
-        let mut borders: Vec<(u32, u32, Border)> = next.iter().enumerate().flat_map(|(a, n)| n.iter().map(move |(b, e)| (a as u32, *b, *e))).filter(|(a, b, _)| a < b).collect();
+        let mut nodes = vec![Node { up: NONE, area: 0.0, held: 0.0 }; number as usize];
+        (0..count).for_each(|t| nodes[patch[t] as usize].area += area[t]);
+        let top: Vec<u32> = pieces
+            .iter()
+            .map(|own| {
+                if let [one] = own[..] {
+                    return one;
+                }
+                let id = nodes.len() as u32;
+                own.iter().for_each(|p| nodes[*p as usize].up = id);
+                nodes.push(Node { up: NONE, area: own.iter().map(|p| nodes[*p as usize].area).sum(), held: 0.0 });
+                id
+            })
+            .collect();
+
+        let mut next: Vec<HashMap<u32, Border>> = vec![HashMap::new(); nodes.len()];
+        let mut there: HashMap<(u32, u32), Border> = HashMap::new();
+        for t in 0..count {
+            for k in (0..3).filter(|&k| s.nb[t][k] != NONE) {
+                let o = s.nb[t][k] as usize;
+                if patch[o] == patch[t] {
+                    continue;
+                }
+                let long = m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize]);
+                // All the way from one middle to the other, so a groove counts too.
+                let fold = (folded[t] + folded[o] + (-turn(t, o)).max(0.0) - SLIGHT).clamp(0.0, DEEP);
+                let step = keen[t].angle_between(keen[o]);
+                let border = Border { long, fold: long * fold, bend: long * step.max(face(t).angle_between(face(o))), step: long * step };
+                if patch[t] < patch[o] {
+                    there.entry((patch[t], patch[o])).or_default().add(border);
+                }
+                if whole[o] != whole[t] {
+                    next[top[whole[t] as usize] as usize].entry(top[whole[o] as usize]).or_default().add(border);
+                }
+            }
+        }
+        // Dividing a patch never joins anything: each part of a border folds as the whole of it
+        // does, and bends at least as much.
+        let of: Vec<u32> = (0..number).map(|p| if nodes[p as usize].up == NONE { p } else { nodes[p as usize].up }).collect();
+        let mut borders: Vec<(u32, u32, Border)> = there
+            .into_iter()
+            .map(|((a, b), mut e)| {
+                if let Some(whole) = next[of[a as usize] as usize].get(&of[b as usize]) {
+                    let share = e.long / whole.long.max(1e-300);
+                    (e.fold, e.step) = (whole.fold * share, whole.step * share);
+                    e.bend = e.bend.max(e.step);
+                }
+                (a, b, e)
+            })
+            .collect();
         borders.sort_unstable_by_key(|(a, b, _)| (*a, *b));
 
         // The least firm border gives way first, over and over.
-        for (a, b, e) in &borders {
-            heap.push(Item(e.firm(nodes[*a as usize].area, nodes[*b as usize].area, all), *a, *b));
+        for (a, n) in next.iter().enumerate() {
+            for (b, e) in n.iter().filter(|(b, _)| a < **b as usize) {
+                heap.push(Item(e.firm(nodes[a].area, nodes[*b as usize].area, all), a as u32, *b));
+            }
         }
         while let Some(Item(firm, a, b)) = heap.pop() {
             let [na, nb] = [a, b].map(|i| nodes[i as usize].clone());
@@ -243,7 +401,7 @@ impl Areas {
             }
             next.push(both);
         }
-        Areas { patch, count: starts.len() as u32, nodes: Arc::new(nodes), borders, all, read: all }
+        Areas { flat: level_patches(m, &patch, number), patch, count: number, nodes: Arc::new(nodes), borders, all, read: all }
     }
 
     /// Whether both were read from the same surface, however its triangles were divided since.
@@ -299,7 +457,7 @@ impl Areas {
 
     /// The same areas on a surface with other triangles.
     pub fn on(&self, patch: Vec<u32>) -> Areas {
-        Areas { patch, count: self.count, nodes: self.nodes.clone(), borders: self.borders.clone(), all: self.all, read: self.read }
+        Areas { patch, count: self.count, nodes: self.nodes.clone(), flat: self.flat.clone(), borders: self.borders.clone(), all: self.all, read: self.read }
     }
 
     /// The same areas on a piece of the surface, so that cutting one part off changes nothing about
@@ -376,14 +534,15 @@ impl Areas {
                     let inward = (b - a).dot(s.m.centroid(o) - s.m.centroid(t)) < 0.0;
                     let fold = if inward { (a.dot(b).clamp(-1.0, 1.0).acos() - SLIGHT).clamp(0.0, DEEP) } else { 0.0 };
                     // Seen from one side only, and the first time from both.
-                    there.entry((patch[t], patch[o])).or_default().add(Border { long: long * 2.0, fold: long * 2.0 * fold, bend: long * 2.0 * a.angle_between(b) });
+                    let bend = long * 2.0 * a.angle_between(b);
+                    there.entry((patch[t], patch[o])).or_default().add(Border { long: long * 2.0, fold: long * 2.0 * fold, bend, step: bend });
                 }
             }
         }
         let mut borders: Vec<(u32, u32, Border)> = self.borders.iter().filter(|(a, b, _)| there.remove(&(*a, *b)).is_some()).copied().collect();
         borders.extend(there.into_iter().map(|((a, b), e)| (a, b, e)));
         borders.sort_unstable_by_key(|(a, b, _)| (*a, *b));
-        Some(Areas { patch, count, nodes: Arc::new(nodes), borders, all, read: self.read })
+        Some(Areas { flat: level_patches(&s.m, &patch, count), patch, count, nodes: Arc::new(nodes), borders, all, read: self.read })
     }
 
     /// Divides the model where areas stand apart most clearly, each weighed by its size. `level`
@@ -434,7 +593,7 @@ impl Areas {
     fn sweep(&self, division: &mut [u32], crumb: &[bool]) {
         let small = |a: u32| crumb[a as usize];
         let mut beside: HashMap<u32, HashMap<u32, f64>> = HashMap::new();
-        for (a, b, e) in self.borders.iter().filter(|(_, _, e)| e.bend <= SLIGHT * e.long && e.fold <= 0.0) {
+        for (a, b, e) in self.borders.iter().filter(|(_, _, e)| e.step <= SLIGHT * e.long && e.fold <= 0.0) {
             for (a, b) in [(*a, *b), (*b, *a)].map(|(a, b)| (division[a as usize], division[b as usize])).into_iter().filter(|(a, b)| a != b && small(*a)) {
                 *beside.entry(a).or_default().entry(b).or_default() += e.long;
             }
@@ -459,6 +618,8 @@ impl Areas {
     }
 
     /// Divides areas further where the surface bends more than `most`, down to single flat pieces.
+    /// What a finely rounded edge would leave as a crumb stays with what it runs on into, and a
+    /// flat side is one piece even if its halves were joined to different sides round the corner.
     fn by_bends(&self, division: &mut [u32], most: f64) {
         let mut up: Vec<u32> = (0..self.count).collect();
         fn root(up: &mut [u32], mut i: u32) -> u32 {
@@ -469,9 +630,31 @@ impl Areas {
             i
         }
         for (a, b, e) in &self.borders {
-            if division[*a as usize] == division[*b as usize] && e.bend <= most * e.long {
+            let flat = self.flat[*a as usize] && self.flat[*b as usize] && e.bend <= FLAT * e.long && e.fold <= 0.0;
+            if flat || division[*a as usize] == division[*b as usize] && e.bend <= most * e.long {
                 let (a, b) = (root(&mut up, *a), root(&mut up, *b));
                 up[a.max(b) as usize] = a.min(b);
+            }
+        }
+        let mut size = vec![0.0; self.count as usize];
+        (0..self.count).for_each(|p| size[root(&mut up, p) as usize] += self.nodes[p as usize].area);
+        let least = self.read / PATCHES * CRUMB;
+        let mut round: HashMap<u32, HashMap<u32, f64>> = HashMap::new();
+        for (a, b, e) in self.borders.iter().filter(|(a, b, e)| division[*a as usize] == division[*b as usize] && e.step <= most * e.long) {
+            let (a, b) = (root(&mut up, *a), root(&mut up, *b));
+            for (a, b) in [(a, b), (b, a)].into_iter().filter(|(a, b)| a != b && size[*a as usize] < least) {
+                *round.entry(a).or_default().entry(b).or_default() += e.long;
+            }
+        }
+        let mut crumbs: Vec<(u32, HashMap<u32, f64>)> = round.into_iter().collect();
+        crumbs.sort_unstable_by(|a, b| size[a.0 as usize].total_cmp(&size[b.0 as usize]).then(a.0.cmp(&b.0)));
+        for (a, n) in crumbs {
+            let Some((b, _)) = n.into_iter().max_by(|x, y| x.1.total_cmp(&y.1).then(y.0.cmp(&x.0))) else { continue };
+            let (a, b) = (root(&mut up, a), root(&mut up, b));
+            if a != b && size[a as usize] < least {
+                let both = size[a as usize] + size[b as usize];
+                up[a.max(b) as usize] = a.min(b);
+                size[a.min(b) as usize] = both;
             }
         }
         // Named after one of their patches, so names stay apart from those of joined areas.

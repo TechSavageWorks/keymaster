@@ -51,9 +51,10 @@ pub struct Parts {
     pub choice: Option<(Vec<usize>, usize)>,
     /// Part under the pointer.
     pub hover: Option<usize>,
-    /// Surface and part tinted on the graphics card.
-    tint: Option<(usize, usize)>,
-    /// The same part by itself, to show it on top of a planned cut.
+    /// Surface and part tinted on the graphics card, and whether what is picked already shows on
+    /// that surface, which then keeps its color.
+    tint: Option<(usize, usize, bool)>,
+    /// The same part by itself, to show it on top of a planned cut and of what is picked.
     pub over: Option<GpuMesh>,
 }
 
@@ -128,7 +129,11 @@ impl App {
 
     /// Adds the part under the pointer to what is selected, or takes it out again.
     pub fn take_part_too(&mut self, eye: DVec3, dir: DVec3) {
-        if !self.prefs.whole || self.busy.is_some() || !(self.plane.is_some() || self.paint_shown()) {
+        // Until the last click is worked in, another would start over.
+        if self.busy.is_some() {
+            return;
+        }
+        if !self.prefs.whole || !(self.plane.is_some() || self.paint_shown()) {
             return self.take_part(eye, dir);
         }
         let Some(p) = self.current().filter(|p| !p.pin) else { return };
@@ -249,12 +254,12 @@ impl App {
 
     fn show_tint(&mut self, part: Option<usize>) {
         let key = self.current().map(|p| Arc::as_ptr(&p.surf) as usize).filter(|k| self.gpu.contains_key(k));
-        let want = key.zip(part);
+        let want = key.zip(part).map(|(k, i)| (k, i, self.paint_shown()));
         if self.natural.tint == want {
             return;
         }
         self.natural.over = None;
-        if let Some((k, _)) = self.natural.tint.take() {
+        if let Some((k, ..)) = self.natural.tint.take() {
             if Some(k) != want.map(|w| w.0) {
                 let n = self.parts.iter().find(|p| Arc::as_ptr(&p.surf) as usize == k).map(|p| p.mesh().t.len());
                 if let (Some(g), Some(n)) = (self.gpu.get(&k), n) {
@@ -265,13 +270,13 @@ impl App {
                 }
             }
         }
-        if let (Some((k, i)), Some(f), Some(p)) = (want, self.found(), self.current()) {
+        if let (Some((k, i, picked)), Some(f), Some(p)) = (want, self.found(), self.current()) {
             let on = f.mask(&p.surf, i);
             let m = &p.surf.m;
             // Triangles at the joint are colored up to it, all others whole: an arm hangs lower than
             // the waist and still comes off with the chest.
             let crossed = f.joint(i).map_or(vec![], |j| crossed(m, &on, j));
-            if let Some(g) = self.gpu.get(&k) {
+            if let Some(g) = self.gpu.get(&k).filter(|_| !picked) {
                 self.render.paint_part(g, &on, &crossed);
             }
             let own: Vec<usize> = (0..on.len()).filter(|&t| on[t]).collect();

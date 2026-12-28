@@ -5,14 +5,14 @@
 //! sort the pieces, and cap both sides with the same surface.
 
 use crate::bvh::Bvh;
-use crate::cap::{self, Frame};
+use crate::cap::{self, Filled, Frame};
 use crate::mesh::{Aabb, TriMesh, NONE};
 use crate::select::Surface;
 use crate::shells::{contact, tolerance, Shells};
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// A closed line where a cut crosses the surface.
 #[derive(Clone, Debug)]
@@ -175,6 +175,16 @@ pub struct Toward {
     pub d: DVec3,
 }
 
+/// What a cut round a painted area needs for its faces.
+#[derive(Clone, Copy)]
+struct Curved<'a> {
+    tree: &'a Bvh,
+    toward: &'a [Toward],
+    /// The faces found so far, by the size and first spot of their seams. Cutting again without the
+    /// crumbs asks for most of them a second time, and a long seam takes seconds.
+    known: &'a Mutex<HashMap<Vec<(usize, [u64; 3])>, (Frame, Filled)>>,
+}
+
 /// [`cut_painted`], where the faces at some seams leave their part free to go one way. Fails when
 /// there is no such face.
 pub fn cut_toward(s: &Surface, field: &[f64], toward: &[Toward]) -> Result<(Pieces, Vec<Ring>), CutError> {
@@ -183,7 +193,8 @@ pub fn cut_toward(s: &Surface, field: &[f64], toward: &[Toward]) -> Result<(Piec
     /// So is one up to this share, at a ring that is short next to the longest.
     const SMALL: f64 = 2e-3;
     let (m, nb) = (&s.m, &s.nb);
-    let cut = |chosen: Option<&[usize]>| cut_within(m, nb, s.shells(), field, chosen, false, Reach::Painted, Some((&s.tree, toward)));
+    let known = Mutex::default();
+    let cut = |chosen: Option<&[usize]>| cut_within(m, nb, s.shells(), field, chosen, false, Reach::Painted, Some(Curved { tree: &s.tree, toward, known: &known }));
     let all = rings(m, nb, field);
     let whole = cut(None)?;
     let (total, long) = (m.volume(), all.first().map_or(0.0, |r| r.length));
@@ -392,7 +403,7 @@ pub fn cut_shells(
 /// [`cut_shells`], where curved faces keep inside the model when its tree is given.
 #[allow(clippy::too_many_arguments)]
 fn cut_within(
-    m: &TriMesh, nb: &[[u32; 3]], shells: &Shells, field: &[f64], chosen: Option<&[usize]>, flat: bool, reach: Reach, curved: Option<(&Bvh, &[Toward])>,
+    m: &TriMesh, nb: &[[u32; 3]], shells: &Shells, field: &[f64], chosen: Option<&[usize]>, flat: bool, reach: Reach, curved: Option<Curved>,
 ) -> Result<Pieces, CutError> {
     if nb.iter().any(|n| n.contains(&NONE)) {
         return Err(CutError::OpenMesh);
@@ -519,33 +530,41 @@ fn cut_within(
     };
     let mut out = Pieces::default();
     let mut faces: Vec<CutFace> = Vec::new();
-    for group in group_rings(m, &f, &rings) {
-        let outer: Vec<DVec3> = rings[group[0]].p.clone();
+    let groups = group_rings(m, &f, &rings);
+    let side = |t: usize| match m.t[t].map(|k| f[k as usize] >= 0.0) {
+        [true, true, true] => 1,
+        [false, false, false] => -1,
+        _ => 0,
+    };
+    let face = |group: &Vec<usize>| -> Result<(Vec<Vec<DVec3>>, Frame, Filled), CutError> {
         // Rings run the way the positive piece's cap does.
         let loops: Vec<Vec<DVec3>> = group.iter().map(|&r| rings[r].p.clone()).collect();
-        let ids: Vec<u32> = group.iter().flat_map(|&r| ring_verts[r].iter().copied()).collect();
-        let c = outer.iter().sum::<DVec3>() / outer.len() as f64;
+        let c = loops[0].iter().sum::<DVec3>() / loops[0].len() as f64;
         let frame = Frame::new(c, cap::loop_normal(&loops[0]));
-        let side = |t: usize| match m.t[t].map(|k| f[k as usize] >= 0.0) {
-            [true, true, true] => 1,
-            [false, false, false] => -1,
-            _ => 0,
-        };
         // The face looks away from the positive piece.
-        let (frame, filled) = match curved.filter(|_| !flat) {
-            Some((tree, toward)) => {
-                let on = toward.iter().find(|w| w.spot.is_none_or(|s| loops.iter().flatten().any(|p| p.distance_squared(s) < 1e-12)));
-                let led = on.and_then(|w| {
-                    let frame = Frame::new(c, -w.d);
-                    cap::along(&loops, &frame, m, tree, &side).map(|r| (frame, r.0))
-                });
-                if on.is_some() && led.is_none() && rings[group[0]].length > all[0].length * SHORT {
-                    return Err(CutError::NoWay);
-                }
-                led.unwrap_or_else(|| cap::fitted(&loops, &frame, m, tree, &side))
-            }
-            None => (frame, cap::fill(&loops, &frame, !flat)),
+        let Some(on) = curved.filter(|_| !flat) else {
+            let filled = cap::fill(&loops, &frame, !flat);
+            return Ok((loops, frame, filled));
         };
+        let key: Vec<(usize, [u64; 3])> = loops.iter().map(|l| (l.len(), l[0].to_array().map(f64::to_bits))).collect();
+        if let Some((frame, filled)) = on.known.lock().unwrap().get(&key) {
+            return Ok((loops, *frame, filled.clone()));
+        }
+        let way = on.toward.iter().find(|w| w.spot.is_none_or(|s| loops.iter().flatten().any(|p| p.distance_squared(s) < 1e-12)));
+        let led = way.and_then(|w| {
+            let frame = Frame::new(c, -w.d);
+            cap::along(&loops, &frame, m, on.tree, &side).map(|r| (frame, r.0))
+        });
+        if way.is_some() && led.is_none() && rings[group[0]].length > all[0].length * SHORT {
+            return Err(CutError::NoWay);
+        }
+        let (frame, filled) = led.unwrap_or_else(|| cap::fitted(&loops, &frame, m, on.tree, &side));
+        on.known.lock().unwrap().insert(key, (frame, filled.clone()));
+        Ok((loops, frame, filled))
+    };
+    let filled = groups.par_iter().map(face).collect::<Result<Vec<_>, _>>()?;
+    for (group, (loops, frame, filled)) in groups.iter().zip(filled) {
+        let ids: Vec<u32> = group.iter().flat_map(|&r| ring_verts[r].iter().copied()).collect();
         if filled.rough {
             out.warnings.push("One cut face folds over itself. Try moving the cut a little.".into());
         }

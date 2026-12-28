@@ -437,7 +437,7 @@ impl App {
         if !self.prefs.whole {
             return hint(ui, "Click a narrow spot such as a wrist. Keymaster cuts the straightest way across it.");
         }
-        hint(ui, "Point at an arm, a helmet or a tail to see what comes off, then click. Shift+click adds another part. Switch to Paint to touch up the edge.");
+        hint(ui, "Point at an arm, a helmet or a tail, then click. Ctrl+click or Shift+click adds more parts or takes one out. Switch to Paint to touch up the edge.");
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 8.0) / 2.0;
             for (bigger, i, l, tip) in [(false, icon::MINUS, "Smaller part", "Just the hand, not the whole arm  ( [ )"), (true, icon::PLUS, "Bigger part", "The whole arm, not just the hand  ( ] )")] {
@@ -770,7 +770,8 @@ impl App {
 
     fn go(&mut self, ui: &mut Ui) {
         let pal = theme::of(ui);
-        let missed = self.paint.as_ref().map_or(0, |p| p.missed.1);
+        // A whole part has no gaps: what looks like one is where it ends.
+        let missed = self.paint.as_ref().filter(|_| self.tool != Tool::Part).map_or(0, |p| p.missed.1);
         // The cut worked before its seam was moved.
         let moved = self.blocked() && self.paint.as_ref().is_some_and(|p| p.shift != 0.0);
         let (text, col) = if let Some(b) = self.busy {
@@ -823,7 +824,7 @@ impl App {
                     } else if bare > 0 {
                         (format!("{n} parts, {keys}. {bare} {} too small for one.", if bare == 1 { "place where they meet is" } else { "places where they meet are" }), pal.muted)
                     } else {
-                        (format!("{} Press Cut to make {n} parts, held in line by {keys}.", if p.stray { "Loose patches of paint are left out." } else { "Not cut yet." }), pal.good)
+                        (format!("{} Press Cut to make {n} parts, held in line by {keys}.", if !p.left.is_empty() { "What is red is too flat for a part and stays on." } else if p.stray { "Loose patches of paint are left out." } else { "Not cut yet." }), pal.good)
                     }
                 }
                 None => (
@@ -860,7 +861,11 @@ impl App {
                 if primary(ui, icon::PAINT_BUCKET, &if missed == 1 { "Fill the gap".into() } else { format!("Fill {missed} gaps") }, true).clicked() {
                     self.fill_gaps();
                 }
-            } else if primary(ui, icon::HAND_POINTING, "Take the whole part instead", true).clicked() {
+            } else if self.can_resize_part(true) {
+                if primary(ui, icon::PLUS, "Bigger part", true).clicked() {
+                    self.resize_part(true);
+                }
+            } else if self.tool != Tool::Part && primary(ui, icon::HAND_POINTING, "Take the whole part instead", true).clicked() {
                 self.whole_part_instead();
             }
         }
@@ -1063,7 +1068,7 @@ impl App {
                         ("Enter", "Cut"),
                         ("Esc", "Clear what is set up"),
                         ("[ and ]", "Smaller or bigger part, area or brush"),
-                        ("Shift+click with Part", "Add a part, or take it out"),
+                        ("Ctrl or Shift+click with Part", "Add a part, or take it out"),
                         ("E, or Shift while painting", "Erase instead of paint"),
                         ("+ and -", "Grow or shrink what is painted"),
                         ("Ctrl+click, Ctrl+J", "Choose more parts, combine them"),

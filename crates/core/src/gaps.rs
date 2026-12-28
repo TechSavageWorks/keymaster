@@ -67,16 +67,14 @@ impl Surface {
         n
     }
 
-    /// The painted area without anything but its largest connected piece, if there is more to it.
-    pub fn largest_area(&self, on: &[bool]) -> Option<Vec<bool>> {
+    /// The connected areas the paint is made of, largest first.
+    pub fn separate_areas(&self, on: &[bool]) -> Vec<Vec<usize>> {
         let mut seen: Vec<bool> = on.iter().map(|o| !o).collect();
-        let mut best: (f64, Vec<usize>) = (0.0, vec![]);
-        let mut pieces = 0;
+        let mut out: Vec<(f64, Vec<usize>)> = Vec::new();
         for first in 0..on.len() {
             if std::mem::replace(&mut seen[first], true) {
                 continue;
             }
-            pieces += 1;
             let (mut list, mut i) = (vec![first], 0);
             while i < list.len() {
                 for &o in self.nb[list[i]].iter().filter(|o| **o != NONE) {
@@ -86,16 +84,10 @@ impl Surface {
                 }
                 i += 1;
             }
-            let size = self.area(&list);
-            if size > best.0 {
-                best = (size, list);
-            }
+            out.push((self.area(&list), list));
         }
-        (pieces > 1).then(|| {
-            let mut out = vec![false; on.len()];
-            best.1.into_iter().for_each(|t| out[t] = true);
-            out
-        })
+        out.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.into_iter().map(|a| a.1).collect()
     }
 
     fn holes(&self, on: &[bool]) -> Vec<usize> {

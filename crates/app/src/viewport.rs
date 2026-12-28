@@ -212,12 +212,12 @@ impl App {
                 offset: self.part_offset(p),
                 color: rgba(PARTS[p.color % PARTS.len()]),
                 // With the Part tool that is what the pointer is over, unless paint came along.
-                paint: if self.tool.painting() || self.natural.hover.is_none() { paint } else { accent },
+                paint: if self.tool.painting() || self.paint_shown() || self.natural.hover.is_none() { paint } else { accent },
                 act: if matches!(self.drag, Drag::Frame { .. }) && self.selected == Some(p.id) { Act::Framed } else { Act::Still },
                 glow: if on && !self.also.is_empty() { 0.3 } else if on && quiet { 0.10 } else { 0.0 },
                 kind: ItemKind::Part,
                 until: match tint {
-                    Some((o, n)) if self.selected == Some(p.id) => Some((n, n.dot(o + self.part_offset(p)))),
+                    Some((o, n)) if self.selected == Some(p.id) && !self.paint_shown() => Some((n, n.dot(o + self.part_offset(p)))),
                     // Paint from another tool would look like a part being pointed at.
                     _ if self.tool == Tool::Part && !self.paint_shown() && (self.natural.hover.is_none() || self.selected != Some(p.id)) => Some((DVec3::ZERO, 1.0)),
                     _ => None,
@@ -231,6 +231,10 @@ impl App {
             }
         }
         let home = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
+        // The part under the pointer, over the pieces and over what is picked already.
+        if let Some(g) = self.natural.over.as_ref().filter(|_| (split || self.paint_shown()) && !self.pulled() && !self.pointed_is_taken()) {
+            items.push(Item { mesh: g, offset: home, color: accent, paint: accent, glow: 0.0, kind: ItemKind::Key, until: tint.map(|(o, n)| (n, n.dot(o + home))), act: Act::Over });
+        }
         if let Some(r) = ready {
             let main = r.plan.apart.iter().position(|by| *by == DVec3::ZERO).unwrap_or(0);
             let colors = self.current().map_or(vec![], |p| self.piece_colors(p, r.plan.pieces.parts.len(), main));
@@ -247,10 +251,9 @@ impl App {
                         act: Act::Still,
                     });
                 }
-                // The part under the pointer, over the pieces.
-                if let Some(g) = self.natural.over.as_ref().filter(|_| !self.pulled() && !self.pointed_is_taken()) {
-                    items.push(Item { mesh: g, offset: home, color: accent, paint: accent, glow: 0.0, kind: ItemKind::Key, until: tint.map(|(o, n)| (n, n.dot(o + home))), act: Act::Over });
-                }
+            }
+            if let Some(g) = r.left.as_ref().filter(|_| split && !self.pulled()) {
+                items.push(Item { mesh: g, offset: home, color: rgba(pal.bad), paint: accent, glow: 0.0, kind: ItemKind::Key, until: None, act: Act::Faces });
             }
             for (g, j) in r.keys.iter().zip(&r.plan.joints) {
                 let f = &r.plan.pieces.faces[j.face];
@@ -546,14 +549,14 @@ impl App {
             return None;
         }
         let (id, ..) = self.part_at(rect, at)?;
-        if mods.command && self.parts.len() > 1 {
+        if mods.command && self.parts.len() > 1 && !self.adds(id, mods) {
             return Some(if self.is_chosen(id) { "Leave this part out" } else { "Choose this part too" });
         }
         if self.tool != Tool::Part || !self.prefs.whole || self.selected != Some(id) || self.natural.hover.is_none() {
             return None;
         }
-        if !mods.shift || !(self.plane.is_some() || self.paint_shown()) {
-            return (!self.pointed_is_taken()).then_some("Click to pick this part");
+        if !(self.plane.is_some() || self.paint_shown()) {
+            return Some("Click to pick this part");
         }
         let painted = || {
             let (o, d) = self.split_ray(rect, at).or_else(|| self.part_at(rect, at).map(|h| (h.1, h.2)))?;
@@ -561,7 +564,18 @@ impl App {
             p.surf.pick(o, d).map(|h| p.mask[h.tri])
         };
         let taken = if self.plane.is_some() { self.pointed_is_taken() } else { painted() == Some(true) };
-        Some(if taken { "Take this out of the cut" } else { "Add this to the cut" })
+        Some(match (self.adds(id, mods), taken) {
+            (true, true) => "Click to take this one out",
+            (true, false) => "Click to add this one",
+            (false, true) => "Picked. Hold Ctrl or Shift to take it out",
+            (false, false) => "Click to pick this instead. Hold Ctrl or Shift to add it",
+        })
+    }
+
+    /// Whether a click with the Part tool adds to what is picked or takes out of it. On a part that
+    /// isn't being cut, Ctrl chooses that part as well.
+    fn adds(&self, id: u64, mods: Modifiers) -> bool {
+        self.tool == Tool::Part && self.prefs.whole && self.selected == Some(id) && self.also.is_empty() && (mods.shift || mods.command)
     }
 
     fn next_stop(&self, rect: Rect, at: Pos2) -> Option<Pos2> {
@@ -828,8 +842,11 @@ impl App {
     }
 
     fn click(&mut self, rect: Rect, p: Pos2, mods: Modifiers) {
-        if mods.command {
-            if let Some((id, ..)) = self.part_at(rect, p) {
+        // A planned cut shows the chosen part pulled apart, so clicks go to where it is seen.
+        let apart = self.split_ray(rect, p).filter(|_| self.tool == Tool::Part && self.also.is_empty()).zip(self.selected).map(|((o, d), id)| (id, o, d));
+        let on = apart.or_else(|| self.part_at(rect, p));
+        if mods.command && !on.is_some_and(|(id, ..)| self.adds(id, mods)) {
+            if let Some((id, ..)) = on {
                 self.choose_also(id);
             }
             return;
@@ -854,15 +871,13 @@ impl App {
                 return;
             }
         }
-        // A planned cut shows the chosen part pulled apart, so clicks go to where it is seen.
-        let apart = self.split_ray(rect, p).filter(|_| self.tool == Tool::Part && self.also.is_empty()).zip(self.selected);
-        let Some((id, o, d)) = apart.map(|((o, d), id)| (id, o, d)).or_else(|| self.part_at(rect, p)) else { return };
+        let Some((id, o, d)) = on else { return };
         let same = self.selected == Some(id) && self.also.is_empty();
         if !same {
             self.select(Some(id));
         }
         match self.tool {
-            Tool::Part if same && mods.shift => self.take_part_too(o, d),
+            Tool::Part if self.adds(id, mods) => self.take_part_too(o, d),
             Tool::Part => self.take_part(o, d),
             Tool::Outline if same => self.outline_click(o, d, false),
             Tool::Paint if same && self.prefs.brush.frame() => self.say("Hold the mouse button and drag to draw round what you want.", false),
