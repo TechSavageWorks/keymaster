@@ -62,9 +62,9 @@ fn smooth(x: f64, (from, to): (f64, f64)) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-type Key = [u64; 3];
+pub(crate) type Key = [u64; 3];
 
-fn key(p: DVec3) -> Key {
+pub(crate) fn key(p: DVec3) -> Key {
     // Zero has two signs.
     p.to_array().map(|x| (x + 0.0).to_bits())
 }
@@ -84,7 +84,7 @@ pub fn recess(p: &mut Pieces, m: &TriMesh, tree: &Bvh, r: &Recess) {
 }
 
 /// The triangles of a part that make up a cut face.
-fn capped(part: &TriMesh, on: &HashSet<Key>, tris: &HashSet<[Key; 3]>) -> Vec<bool> {
+pub(crate) fn capped(part: &TriMesh, on: &HashSet<Key>, tris: &HashSet<[Key; 3]>) -> Vec<bool> {
     let hit: Vec<bool> = part.v.par_iter().map(|p| on.contains(&key(*p))).collect();
     part.t
         .par_iter()
@@ -99,14 +99,14 @@ fn capped(part: &TriMesh, on: &HashSet<Key>, tris: &HashSet<[Key; 3]>) -> Vec<bo
 }
 
 /// A closed line and how far along it each corner lies.
-struct Line {
-    p: Vec<DVec3>,
-    along: Vec<f64>,
-    whole: f64,
+pub(crate) struct Line {
+    pub p: Vec<DVec3>,
+    pub along: Vec<f64>,
+    pub whole: f64,
 }
 
 impl Line {
-    fn new(p: Vec<DVec3>) -> Line {
+    pub fn new(p: Vec<DVec3>) -> Line {
         let (mut along, mut whole) = (Vec::with_capacity(p.len()), 0.0);
         for i in 0..p.len() {
             along.push(whole);
@@ -121,7 +121,7 @@ impl Line {
         a.lerp(b, ((s - self.along[i]) / a.distance(b).max(1e-12)).clamp(0.0, 1.0))
     }
     /// The corners up to `reach` away along it, and at least the ones next to it.
-    fn near(&self, i: usize, reach: f64) -> Vec<usize> {
+    pub fn near(&self, i: usize, reach: f64) -> Vec<usize> {
         let n = self.p.len();
         let far = |k: usize| {
             let d = (self.along[k % n] - self.along[i]).abs();
@@ -132,7 +132,7 @@ impl Line {
         std::iter::once(i).chain(on).chain(back).collect()
     }
     /// Which way it runs there, over `reach` to both sides, so that crumbs in it don't matter.
-    fn way(&self, s: f64, reach: f64) -> DVec3 {
+    pub fn way(&self, s: f64, reach: f64) -> DVec3 {
         (self.at(s + reach) - self.at(s - reach)).normalize_or_zero()
     }
 }
@@ -448,21 +448,21 @@ fn spread(t: &[[u32; 3]], deep: &[f64], count: usize) -> Vec<f64> {
 }
 
 /// A recess worked out: the seam, and the corners of the floor below it, the rim's first.
-struct Shape {
-    rim: Vec<DVec3>,
+pub(crate) struct Shape {
+    pub rim: Vec<DVec3>,
     /// Where the floor lies below the seam. Elsewhere both share a corner.
-    moved: Vec<bool>,
-    hole: Vec<DVec3>,
-    plug: Vec<DVec3>,
+    pub moved: Vec<bool>,
+    pub hole: Vec<DVec3>,
+    pub plug: Vec<DVec3>,
     /// The wall and the floor, over the rim and then the corners below.
-    tris: Vec<[u32; 3]>,
-    inward: Vec<DVec3>,
-    way: DVec3,
-    a_goes: bool,
+    pub tris: Vec<[u32; 3]>,
+    pub inward: Vec<DVec3>,
+    pub way: DVec3,
+    pub a_goes: bool,
 }
 
 /// The wall from the seam down, then the floor.
-fn walled(floor: &[[u32; 3]], moved: &[bool]) -> Vec<[u32; 3]> {
+pub(crate) fn walled(floor: &[[u32; 3]], moved: &[bool]) -> Vec<[u32; 3]> {
     let n = moved.len() as u32;
     let to = |k: u32| if k < n && !moved[k as usize] { k } else { k + n };
     let mut t: Vec<[u32; 3]> = floor.iter().map(|t| t.map(to)).collect();
@@ -473,7 +473,7 @@ fn walled(floor: &[[u32; 3]], moved: &[bool]) -> Vec<[u32; 3]> {
     t
 }
 
-fn build(f: &CutFace, (pa, pb): (&TriMesh, &TriMesh), caps: (&[bool], &[bool]), s: &Shape) -> Option<(CutFace, TriMesh, TriMesh)> {
+pub(crate) fn build(f: &CutFace, (pa, pb): (&TriMesh, &TriMesh), caps: (&[bool], &[bool]), s: &Shape) -> Option<(CutFace, TriMesh, TriMesh)> {
     /// Half the thickness a fill has where both sides meet.
     const HAIR: f64 = 1e-3;
     let n = s.rim.len() as u32;
@@ -526,7 +526,7 @@ fn build(f: &CutFace, (pa, pb): (&TriMesh, &TriMesh), caps: (&[bool], &[bool]), 
 }
 
 /// The corners where a surface runs through itself, unless it is by less than anyone can see.
-fn crossings(m: &TriMesh) -> Vec<u32> {
+pub(crate) fn crossings(m: &TriMesh) -> Vec<u32> {
     const SEEN: f64 = 0.01;
     let tree = Bvh::new(m);
     let mut out: Vec<u32> = (0..m.t.len())

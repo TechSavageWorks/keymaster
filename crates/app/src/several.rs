@@ -94,7 +94,7 @@ pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan
         // on what the first left.
         if let Some(both) = side_by_side(s, &sum.pieces, &p.pieces) {
             sum.pieces = both;
-            add(sum, p.rings, p.edge, p.layer, p.stray, p.fit);
+            add(sum, p.rings, p.edge, p.layer, p.stray, p.fit, p.stays);
             continue;
         }
         let body = body_under(s, g, &sum.pieces);
@@ -104,7 +104,7 @@ pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan
         match plan_area(&from, &painted(on), k, matches!(p.fit, Fit::InTwo | Fit::BitStays)).ok().filter(solid) {
             Some(next) => {
                 sum.pieces = joined(std::mem::take(&mut sum.pieces), body, next.pieces);
-                add(sum, p.rings, p.edge, next.layer, next.stray, next.fit);
+                add(sum, p.rings, p.edge, next.layer, next.stray, next.fit, next.stays);
             }
             None => left.extend(g),
         }
@@ -119,11 +119,14 @@ pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan
     Some(Ok(plan))
 }
 
-fn add(sum: &mut Plan, rings: Vec<Vec<DVec3>>, edge: Edge, layer: Option<f64>, stray: bool, fit: Fit) {
+fn add(sum: &mut Plan, rings: Vec<Vec<DVec3>>, edge: Edge, layer: Option<f64>, stray: bool, fit: Fit, stays: Option<TriMesh>) {
     sum.rings.extend(rings);
     sum.edge.extend(edge);
     sum.layer = [sum.layer, layer].into_iter().flatten().reduce(f64::min);
     sum.stray |= stray;
+    if let Some(more) = &stays {
+        sum.stays.get_or_insert_default().append(more);
+    }
     sum.fit = [Fit::Stuck, Fit::InTwo, Fit::BitStays].into_iter().find(|f| [sum.fit, fit].contains(f)).unwrap_or(Fit::Slides);
 }
 

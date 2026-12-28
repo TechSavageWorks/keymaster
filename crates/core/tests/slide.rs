@@ -7,7 +7,7 @@ use keymaster_core::mesh::box_mesh;
 use keymaster_core::recess::{recess, Recess};
 use keymaster_core::seat::seat;
 use keymaster_core::select::Surface;
-use keymaster_core::slide::{cut, divided, ways, Cut, Pair, Seam};
+use keymaster_core::slide::{cut, divided, eased, ways, Cut, Pair, Seam};
 use keymaster_core::TriMesh;
 
 const SEAM: Seam = Seam { rounds: 1, shift: 0.0 };
@@ -97,7 +97,7 @@ fn what_hooks_round_the_rest_comes_off_in_two() {
     assert!(ways(&plain).iter().any(|w| !w.2.free()), "in one part it can't come off");
     let one = cut(&s, &field).unwrap();
     assert_eq!(one.stuck.len(), 1, "with no other face either");
-    let two = divided(&s, &on, &one, SEAM).expect("two parts that come off");
+    let two = divided(&s, &on, &one, SEAM, true).expect("two parts that come off");
     assert_eq!(two.pieces.parts.len(), 3);
     assert_eq!(two.pieces.positive, [true, true, false]);
     assert!(two.less.is_none());
@@ -117,8 +117,44 @@ fn a_small_hook_stays_behind() {
     });
     let one = cut(&s, &s.seam_moved(&on, 1, 0.0)).unwrap();
     assert_eq!(one.stuck.len(), 1);
-    let got = divided(&s, &on, &one, SEAM).expect("a cut that comes off");
+    let got = divided(&s, &on, &one, SEAM, true).expect("a cut that comes off");
     let less = got.less.clone().expect("less than what was painted");
     assert!(less.iter().zip(&on).all(|(l, o)| *o || !*l));
     check(&s, got);
+}
+
+/// A block standing in a niche, with a small catch of the body that hangs down behind it.
+#[test]
+fn a_part_that_hooks_a_little_stays_one_piece() {
+    let b = |lo: [f64; 3], hi: [f64; 3]| box_mesh(DVec3::from(lo), DVec3::from(hi));
+    let body = b([-14.0, -10.0, -10.0], [14.0, 10.0, 30.0]);
+    let around = [
+        b([-10.0, 9.0, 0.0], [10.0, 20.0, 20.0]),
+        // The niche: both sides and the floor.
+        b([-14.0, 9.0, -10.0], [-10.5, 21.0, 30.0]),
+        b([10.5, 9.0, -10.0], [14.0, 21.0, 30.0]),
+        b([-14.0, 9.0, -10.0], [14.0, 21.0, -0.5]),
+        // The catch.
+        b([-2.0, 9.0, 21.0], [2.0, 23.0, 24.0]),
+        b([-2.0, 20.6, 18.5], [2.0, 23.0, 24.0]),
+    ];
+    let m = keymaster_core::solid::combine(&body, &around, &[]).unwrap();
+    let whole = m.volume();
+    let s = fine(m, 2.0);
+    let on = paint(&s, |c| c.x.abs() < 10.0 + 1e-6 && c.y > 10.0 + 1e-6 && c.y < 20.0 + 1e-6 && c.z > -1e-6 && c.z < 20.0 + 1e-6);
+    let field = s.seam_moved(&on, 1, 0.0);
+    let c = cut(&s, &field).unwrap();
+    assert!(!c.stuck.is_empty(), "nothing gets stuck here, so there is nothing to test");
+    let c = eased(&s, &field, &c).expect("one piece should work");
+    assert_eq!(c.pieces.parts.len(), 2);
+    for p in &c.pieces.parts {
+        assert!(p.health().closed() && p.volume() > 0.0);
+    }
+    let sum: f64 = c.pieces.parts.iter().map(|p| p.volume()).sum();
+    assert!((sum - whole).abs() < whole * 1e-4, "{sum} of {whole}");
+    let w = ways(&c.pieces);
+    assert!(w.iter().all(|w| w.2.free()), "{w:?}");
+    assert!(c.pieces.faces.iter().any(|f| f.keys));
+    let stays = c.stays.unwrap();
+    assert!(stays.bits.volume() > 1.0 && !stays.line.is_empty());
 }

@@ -207,6 +207,7 @@ impl Prefs {
             thinnest: self.material().thinnest,
             recess: if self.sturdy { self.material().recess } else { 0.0 },
             slide: self.slide,
+            two: false,
             magnet_width: self.magnet_width,
             magnet_height: self.magnet_height,
             swap,
@@ -221,6 +222,8 @@ pub struct Paint {
     pub undo: Vec<(Arc<Surface>, Vec<bool>)>,
     /// How far the seam is moved outward from the edge of the paint, mm.
     pub shift: f64,
+    /// The part may come off in two, where it would get stuck in one.
+    pub two: bool,
     /// Corners clicked with the outline tool.
     pub stops: Vec<u32>,
     pub line: Vec<u32>,
@@ -243,7 +246,7 @@ pub struct Paint {
 
 impl Paint {
     fn new(s: &Arc<Surface>) -> Paint {
-        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], shift: 0.0, stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, framed: None, looking: false, missed: Default::default(), marked: false, asked: false }
+        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], shift: 0.0, two: false, stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, framed: None, looking: false, missed: Default::default(), marked: false, asked: false }
     }
     pub fn any(&self) -> bool {
         self.mask.iter().any(|m| *m)
@@ -292,6 +295,8 @@ pub struct Ready {
     pub keys: Vec<GpuMesh>,
     /// What is painted but can't come off.
     pub left: Option<GpuMesh>,
+    /// What of the paint stays on the model, in the color of that.
+    pub stays: Option<GpuMesh>,
 }
 
 pub struct App {
@@ -643,7 +648,8 @@ impl App {
             let keys = self.key_meshes(&plan);
             let m = &plan.surf.m;
             let left = (!plan.left.is_empty()).then(|| self.render.upload(&TriMesh::from_shared(&m.v, plan.left.iter().map(|&t| m.t[t]).collect()), None));
-            Ready { plan, pieces, keys, left }
+            let stays = plan.stays.as_ref().map(|m| self.render.upload(m, None));
+            Ready { plan, pieces, keys, left, stays }
         }));
         self.mark_missed();
         self.repaint_mask();
@@ -845,7 +851,7 @@ impl App {
     pub fn preview(&mut self) {
         self.ticket += 1;
         self.peek = false;
-        let settings = self.prefs.settings(self.swap);
+        let settings = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
         let spec = match self.tool {
             t if t.planar() && !self.paint_shown() => self.plane.map(|(o, n)| Spec::Plane { o, n, only: self.only.clone() }),
             _ if self.paint_shown() => self.paint.as_ref().filter(|p| p.any()).map(|p| Spec::Painted {
@@ -871,7 +877,7 @@ impl App {
 
     /// Key settings changed: the cut stays, only the keys are placed again.
     pub fn refresh_keys(&mut self) {
-        let k = self.prefs.settings(self.swap);
+        let k = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
         // The gap round a part that is let into the other belongs to the cut.
         let same = |r: &Ready| r.plan.peel.is_none() && (r.plan.pieces.faces.iter().all(|f| f.fill.is_none()) || (r.plan.settings.gap, r.plan.settings.wall) == (k.gap, k.wall));
         let Some(Ok(mut r)) = self.ready.take_if(|r| matches!(r, Ok(r) if same(r))) else { return self.preview() };

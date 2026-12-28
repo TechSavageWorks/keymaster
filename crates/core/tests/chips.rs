@@ -73,3 +73,15 @@ fn a_clean_cut_stays_as_it_is() {
     let (s, mut p) = halves(block([0.0; 3], [20.0; 3]), &[block([-1.0, 8.0, 9.9], [1.5, 12.0, 13.0])]);
     assert!(cleared(&s, &mut p, 0.4).is_empty());
 }
+
+/// A thin ledge that runs on round a corner along the cut. Taken off bit by bit it would be ragged.
+#[test]
+fn an_even_ledge_is_not_bitten_into() {
+    let base = combine(&block([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]), &[block([-0.7, -0.7, 9.85], [20.0, 20.0, 10.0])], &[]).unwrap();
+    let whole = combine(&base, &[block([-0.7, -0.7, 10.0], [20.0, 20.0, 20.0])], &[]).unwrap();
+    let (s, mut p) = halves(whole, &[]);
+    let was = p.parts[low(&p)].volume();
+    let got = cleared(&s, &mut p, 0.4);
+    assert!(got.is_empty(), "{got:?}");
+    assert_eq!(p.parts[low(&p)].volume(), was);
+}

@@ -486,3 +486,26 @@ fn a_finely_rounded_edge_ends_the_smallest_area() {
     let got: f64 = (0..on.len()).filter(|&t| on[t]).map(|t| s.m.cross(t).length() / 2.0).sum();
     assert!(got > 6000.0, "{got} mm2 of a round side");
 }
+
+/// A painted strip nobody can see must not lead the seam across a bare face, but one that can be
+/// seen is there on purpose.
+#[test]
+fn slivers_do_not_lead_the_seam_astray() {
+    for (wide, stays) in [(0.005, false), (1.0, true)] {
+        let mut m = Surface::new(box_mesh(DVec3::ZERO, DVec3::new(20.0, 10.0, 20.0))).m;
+        for (o, n) in [(DVec3::X * 5.0, DVec3::X), (DVec3::X * (5.0 + wide), DVec3::X), (DVec3::Z * 10.0, DVec3::Z)] {
+            let s = Surface::new(m);
+            let none = vec![false; s.m.t.len()];
+            m = s.divided(o, n, &none).0;
+        }
+        let s = Surface::new(m);
+        let strip = |c: DVec3| c.z > 10.0 && c.y < 1e-9 && c.x > 5.0 && c.x < 5.0 + wide;
+        let on: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t)).map(|c| c.z < 10.0 || strip(c)).collect();
+        assert!((0..on.len()).any(|t| strip(s.m.centroid(t))));
+        let now = s.without_slivers(&on, 0.04);
+        assert_eq!(now.is_none(), stays);
+        if let Some(now) = now {
+            assert!((0..on.len()).all(|t| now[t] == (s.m.centroid(t).z < 10.0)), "just the sliver goes");
+        }
+    }
+}

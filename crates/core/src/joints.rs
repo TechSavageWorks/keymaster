@@ -55,6 +55,8 @@ pub struct Settings {
     pub recess: f64,
     /// Whether the cut has to let every part slide straight off the others.
     pub slide: bool,
+    /// Whether a part that gets stuck may be cut in two.
+    pub two: bool,
     pub magnet_width: f64,
     pub magnet_height: f64,
     /// Put pegs on the other piece.
@@ -77,6 +79,7 @@ impl Default for Settings {
             thinnest: 0.8,
             recess: 1.2,
             slide: true,
+            two: false,
             magnet_width: 6.0,
             magnet_height: 2.0,
             swap: false,

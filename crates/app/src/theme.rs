@@ -16,6 +16,8 @@ pub struct Palette {
     pub soft: Color32,
     pub good: Color32,
     pub bad: Color32,
+    /// Keys that a cut will get.
+    pub key: Color32,
     /// Taking paint away.
     pub erase: Color32,
     pub sky: [Color32; 2],
@@ -35,6 +37,7 @@ const DARK: Palette = Palette {
     soft: Color32::from_rgb(66, 55, 28),
     good: Color32::from_rgb(94, 205, 140),
     bad: Color32::from_rgb(255, 130, 116),
+    key: Color32::from_rgb(190, 120, 255),
     erase: Color32::from_rgb(255, 92, 122),
     sky: [Color32::from_rgb(52, 58, 69), Color32::from_rgb(24, 26, 32)],
     grid: Color32::from_rgb(92, 100, 116),
@@ -53,6 +56,7 @@ const LIGHT: Palette = Palette {
     soft: Color32::from_rgb(253, 236, 194),
     good: Color32::from_rgb(20, 122, 66),
     bad: Color32::from_rgb(190, 48, 34),
+    key: Color32::from_rgb(142, 62, 230),
     erase: Color32::from_rgb(222, 40, 84),
     sky: [Color32::from_rgb(226, 231, 239), Color32::from_rgb(190, 197, 209)],
     grid: Color32::from_rgb(140, 148, 164),

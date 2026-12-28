@@ -4,6 +4,7 @@ use crate::several;
 use keymaster_core::chips;
 use keymaster_core::cut::{self, Pieces};
 use keymaster_core::glam::{DAffine3, DVec3};
+use keymaster_core::inlay::inlay;
 use keymaster_core::joints::{self, Joint, Settings};
 use keymaster_core::layout::{Layout, Body};
 use keymaster_core::mesh::{Aabb, TriMesh};
@@ -130,7 +131,7 @@ pub enum Spec {
     },
 }
 
-const PATCH: &str = "This is only a flat patch of the surface, so there is nothing to cut off. Paint all the way round, or take the whole part.";
+const PATCH: &str = "Only a flat patch is painted. Paint the sides too, or take the whole part.";
 
 /// A checked cut, waiting for the person to press Cut.
 pub struct Plan {
@@ -143,6 +144,10 @@ pub struct Plan {
     pub rings: Vec<Vec<DVec3>>,
     /// Average thickness of a painted piece that is only the surface peeled off.
     pub peel: Option<f64>,
+    /// How far a part whose surface alone is painted goes into the model, to be solid.
+    pub sunk: Option<f64>,
+    /// Spots the paint missed that come off too.
+    pub filled: usize,
     /// Thickness of a layer the cut leaves that is too thin to print.
     pub layer: Option<f64>,
     /// Some of the paint is no more than patches and isn't cut off.
@@ -153,6 +158,10 @@ pub struct Plan {
     pub fit: Fit,
     /// Where the cut doesn't run along the edge of the paint itself.
     pub edge: Edge,
+    /// What of the paint stays on the model, so that the rest comes off in one piece.
+    pub stays: Option<TriMesh>,
+    /// Where a part gets stuck.
+    pub caught: Vec<DVec3>,
     /// How far each piece moves away from where the part stands, to be clear of everything else.
     pub apart: Vec<DVec3>,
 }
@@ -239,8 +248,44 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
     }
     // Areas that don't work out together may each by itself, and a patch painted elsewhere by
     // accident shouldn't stand in the way of the rest.
-    several::one_by_one(s, spec, k, all.as_ref().ok()).unwrap_or(all)
+    let all = several::one_by_one(s, spec, k, all.as_ref().ok()).unwrap_or(all);
+    if matches!(&all, Ok(p) if p.peel.is_none()) {
+        return all;
+    }
+    solved(s, spec, k).map_or(all, Ok)
 }
+
+/// What is painted can't come off as it is, so this works out what was meant: spots that were
+/// missed come off too, and what is only a surface goes into the model until it is a solid part.
+fn solved(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Option<Plan> {
+    /// Widest gap that is taken for a slip, as a share of the model. Larger ones are up to the
+    /// person, who sees them in red.
+    const SLIP: f64 = 0.01;
+    let Spec::Painted { mask, smooth, flat, shift } = spec else { return None };
+    if !mask.contains(&true) || !mask.contains(&false) {
+        return None;
+    }
+    let missed = s.gaps(mask, s.m.bounds().size().length() * SLIP, true);
+    let mut full = mask.to_vec();
+    missed.iter().for_each(|&t| full[t] = true);
+    let full = Spec::Painted { mask: Arc::new(full), smooth: *smooth, flat: *flat, shift: *shift };
+    // Finding a way for the parts to slide can take long, so first a look at whether it is any use.
+    let quick = Settings { slide: false, recess: 0.0, ..k.clone() };
+    let whole = (!missed.is_empty() && plan_all(s, &full, &quick, false, false).is_ok_and(|p| works(&p))).then(|| plan_area(s, &full, k, true).ok().filter(works)).flatten();
+    let mut p = whole.or_else(|| {
+        let on = |spec: &Spec| plan_all(s, spec, k, false, true).ok().filter(|p| p.sunk.is_some() && works(p));
+        // A calmer edge finds room where one with teeth has none.
+        on(&full).or_else(|| on(&Spec::Painted { mask: mask.clone(), smooth: (*smooth).max(PLAIN), flat: false, shift: *shift }))
+    })?;
+    // The view shows them as painted.
+    p.filled = s.spots(&missed);
+    let known: HashSet<usize> = p.edge.iter().map(|e| e.0).collect();
+    p.edge.extend(missed.into_iter().filter(|t| !known.contains(t)).map(|t| (t, [1.0; 3])));
+    Some(p)
+}
+
+/// As smooth as seams are unless the person chooses otherwise.
+const PLAIN: usize = 14;
 
 /// Whether all of a cut comes off as parts worth having.
 pub(crate) fn works(p: &Plan) -> bool {
@@ -259,11 +304,11 @@ pub(crate) fn solid(p: &Plan) -> bool {
 pub(crate) fn plan_area(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<Plan, String> {
     /// As smooth as seams are unless the person chooses otherwise.
     const PLAIN: usize = 14;
-    let exact = plan_all(s, spec, k, split);
+    let exact = plan_all(s, spec, k, split, false);
     match spec {
         Spec::Painted { mask, smooth: 0 | 1, flat: false, shift } if !matches!(&exact, Ok(p) if works(p)) => {
             let spec = Spec::Painted { mask: mask.clone(), smooth: PLAIN, flat: false, shift: *shift };
-            plan_all(s, &spec, k, split).ok().filter(works).map_or(exact, Ok)
+            plan_all(s, &spec, k, split, false).ok().filter(works).map_or(exact, Ok)
         }
         _ => exact,
     }
@@ -298,13 +343,17 @@ fn cut_area(p: &Pieces, i: usize) -> f64 {
     p.faces.iter().filter(|f| f.a == i || f.b == i).map(|f| area(&f.skin)).sum()
 }
 
-fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<Plan, String> {
+/// With `sink`, what is only a surface goes into the model.
+fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool) -> Result<Plan, String> {
     if let Spec::Painted { mask, smooth, flat, shift } = spec {
-        let mut mask = mask.to_vec();
+        /// Slivers narrower than this, against the thinnest wall, can't be seen or painted on
+        /// purpose.
+        const SLIVER: f64 = 0.1;
+        let mut mask = s.without_slivers(mask, k.thinnest * SLIVER).unwrap_or_else(|| mask.to_vec());
         let own = mask.clone();
         let (on, from) = s.held(&mut mask, *smooth < 2).map_or((s.clone(), None), |(on, from)| (Arc::new(on), Some(from)));
         let spec = Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
-        let (p, field, mut crossed) = plan_on(&on, &spec, k, split)?;
+        let (p, field, mut crossed) = plan_on(&on, &spec, k, split, sink)?;
         if let Some(from) = from {
             crossed.iter_mut().for_each(|t| *t = from[*t] as usize);
         }
@@ -312,11 +361,11 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<
         let edge = if p.peel.is_none() { edge(s, &own, &field, crossed) } else { vec![] };
         return Ok(Plan { surf: s.clone(), edge, ..p });
     }
-    plan_on(s, spec, k, split).map(|p| p.0)
+    plan_on(s, spec, k, split, sink).map(|p| p.0)
 }
 
 /// The plan, the field it cuts along and the triangles it runs over.
-fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<(Plan, Vec<f64>, Vec<usize>), String> {
+fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool) -> Result<(Plan, Vec<f64>, Vec<usize>), String> {
     // A plane through one spot of a seam.
     let through = |r: &cut::Ring, o: DVec3, n: DVec3| (cut::plane_field(&s.m, o, n), Some((o, n, vec![r.p[0]])));
     let run = |field: Vec<f64>, only: Option<(DVec3, DVec3, Vec<DVec3>)>, flat: bool| {
@@ -337,11 +386,12 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<(
     // A patch hardly deeper than its paint stays with its surroundings, which the person should know.
     let stray = std::cell::Cell::new(false);
     let fit = std::cell::Cell::new(Fit::Slides);
+    let stays = std::cell::RefCell::new(None::<slide::Stays>);
     let along = |f: Vec<f64>| {
         cut::cut_painted(s, &f).map(|(p, r)| {
             stray.set(seams(&cut::rings(&s.m, &s.nb, &f)).len() > seams(&r).len());
             let Spec::Painted { mask, smooth, shift, .. } = spec else { return (p, r, f) };
-            if !k.slide || peeled(&p, k.thinnest).is_some() {
+            if sink || !k.slide || peeled(&p, k.thinnest).is_some() {
                 return (p, r, f);
             }
             let c = slide::loosened(s, &f, p, r);
@@ -349,14 +399,27 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<(
                 return (c.pieces, c.rings, f);
             }
             let seam = slide::Seam { rounds: *smooth, shift: *shift };
-            match (split && !slide::ragged(&c.rings)).then(|| slide::divided(s, mask, &c, seam)).flatten() {
+            // One part stays one part, unless the person wants two.
+            let one = || {
+                let c = slide::eased(s, &f, &c)?;
+                stays.replace(c.stays.clone());
+                fit.set(Fit::BitStays);
+                Some(c)
+            };
+            if let Some(c) = if split && !k.two { one() } else { None } {
+                return (c.pieces, c.rings, f);
+            }
+            match (split && !slide::ragged(&c.rings)).then(|| slide::divided(s, mask, &c, seam, k.two)).flatten() {
                 Some(d) => {
                     fit.set(if d.less.is_some() { Fit::BitStays } else { Fit::InTwo });
                     let f = d.less.map_or(f, |mask| s.seam_moved(&mask, *smooth, *shift));
                     (d.pieces, d.rings, f)
                 }
                 None => {
-                    fit.set(Fit::Stuck);
+                    let c = if k.two { one() } else { None }.unwrap_or_else(|| {
+                        fit.set(Fit::Stuck);
+                        c
+                    });
                     (c.pieces, c.rings, f)
                 }
             }
@@ -399,22 +462,25 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<(
     let (mut pieces, rings, field) = done.map_err(|e| match (e, spec) {
         (cut::CutError::Misses, Spec::Painted { mask, .. }) if mask.contains(&true) => PATCH.into(),
         (cut::CutError::Misses, Spec::Painted { .. }) => "Paint the area you want to cut off.".into(),
-        (cut::CutError::StillJoined, Spec::Painted { .. }) => "The paint doesn't go all the way round yet. Turn the model and paint the sides you missed, or take the whole part.".into(),
+        (cut::CutError::StillJoined, Spec::Painted { .. }) => "The paint doesn't go all the way round yet. Paint the sides you missed, or take the whole part.".into(),
         _ => e.to_string(),
     })?;
     let total: f64 = s.m.volume();
+    let sunk = if sink { Some(sunk(&mut pieces, s, k).ok_or(PATCH)?) } else { None };
     if pieces.parts.iter().any(|p| p.volume() < total * 1e-7) {
         return Err(PATCH.into());
     }
     let peel = if let Spec::Painted { .. } = spec { peeled(&pieces, k.thinnest) } else { None };
     let mut fit = fit.get();
-    let layer = keymaster_core::thin::layer(&s.m, &s.tree, &pieces.faces, k.thinnest);
+    // The walls beside what stays run along its surface, which is no layer left on its own.
+    let whole: Vec<cut::CutFace> = pieces.faces.iter().filter(|f| f.keys || fit != Fit::BitStays).cloned().collect();
+    let layer = keymaster_core::thin::layer(&s.m, &s.tree, &whole, k.thinnest);
     if peel.is_none() {
         seat(&mut pieces);
         if k.slide && matches!(spec, Spec::Painted { .. }) {
             slide::aligned(&mut pieces);
         }
-        if k.recess > 0.0 {
+        if k.recess > 0.0 && sunk.is_none() {
             // Small models get a shallower one.
             let depth = k.recess.min(s.m.bounds().size().max_element() * 0.02);
             let was = (k.slide && fit != Fit::Stuck).then(|| pieces.clone());
@@ -437,8 +503,13 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<(
         Fit::InTwo | Fit::BitStays => cut::rings(&s.m, &s.nb, &field).iter().flat_map(|r| r.crossed()).collect(),
         _ => rings.iter().flat_map(|r| r.crossed()).collect(),
     };
-    let rings = rings.into_iter().map(|r| r.p).collect();
-    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, layer, stray: stray.get(), left: vec![], fit, edge: vec![], apart: vec![] }, field, crossed))
+    let mut rings: Vec<Vec<DVec3>> = rings.into_iter().map(|r| r.p).collect();
+    let stays = stays.take().map(|s| {
+        rings = s.line;
+        s.bits
+    });
+    let caught = if fit == Fit::Stuck { slide::ways(&pieces).into_iter().filter(|w| !w.2.free()).flat_map(|w| slide::caught(&pieces, w)).collect() } else { vec![] };
+    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, sunk, filled: 0, layer, stray: stray.get(), left: vec![], fit, stays, caught, edge: vec![], apart: vec![] }, field, crossed))
 }
 
 /// Whether all parts of a cut come off each other.
@@ -455,6 +526,27 @@ fn peeled(p: &Pieces, thinnest: f64) -> Option<f64> {
 /// The same for every piece, by its own cut faces only.
 fn skins(p: &Pieces, thinnest: f64) -> Vec<Option<f64>> {
     p.parts.iter().enumerate().map(|(i, m)| skin(m, thinnest).filter(|_| cut_area(p, i) > area(m) * 0.33)).collect()
+}
+
+/// Lets painted pieces that are only a surface into the model, as solid parts. Returns the least
+/// any of them goes in, or `None` when there is none or no room for one.
+fn sunk(p: &mut Pieces, s: &Surface, k: &Settings) -> Option<f64> {
+    /// How deep against the thinnest wall that prints, and against the size of the part.
+    const WALLS: f64 = 5.0;
+    const SIZE: f64 = 0.1;
+    const MOST: f64 = 8.0;
+    let mut least: Option<f64> = None;
+    for i in 0..p.parts.len() {
+        let m = &p.parts[i];
+        let area = (0..m.t.len()).map(|t| m.cross(t).length() / 4.0).sum::<f64>();
+        if !p.positive[i] || skin(m, k.thinnest).is_none() {
+            continue;
+        }
+        let depth = (k.thinnest * WALLS).max(area.sqrt() * SIZE).min(MOST);
+        let deep = inlay(p, i, &s.m, &s.tree, &Recess { depth, gap: k.gap, wall: k.thinnest * 1.5 })?;
+        least = Some(least.map_or(deep, |l| l.min(deep)));
+    }
+    least
 }
 
 /// The seams among the lines round a painted area. Crumbs where the brush just missed a triangle
@@ -549,7 +641,7 @@ fn dowels(from: &Part, pins: Vec<TriMesh>, parts: &[Part], beside: &Beside) -> V
 }
 
 /// Which way a planned piece comes off: straight off the largest piece it meets.
-fn way_out(p: &Pieces, i: usize) -> DVec3 {
+pub fn way_out(p: &Pieces, i: usize) -> DVec3 {
     let other = |f: &cut::CutFace| if f.a == i { f.b } else { f.a };
     let area = |f: &cut::CutFace| (0..f.skin.t.len()).map(|t| f.skin.cross(t).length()).sum::<f64>();
     let faces: Vec<&cut::CutFace> = p.faces.iter().filter(|f| f.a != f.b && (f.a == i || f.b == i)).collect();
@@ -575,7 +667,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings, 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings: vec![], peel: None, layer: None, stray: false, left: vec![], fit: Fit::Slides, edge: vec![], apart: vec![] };
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings: vec![], peel: None, sunk: None, filled: 0, layer: None, stray: false, left: vec![], fit: Fit::Slides, stays: None, caught: vec![], edge: vec![], apart: vec![] };
                     let (got, w) = finish(&p, &pl, &Beside::default());
                     warnings.extend(w);
                     next.extend(got);
@@ -917,6 +1009,24 @@ mod tests {
         assert!(peel(0.5, 0.4).is_some());
         assert!(peel(1.0, 0.8).is_some());
         assert!(peel(1.9, 0.8).is_none());
+    }
+
+    /// Painting only a surface still gives a part, and missed spots don't stand in the way.
+    #[test]
+    fn what_was_meant_comes_off() {
+        let block = Surface::new(box_mesh(DVec3::ZERO, DVec3::new(40.0, 40.0, 30.0)));
+        let s = Arc::new(Surface::new(block.refine(|_, _| 1.0, &mut vec![false; block.m.t.len()]).unwrap()));
+        let paint = |f: &dyn Fn(DVec3) -> bool| Spec::Painted { mask: Arc::new((0..s.m.t.len()).map(|t| f(s.m.centroid(t))).collect()), smooth: 1, flat: false, shift: 0.0 };
+        let near = |c: DVec3, r: f64| (c.truncate() - keymaster_core::glam::DVec2::splat(20.0)).length() < r;
+        let k = Settings::default();
+        let p = plan(&s, &paint(&|c| c.z > 29.9 && near(c, 12.0)), &k).unwrap();
+        assert!(p.peel.is_none() && p.sunk.is_some_and(|d| d > 2.0), "{:?} {:?}", p.peel, p.sunk);
+        let (parts, _) = finish(&Part::new("block".into(), 0, s.m.clone()), &p, &Beside::default());
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|p| p.mesh().health().closed() && p.mesh().volume() > 100.0));
+        // A cut that works stays as it was.
+        let p = plan(&s, &paint(&|c| c.z > 20.0), &k).unwrap();
+        assert!(p.sunk.is_none() && p.filled == 0);
     }
 
     /// What is shown as painted is what comes off, also where smoothing moves the cut.
