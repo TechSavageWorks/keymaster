@@ -210,3 +210,49 @@ fn sculpted_and_slanted_faces_work_too() {
         }
     }
 }
+
+/// Whatever was taken out or shaped, the surface is where the grid says, without grooves or
+/// ridges in between, and nowhere steeper than what slides.
+#[test]
+fn taking_keys_out_leaves_no_traces() {
+    for s in materials() {
+        let k = Settings { shape: Shape::Slot, count: Some(1), size: Some(5.0), ..s };
+        let o = open(block(), DVec3::ZERO, DVec3::Z, &k, true);
+        let b = bench(&o);
+        let n = b.build(&strokes(&b, 12.0), &[], &k).unwrap();
+        right(&o.whole, &n, "no keys");
+        let g = &b.start;
+        let t = &n.contact.face.relief.as_ref().unwrap().t;
+        for side in 0..2 {
+            let level = b.level(side, t, k.gap);
+            let tree = Bvh::new(&n.parts[side]);
+            let free = |q: usize| b.free[q] && b.free[q + 1] && b.free[q + g.nx];
+            for q in (0..t.len()).filter(|q| b.free[*q]).filter(|q| free(*q)) {
+                let p = g.node(q) + DVec2::new(0.61, 0.37) * g.step;
+                let h = g.read(&level, p);
+                let f = &n.contact.face.frame;
+                let off = tree.nearest(&n.parts[side], f.at(p, h)).unwrap().t;
+                assert!(off < 0.02, "side {side}: {off} off at {p}");
+                let rise = (level[q + 1] - level[q]).abs().max((level[q + g.nx] - level[q]).abs()) / g.step;
+                assert!(rise < 2.3, "side {side}: rises by {rise} at {p}");
+            }
+        }
+    }
+}
+
+/// Keys get narrower where there is less room, and only as much as they have to.
+#[test]
+fn keys_shrink_to_the_room_there_is() {
+    let s = &materials()[0];
+    let k = Settings { count: Some(1), size: Some(8.0), ..s.clone() };
+    let o = open(block(), DVec3::ZERO, DVec3::Z, &k, false);
+    let tree = Bvh::new(&o.whole);
+    let faces = std::slice::from_ref(&o.contact.face);
+    let mut j = o.contact.joints.clone();
+    j[0].at = DVec2::ZERO;
+    let same = joints::fitted(&o.whole, &tree, faces, &j, &k);
+    assert_eq!(same[0].width, j[0].width);
+    j[0].at = DVec2::new(0.0, 7.5);
+    let less = joints::fitted(&o.whole, &tree, faces, &j, &k);
+    assert!(less[0].problem.is_none() && less[0].width < 8.0 && less[0].width > 2.0, "{:?}", less[0]);
+}

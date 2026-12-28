@@ -155,14 +155,9 @@ fn find(parts: &[Part]) -> Vec<Spot> {
         let has: Vec<(&Part, &Arc<Link>)> = parts.iter().filter(|p| !p.pin).filter_map(|p| Some((p, p.links.iter().rev().find(|k| k.contact.id == id)?))).collect();
         let share = |second: bool| -> Vec<f64> { has.iter().map(|(p, l)| l.contact.share(p.mesh(), &p.surf.tree, second)).collect() };
         let all = [share(false), share(true)];
-        let best = |k: usize| (0..has.len()).max_by(|&i, &j| all[k][i].total_cmp(&all[k][j])).filter(|&i| all[k][i] > 0.2);
-        if std::env::var("JOINTS").is_ok() {
-            println!("joint {id}: {all:.2?} size {:?} flat {} keys {}", l.contact.face.skin.bounds().size(), l.contact.face.flat, l.contact.joints.len());
-        }
-        let (Some(i), Some(j)) = (best(0), best(1)) else { continue };
-        if i == j {
-            continue;
-        }
+        // The two that hold most of it, one on each side.
+        let pairs = (0..has.len()).flat_map(|i| (0..has.len()).map(move |j| (i, j))).filter(|&(i, j)| i != j && all[0][i] > 0.2 && all[1][j] > 0.2);
+        let Some((i, j)) = pairs.max_by(|p, q| (all[0][p.0] + all[1][p.1]).total_cmp(&(all[0][q.0] + all[1][q.1]))) else { continue };
         // Pegs reach over to the other side, so the two don't count for each other.
         let more = |k: usize, not: [usize; 2]| (0..has.len()).filter(|i| !not.contains(i)).any(|i| all[k][i] > 0.04);
         let split = more(0, [i, j]) || more(1, [i, j]);
@@ -1158,6 +1153,9 @@ impl App {
                     paint.circle_filled(c, 2.5, col);
                 }
             }
+            if !o.bench.start.around(at, self.prefs.hand_size).any(|(k, _)| o.bench.free[k]) {
+                return tag(paint, h, "The edge stays as it was cut", pal.muted, pal);
+            }
             let other = &names[1 - side];
             let words = match hand {
                 Hand::Raise => format!("Raise. {other} makes room"),
@@ -1444,5 +1442,94 @@ impl App {
                 o.made.drain(1..n - 41);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{combine, finish, plan, reopen, transform, Beside, Done, Spec};
+    use keymaster_core::glam::DAffine3;
+    use keymaster_core::mesh::box_mesh;
+
+    /// The parts, without loose dowels.
+    fn cut(p: &Part, o: DVec3, n: DVec3, s: &Settings) -> Vec<Part> {
+        let all = finish(p, &plan(&p.surf, &Spec::Plane { o, n, only: vec![] }, s).unwrap(), &Beside::default()).0;
+        all.into_iter().filter(|p| !p.pin).collect()
+    }
+
+    fn whole() -> Part {
+        Part::new("Box".into(), 0, box_mesh(DVec3::new(-15.0, -15.0, -40.0), DVec3::new(15.0, 15.0, 40.0)))
+    }
+
+    fn sound(parts: &[Part]) {
+        for p in parts {
+            assert!(p.mesh().health().closed() && p.mesh().volume() > 0.0, "{}", p.name);
+        }
+        for (i, a) in parts.iter().enumerate() {
+            for b in &parts[..i] {
+                let over = keymaster_core::solid::common(a.mesh(), b.mesh()).map_or(0.0, |m| m.volume());
+                assert!(over < 0.05, "{} and {} share {over}", a.name, b.name);
+            }
+        }
+    }
+
+    /// Both parts change, stay closed and apart, and are the same model again when combined.
+    #[test]
+    fn joints_can_be_changed_after_cutting() {
+        for kind in [Kind::Peg, Kind::Dowel, Kind::Magnet] {
+            let s = Settings { kind, ..Settings::default() };
+            let mut parts = cut(&whole(), DVec3::Z * 20.0, DVec3::Z, &s);
+            let low = parts.pop().unwrap();
+            parts.extend(cut(&low, DVec3::Z * -15.0, DVec3::Z, &s));
+            let list = find(&parts);
+            assert_eq!(list.len(), 2);
+            assert!(list.iter().all(|s| s.why.is_none()));
+            let was: Vec<f64> = parts.iter().map(|p| p.mesh().volume()).collect();
+            let (parts, said) = tried(parts, 3);
+            assert!(!said.iter().any(|l| l.starts_with("NOT")), "{kind:?} {said:?}");
+            sound(&parts);
+            assert!(parts.iter().zip(&was).any(|(p, v)| (p.mesh().volume() - v).abs() > 1.0), "{kind:?} nothing changed");
+            assert_eq!(find(&parts).len(), 2, "both can still be opened");
+            let Done::Combined { part, .. } = combine(parts, &Beside::default()) else { panic!("not combined") };
+            assert!((part.mesh().volume() - 72000.0).abs() < 5.0, "{kind:?} {}", part.mesh().volume());
+            assert_eq!(part.surf.shells().count, 1);
+        }
+    }
+
+    /// A joint turns and moves with its parts, and says why when it can't be opened.
+    #[test]
+    fn a_joint_goes_along_with_its_parts() {
+        let s = Settings::default();
+        let parts = cut(&whole(), DVec3::Z * 5.0, DVec3::new(0.2, 0.0, 1.0).normalize(), &s);
+        let moved = |p: &Part, m: DAffine3| match transform(p, m) {
+            Done::Replaced { parts, .. } => parts.into_iter().next().unwrap(),
+            _ => panic!(),
+        };
+        let one = vec![moved(&parts[0], DAffine3::from_rotation_x(1.0)), parts[1].clone()];
+        assert!(find(&one)[0].why.is_some_and(|w| w.contains("turned")));
+        let turn = DAffine3::from_rotation_x(1.0) * DAffine3::from_translation(DVec3::Y * 9.0);
+        let both: Vec<Part> = parts.iter().map(|p| moved(p, turn)).collect();
+        assert!(find(&both)[0].why.is_none());
+        let (both, said) = tried(both, 1);
+        assert!(!said.iter().any(|l| l.starts_with("NOT")), "{said:?}");
+        sound(&both);
+        // Straight through the joint.
+        let mut split = cut(&parts[1], DVec3::X, DVec3::X, &s);
+        split.push(parts[0].clone());
+        let id = parts[0].links[0].contact.id;
+        let l = find(&split);
+        assert!(l.iter().find(|s| s.link.contact.id == id).is_some_and(|s| s.why.is_some_and(|w| w.contains("later cut"))));
+    }
+
+    /// Moving the whole cut puts the parts together and hands back the same cut.
+    #[test]
+    fn a_cut_can_be_set_up_again() {
+        let parts = cut(&whole(), DVec3::Z * 5.0, DVec3::Z, &Settings::default());
+        let (parts, _) = tried(parts, 2);
+        let link = find(&parts)[0].link.clone();
+        let Done::Combined { part, again: Some(Again::Flat(o, n, only)), .. } = reopen(parts, &link, &Beside::default()) else { panic!() };
+        assert!((part.mesh().volume() - 72000.0).abs() < 3.0);
+        assert!((o.z - 5.0).abs() < 1e-6 && n.z.abs() > 0.999 && only.len() == 1);
     }
 }
