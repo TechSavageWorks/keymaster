@@ -124,8 +124,8 @@ fn settle(f: &[f64], scale: f64) -> Vec<f64> {
 }
 
 /// A flat cut that leaves tiny tips on their neighbor instead of making parts of them.
-/// A tip is a piece joined at one plain face, smaller than `volume`, that reaches no
-/// further than `reach` past the plane. `None` when nothing but tips would come off.
+/// A tip is a piece smaller than `volume` that reaches no further than `reach` past the plane.
+/// It stays on the neighbor it has the largest plain face with. `None` when nothing but tips would come off.
 pub fn cut_but_tips(
     s: &Surface, o: DVec3, n: DVec3, volume: f64, reach: f64,
 ) -> Result<Option<Pieces>, CutError> {
@@ -143,11 +143,13 @@ pub fn but_tips(s: &Surface, o: DVec3, n: DVec3, volume: f64, reach: f64) -> Res
         let mut keep: Vec<bool> = vec![true; all.len()];
         for (i, p) in whole.parts.iter().enumerate() {
             let far = p.v.iter().map(|v| (*v - o).dot(n).abs()).fold(0.0, f64::max);
-            let mut on = whole.faces.iter().filter(|f| f.a == i || f.b == i);
-            let (Some(f), None) = (on.next(), on.next()) else { continue };
-            if p.volume() >= volume || far > reach || f.outline.len() != 1 {
+            if p.volume() >= volume || far > reach {
                 continue;
             }
+            // It stays where it holds on most.
+            let size = |f: &CutFace| (0..f.skin.t.len()).map(|t| f.skin.cross(t).length()).sum::<f64>();
+            let on = whole.faces.iter().filter(|f| (f.a == i || f.b == i) && f.a != f.b && f.outline.len() == 1);
+            let Some(f) = on.max_by(|f, g| size(f).total_cmp(&size(g))) else { continue };
             let at = f.frame.at(f.outline[0][0], 0.0);
             let near = |r: &Ring| r.p.iter().map(|q| q.distance_squared(at)).fold(f64::INFINITY, f64::min);
             if let Some(r) = (0..all.len()).min_by(|&a, &b| near(&all[a]).total_cmp(&near(&all[b]))) {

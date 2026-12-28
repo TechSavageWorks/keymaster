@@ -240,7 +240,36 @@ fn edge(s: &Surface, mask: &[bool], field: &[f64], crossed: Vec<usize>) -> Edge 
     out
 }
 
+/// How rough a cut face may be at its worst spot (`cap::worst_spot`) before a flat one is tried.
+/// Clean faces with a few folds reach about 12, crumpled ones with spikes start at about 20.
+const CRUMPLED: f64 = 16.0;
+
+fn roughest(p: &Plan) -> f64 {
+    p.pieces.faces.iter().filter(|f| f.a != f.b && !f.flat).map(|f| keymaster_core::cap::worst_spot(&f.skin)).fold(0.0, f64::max)
+}
+
+/// The plan for a cut. Paint whose edge wanders over corners and slots can only get a crumpled
+/// face with spikes on both parts. A flat cut through the same seam is taken then, where it takes
+/// off about as much, and the view shows where it leaves the paint.
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
+    plan_under(s, spec, k, CRUMPLED)
+}
+
+fn plan_under(s: &Arc<Surface>, spec: &Spec, k: &Settings, crumpled: f64) -> Result<Plan, String> {
+    let as_painted = planned(s, spec, k)?;
+    let Spec::Painted { mask, smooth, flat: false, shift } = spec else { return Ok(as_painted) };
+    if as_painted.peel.is_some() || roughest(&as_painted) < crumpled {
+        return Ok(as_painted);
+    }
+    let level = Spec::Painted { mask: mask.clone(), smooth: *smooth, flat: true, shift: *shift };
+    let least = |p: &Plan| p.pieces.parts.iter().map(|m| m.volume()).fold(f64::INFINITY, f64::min);
+    match plan_area(s, &level, k, true) {
+        Ok(p) if works(&p) && p.pieces.parts.len() == as_painted.pieces.parts.len() && (0.4..2.5).contains(&(least(&p) / least(&as_painted).max(1e-9))) => Ok(p),
+        _ => Ok(as_painted),
+    }
+}
+
+fn planned(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
     let all = plan_area(s, spec, k, true);
     if matches!(&all, Ok(p) if works(p)) {
         return all.map(|p| match spec {
@@ -605,6 +634,8 @@ pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<Stri
         .into_iter()
         .enumerate()
         .map(|(i, m)| {
+            // No part keeps specks: loose bits smaller than the thinnest wall that prints.
+            let m = m.without_specks(plan.settings.thinnest).unwrap_or(m);
             let mut p = Part::new(format!("{} {}", from.name, i + 1), if i == 0 { from.color } else { from.color + i }, m);
             p.spread = from.spread + plan.apart.get(i).copied().unwrap_or_default();
             p.seams = seams.clone();
@@ -1030,6 +1061,33 @@ mod tests {
         assert!((total - s.m.volume()).abs() < 1e-6 * total);
         let e = plan(&s, &Spec::Plane { o: v(0.0, 0.0, 45.6), n: DVec3::Z, only: vec![] }, &k).err().expect("only a tip");
         assert_eq!(e, TIP);
+    }
+
+    /// Loose paint round the corner of a block with slots in it, whose edge wanders in and out of
+    /// the slots. Where a face that follows it is too crumpled, the cut comes out flat instead.
+    #[test]
+    fn loose_paint_over_slots_gets_a_flat_face() {
+        let v = |x: f64, y: f64, z: f64| DVec3::new(x, y, z);
+        let slots: Vec<TriMesh> = (0..4).map(|i| box_mesh(v(6.0 + i as f64 * 7.0, -1.0, 3.0), v(8.5 + i as f64 * 7.0, 12.0, 41.0))).collect();
+        let block = solid::combine(&box_mesh(DVec3::ZERO, v(40.0, 30.0, 40.0)), &[], &slots).unwrap();
+        let fine = Surface::new(block);
+        let mut none = vec![false; fine.m.t.len()];
+        let s = Arc::new(Surface::new(fine.refine(|_, _| 1.5, &mut none).unwrap()));
+        let mask: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t).distance(v(0.0, 0.0, 40.0)) < 22.0).collect();
+        let spec = |flat| Spec::Painted { mask: Arc::new(mask.clone()), smooth: 14, flat, shift: 0.0 };
+        let k = Settings::default();
+        // This one is only folded, and stays as painted.
+        let kept = plan(&s, &spec(false), &k).unwrap();
+        let rough = roughest(&kept);
+        assert!(rough > 1.0 && rough < CRUMPLED, "folded, not crumpled: {rough:.1}");
+        // Were that too much, the cut would come out flat, and the view would show where it
+        // leaves the paint.
+        let p = plan_under(&s, &spec(false), &k, rough * 0.5).unwrap();
+        assert!(roughest(&p) < 0.01, "flat: {:.2}", roughest(&p));
+        assert!(p.pieces.parts.len() == 2 && p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
+        assert!(!p.edge.is_empty());
+        let least = |p: &Plan| p.pieces.parts.iter().map(|m| m.volume()).fold(f64::INFINITY, f64::min);
+        assert!((0.4..2.5).contains(&(least(&p) / least(&kept))), "and takes off about as much");
     }
 
     /// Painting one side of a block gives a part, as long as that part is thick enough to print.

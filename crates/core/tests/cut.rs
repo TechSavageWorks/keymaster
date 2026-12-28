@@ -437,3 +437,19 @@ fn a_face_whose_outline_crosses_itself_is_filled_loop_by_loop() {
     assert!((0..n).all(|i| edges.get(&(i, (i + 1) % n)) == Some(&1) && !edges.contains_key(&((i + 1) % n, i))));
     assert!(edges.iter().all(|(&(a, b), &c)| c == 1 && ((b + n - a) % n == 1 || edges.contains_key(&(b, a)))));
 }
+
+/// Loose shells smaller than anything that prints go, whether solid or a bubble, and nothing else.
+#[test]
+fn specks_are_dropped_and_parts_kept() {
+    let mut m = cube(20.0);
+    assert!(m.without_specks(0.4).is_none(), "one shell is never a speck");
+    let mut bubble = box_mesh(DVec3::splat(1.0), DVec3::splat(1.05));
+    bubble.flip();
+    m.append(&bubble);
+    m.append(&box_mesh(DVec3::splat(30.0), DVec3::splat(30.2)));
+    m.append(&box_mesh(DVec3::splat(40.0), DVec3::new(40.1, 40.1, 43.0)));
+    let clean = m.without_specks(0.4).expect("two specks");
+    assert_eq!(clean.shells(&clean.neighbors()).1, 2, "the cube and the thin pin stay");
+    near(clean.volume(), 8000.0 + 0.03, 1e-6, "volume");
+    assert!(box_mesh(DVec3::ZERO, DVec3::splat(0.1)).without_specks(0.4).is_none(), "never all of it");
+}

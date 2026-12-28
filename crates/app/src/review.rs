@@ -55,6 +55,8 @@ struct Seen {
     bare: (usize, usize),
     fit: Option<Fit>,
     holes: bool,
+    /// Shells that run into each other count twice until keys melt them.
+    shells: bool,
     none: bool,
     warnings: Vec<String>,
     secs: f64,
@@ -191,7 +193,7 @@ fn tiny_shells(m: &TriMesh) -> usize {
 fn measure(whole: &Surface, plan: &Plan, parts: &[Part], warnings: Vec<String>) -> Seen {
     let k = &plan.settings;
     let real: Vec<&Part> = parts.iter().filter(|p| !p.pin).collect();
-    let mut s = Seen { none: k.kind == Kind::None, holes: matches!(k.kind, Kind::Dowel | Kind::Magnet), parts: real.len(), fit: Some(plan.fit), warnings, ..Default::default() };
+    let mut s = Seen { shells: whole.shells().count > 1 || whole.m.shells(&whole.nb).1 > 1, none: k.kind == Kind::None, holes: matches!(k.kind, Kind::Dowel | Kind::Magnet), parts: real.len(), fit: Some(plan.fit), warnings, ..Default::default() };
     s.open = real.iter().filter(|p| !p.mesh().health().closed() || p.mesh().volume() <= 0.0).count();
     let (was, now) = (whole.m.volume(), real.iter().map(|p| p.mesh().volume()).sum::<f64>());
     s.volume = (now - was) / was.abs().max(1e-9);
@@ -566,7 +568,7 @@ fn line(model: &str, tool: &str, what: &str, set: &str, r: &Result<Seen, String>
         Ok(s) => {
             let mut flags = Vec::new();
             if s.open > 0 { flags.push("OPEN") }
-            if s.volume.abs() > 0.02 && !s.holes { flags.push("VOLUME") }
+            if s.volume.abs() > 0.02 && !s.holes && !s.shells { flags.push("VOLUME") }
             if s.flecks > 0 { flags.push("FLECKS") }
             if s.crumbs > 0 { flags.push("CRUMBS") }
             if s.overlap > 0.1 && s.overlap_share > 0.002 { flags.push("OVERLAP") }
@@ -651,6 +653,7 @@ pub fn run(args: &[String]) {
                 let (mut k, set) = settings(count);
                 if std::env::var("RECESS").as_deref() == Ok("0") { k.recess = 0.0 }
                 if std::env::var("KEYS").as_deref() == Ok("0") { k.kind = Kind::None }
+                if std::env::var("SLIDE").as_deref() == Ok("0") { k.slide = false }
                 let t = Instant::now();
                 let done = model::guarded(|| {
                     let mut plan = model::plan(s, &c.spec, &k)?;
