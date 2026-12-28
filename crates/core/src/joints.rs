@@ -603,7 +603,8 @@ fn check_with(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint
             continue;
         }
         let room = Room { skin, tree, face: &faces[j.face], tol, others: beside(faces, j.face) };
-        (j.length, j.problem) = match room.check(s, j.at, j.angle, j.width, j.long, &others) {
+        let side = Settings { swap: j.swapped(s), ..s.clone() };
+        (j.length, j.problem) = match room.check(&side, j.at, j.angle, j.width, j.long, &others) {
             Ok(l) => (l, None),
             Err(e) => (wanted(s, j.width, j.long).1, Some(e)),
         };
@@ -722,6 +723,13 @@ fn body(face: &CutFace, j: &Joint, s: &Settings, up: bool, from: f64, grow: f64,
     }
     rings.push((end, o(tip - 2.0 * lead)));
     loft(&f, at, j.angle * sign, &rings)
+}
+
+/// The line a key makes on the cut face.
+pub fn footprint(face: &CutFace, j: &Joint, s: &Settings) -> Vec<DVec3> {
+    let turn = DVec2::from_angle(j.angle);
+    let rim = dense(&form(j, s, j.width, 0.0), (j.width / 8.0).max(0.2));
+    rim.into_iter().map(|p| j.at + turn.rotate(p)).map(|p| face.frame.at(p, face.height(p))).collect()
 }
 
 /// The key as it will be built, for drawing before the cut.

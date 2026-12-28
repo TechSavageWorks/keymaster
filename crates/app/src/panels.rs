@@ -1,5 +1,6 @@
 //! Top bar, parts list, tool settings, messages and dialogs.
 
+use crate::joint::Next;
 use crate::app::{App, BrushKind, Dialog, Tool, KINDS, SHAPES};
 use crate::model::{Fit, Format};
 use crate::theme::{self, bold, heading, hint, icon_button, number, primary, row, segmented, slider, PARTS};
@@ -49,10 +50,18 @@ impl App {
             return;
         }
         if hit(Modifiers::NONE, Key::Enter) {
-            self.cut();
+            if self.tool == Tool::Joint {
+                self.leave_joint(Next::List);
+            } else {
+                self.cut();
+            }
         }
         if hit(Modifiers::NONE, Key::F) {
-            self.cam.frame(self.shown_box(), false);
+            if self.joinery.open.is_some() {
+                self.face_joint();
+            } else {
+                self.cam.frame(self.shown_box(), false);
+            }
         }
         if hit(Modifiers::NONE, Key::X) {
             self.see_through ^= true;
@@ -72,13 +81,18 @@ impl App {
         if hit(Modifiers::NONE, Key::Backspace) && self.tool == Tool::Outline {
             self.outline_back();
         }
-        if hit(Modifiers::NONE, Key::Delete) && self.busy.is_none() {
+        if self.joinery.open.is_some() {
+            // Never the parts themselves while their joint is open.
+            if hit(Modifiers::NONE, Key::Delete) {
+                self.remove_chosen_key();
+            }
+        } else if hit(Modifiers::NONE, Key::Delete) && self.busy.is_none() {
             let ids: Vec<u64> = self.parts.iter().map(|p| p.id).filter(|id| self.is_chosen(*id)).collect();
             if !ids.is_empty() {
                 self.remove(&ids);
             }
         }
-        for (k, t) in [(Key::Num1, Tool::Part), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer)] {
+        for (k, t) in [(Key::Num1, Tool::Part), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer), (Key::Num7, Tool::Joint)] {
             if hit(Modifiers::NONE, k) {
                 self.use_tool(t);
             }
@@ -96,6 +110,7 @@ impl App {
             match self.tool {
                 Tool::Part => self.resize_part(by > 1.0),
                 Tool::Paint if self.prefs.brush == BrushKind::Fill => self.resize_area(by > 1.0),
+                Tool::Joint => self.prefs.hand_size = (self.prefs.hand_size * by).clamp(0.2, 200.0),
                 _ => self.prefs.brush_size = (self.prefs.brush_size * by).clamp(0.2, 60.0),
             }
         }
@@ -114,7 +129,7 @@ impl App {
             self.viewport(ui);
             if self.parts.is_empty() {
                 self.welcome(ui, rect);
-            } else {
+            } else if self.joinery.open.is_none() {
                 self.view_bar(ui, rect);
             }
             self.messages(ui, rect);
@@ -147,7 +162,7 @@ impl App {
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(idle && !self.parts.is_empty(), |ui| {
+                ui.add_enabled_ui(idle && !self.parts.is_empty() && !self.joint_pending(), |ui| {
                     let b = Button::new(bold(format!("{}  Export parts", icon::EXPORT)).color(pal.on_accent)).fill(pal.accent);
                     if ui.add(b).on_hover_text("Save every part  (Ctrl+S)").clicked() {
                         self.export(self.parts.clone());
@@ -396,6 +411,11 @@ impl App {
                         }
                     });
                 }
+                let wide = Button::new(format!("{}  Edit a joint", icon::PUZZLE_PIECE)).min_size(vec2(ui.available_width(), 34.0)).corner_radius(9);
+                let wide = if self.tool == Tool::Joint { wide.fill(theme::of(ui).accent) } else { wide };
+                if ui.add(wide).on_hover_text("Shape a cut or move its keys after cutting. The other part follows.  (7)").clicked() {
+                    self.use_tool(Tool::Joint);
+                }
                 ui.add_space(2.0);
                 match self.tool {
                     Tool::Part => {
@@ -419,6 +439,7 @@ impl App {
                         self.seam_settings(ui);
                     }
                     Tool::Printer => self.printer_settings(ui),
+                    Tool::Joint => return self.joint_settings(ui),
                 }
                 ui.separator();
                 self.key_settings(ui);
@@ -787,6 +808,9 @@ impl App {
     }
 
     fn go(&mut self, ui: &mut Ui) {
+        if self.tool == Tool::Joint && !self.parts.is_empty() && self.also.is_empty() {
+            return self.joint_go(ui);
+        }
         let pal = theme::of(ui);
         // A whole part has no gaps: what looks like one is where it ends.
         let missed = self.paint.as_ref().filter(|_| self.tool != Tool::Part).map_or(0, |p| p.missed.1);
@@ -1099,7 +1123,8 @@ impl App {
                         ("2", "Choose how to cut. Part is the quickest: point at an arm or a head and click it."),
                         ("3", "Look at the keys. They are sized to fit, and red ones won't be made."),
                         ("4", "Press Cut, repeat for other parts, then Export parts."),
-                        ("5", "Cut too much? Ctrl+click the parts that belong together, then Combine into one."),
+                        ("5", "Not quite right? Edit a joint shapes the cut and moves its keys. Both parts follow."),
+                        ("6", "Cut too much? Ctrl+click the parts that belong together, then Combine into one."),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(bold(n).color(theme::of(ui).accent));
@@ -1119,7 +1144,7 @@ impl App {
                         ("T", "Mark walls too thin to print, and how thin they are"),
                         ("Ctrl+Z, Ctrl+Y", "Undo, redo"),
                         ("Ctrl+O, Ctrl+S", "Open, export"),
-                        ("1 to 6", "Choose a cutting tool"),
+                        ("1 to 6, and 7", "Choose a cutting tool, or edit a joint"),
                         ("Enter", "Cut"),
                         ("Esc", "Clear what is set up"),
                         ("[ and ]", "Smaller or bigger part, area or brush"),
@@ -1127,7 +1152,7 @@ impl App {
                         ("E, or Shift while painting", "Erase instead of paint"),
                         ("+ and -", "Grow or shrink what is painted"),
                         ("Ctrl+click, Ctrl+J", "Choose more parts, combine them"),
-                        ("Delete", "Remove the chosen parts"),
+                        ("Delete", "Remove the chosen parts, or the chosen key of a joint"),
                     ];
                     // Two columns, so the window fits on a small screen.
                     let (left, right) = keys.split_at(keys.len().div_ceil(2));

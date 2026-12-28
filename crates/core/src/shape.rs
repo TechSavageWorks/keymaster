@@ -14,7 +14,7 @@ use crate::cut::{CutFace, Pieces};
 use crate::joints::{self, Joint, Kind, Settings};
 use crate::mesh::TriMesh;
 use crate::solid::{self, Seam};
-use glam::{DVec2, DVec3};
+use glam::{DAffine3, DVec2, DVec3};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -169,6 +169,25 @@ impl Contact {
         Contact { id: NEXT.fetch_add(1, Ordering::Relaxed), face, joints, settings: settings.clone() }
     }
 
+    /// The same joint after its parts were turned, moved or evenly resized.
+    pub fn transformed(&self, m: &DAffine3) -> Contact {
+        let by = m.matrix3.x_axis.length();
+        let way = |d: DVec3| m.transform_vector3(d).normalize();
+        let f = &self.face;
+        let face = CutFace {
+            frame: Frame { o: m.transform_point3(f.frame.o), n: way(f.frame.n), u: way(f.frame.u), v: way(f.frame.v) },
+            outline: f.outline.iter().map(|l| l.iter().map(|p| *p * by).collect()).collect(),
+            skin: f.skin.transformed(m),
+            fill: f.fill.as_ref().map(|f| f.transformed(m)),
+            relief: f.relief.as_ref().map(|r| Arc::new(Relief { lo: r.lo * by, step: r.step * by, t: r.t.iter().map(|t| t * by).collect(), ..(**r).clone() })),
+            ..f.clone()
+        };
+        let joints = self.joints.iter().map(|j| Joint { at: j.at * by, width: j.width * by, rail: j.rail * by, length: j.length * by, long: j.long.map(|l| l * by), ..j.clone() }).collect();
+        let s = &self.settings;
+        let settings = Settings { gap: s.gap * by, magnet_width: s.magnet_width * by, magnet_height: s.magnet_height * by, ..s.clone() };
+        Contact { id: self.id, face, joints, settings }
+    }
+
     /// Spots all over the cut face.
     fn spots(&self) -> Vec<DVec2> {
         let (lo, hi) = extent(&self.face.outline);
@@ -233,6 +252,8 @@ pub struct Shaped {
     pub contact: Contact,
     /// The keys, to show inside the parts.
     pub keys: Vec<TriMesh>,
+    /// Loose dowels to print.
+    pub pins: Vec<TriMesh>,
 }
 
 impl Bench {
@@ -390,6 +411,23 @@ impl Bench {
         Ok(())
     }
 
+    /// One of the parts without the keys of this joint.
+    pub fn bare(&self, side: usize) -> &TriMesh {
+        &self.bare[side]
+    }
+
+    /// Where a part ends all over the grid when the face has this shape.
+    pub fn level(&self, side: usize, t: &[f64], gap: f64) -> Vec<f64> {
+        let g = &self.start;
+        let ends = &self.ends[side];
+        if side == 0 {
+            return (0..t.len()).map(|k| ends[k] + t[k] - g.t[k]).collect();
+        }
+        let next = Relief { t: t.to_vec(), ..g.clone() };
+        let (was, now) = rayon::join(|| g.spread(self.contact.settings.gap), || next.spread(gap));
+        (0..t.len()).map(|k| ends[k] + now[k] - was[k]).collect()
+    }
+
     /// Where the first part ends, over the plane of the face.
     pub fn height(&self, t: &[f64], k: usize) -> f64 {
         self.cap[k] + t[k]
@@ -460,8 +498,8 @@ impl Bench {
         let f = &self.contact.face.frame;
         let mut face = self.face(&t);
         let next = Relief { t, ..g.clone() };
-        let (was, now) = rayon::join(|| g.spread(self.contact.settings.gap), || next.spread(s.gap));
-        let to = [(0..now.len()).map(|k| self.ends[0][k] + next.t[k] - g.t[k]).collect::<Vec<f64>>(), (0..now.len()).map(|k| self.ends[1][k] + now[k] - was[k]).collect()];
+        let now = next.spread(s.gap);
+        let to = [0, 1].map(|i| self.level(i, &next.t, s.gap));
         let sides: Vec<Result<TriMesh, String>> = (0..2)
             .into_par_iter()
             .map(|i| {
@@ -508,7 +546,7 @@ impl Bench {
             face.relief = None;
         }
         let [a, b]: [TriMesh; 2] = built.parts.try_into().map_err(|_| String::new())?;
-        Ok(Shaped { parts: [a, b], seam, contact: Contact { face, joints, settings: s.clone(), id: self.contact.id }, keys })
+        Ok(Shaped { parts: [a, b], seam, contact: Contact { face, joints, settings: s.clone(), id: self.contact.id }, keys, pins: built.pins })
     }
 
     /// The nearest spot of the shaped face along a ray, as a point in its plane.
@@ -545,20 +583,6 @@ impl Bench {
             last = s;
         }
         None
-    }
-
-    /// The part of the cut face that can be shaped, a little over it so that it can be seen
-    /// while the parts are worked on. `side` is 1 for the end of the first part, -1 for the second.
-    pub fn patch(&self, t: &[f64], side: f64) -> TriMesh {
-        let g = &self.start;
-        let f = &self.contact.face.frame;
-        let mut m = TriMesh { v: (0..t.len()).map(|k| f.at(g.node(k), self.height(t, k) + 0.02 * side)).collect(), t: vec![] };
-        for c in cells(g).filter(|&c| corners(g, c).iter().all(|&k| self.free[k])) {
-            let [p, q, r, s] = corners(g, c).map(|k| k as u32);
-            m.t.extend(if side > 0.0 { [[p, q, r], [p, r, s]] } else { [[p, r, q], [p, s, r]] });
-        }
-        m.compact();
-        m
     }
 }
 

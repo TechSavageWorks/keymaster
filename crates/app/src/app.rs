@@ -35,6 +35,8 @@ pub enum Tool {
     Paint,
     Outline,
     Printer,
+    /// Changes the cut between two parts after it was made.
+    Joint,
 }
 
 impl Tool {
@@ -118,6 +120,10 @@ pub struct Prefs {
     pub folder: Option<PathBuf>,
     pub check_updates: bool,
     pub skip_version: String,
+    /// The brush that shapes a cut: which one, its radius in mm, and how strong, percent.
+    pub hand: crate::joint::Hand,
+    pub hand_size: f64,
+    pub hand_strength: f64,
     /// Which defaults these started from: 0 before 2.3.
     #[serde(default)]
     pub since: u8,
@@ -163,6 +169,9 @@ impl Default for Prefs {
             folder: None,
             check_updates: true,
             skip_version: String::new(),
+            hand: crate::joint::Hand::Raise,
+            hand_size: 4.0,
+            hand_strength: 50.0,
             since: 1,
         }
     }
@@ -348,6 +357,7 @@ pub struct App {
     pub pivot: Option<DVec3>,
     pub section: Option<Section>,
     pub thin: crate::thinview::ThinView,
+    pub joinery: crate::joint::Joinery,
 
     previewer: Previewer,
     ticket: u64,
@@ -442,6 +452,7 @@ impl App {
             pivot: None,
             section: None,
             thin: Default::default(),
+            joinery: Default::default(),
             previewer: Previewer::new(move || wake.request_repaint()),
             ticket: 0,
             answered: 0,
@@ -512,7 +523,7 @@ impl App {
         (self.jobs.0.clone(), self.ctx.clone())
     }
 
-    fn work(&mut self, what: &'static str, f: impl FnOnce() -> Done + Send + 'static) {
+    pub fn work(&mut self, what: &'static str, f: impl FnOnce() -> Done + Send + 'static) {
         self.busy = Some(what);
         let (tx, ctx) = self.sender();
         std::thread::spawn(move || {
@@ -523,7 +534,7 @@ impl App {
 
     pub fn poll(&mut self) {
         while let Ok(d) = self.jobs.1.try_recv() {
-            if !matches!(d, Done::Update(_) | Done::Parts(..) | Done::Thin(..) | Done::Folds | Done::Missed { .. }) {
+            if !matches!(d, Done::Update(_) | Done::Parts(..) | Done::Thin(..) | Done::Folds | Done::Missed { .. } | Done::Joints(..) | Done::Shaped(..)) {
                 self.busy = None;
             }
             match d {
@@ -567,7 +578,10 @@ impl App {
                     warnings.into_iter().for_each(|w| self.say(w, true));
                     self.saved = false;
                 }
-                Done::Combined { ids, mut part, note } => {
+                Done::Joints(stamp, list) => self.joints_found(stamp, list),
+                Done::Opened(r) => self.joint_opened(r),
+                Done::Shaped(t, r) => self.joint_shaped(t, r),
+                Done::Combined { ids, mut part, note, again } => {
                     self.remember();
                     let id = part.id;
                     let at = self.parts.iter().position(|p| ids.contains(&p.id)).unwrap_or(0);
@@ -578,6 +592,9 @@ impl App {
                     self.parts.insert(at.min(self.parts.len()), *part);
                     self.say(note, false);
                     self.select(Some(id));
+                    if let Some(a) = again {
+                        self.set_up(a);
+                    }
                     self.saved = false;
                 }
                 Done::Saved(Ok(p)) => {
@@ -700,7 +717,7 @@ impl App {
     }
 
     pub fn undo(&mut self) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.drop_change() {
             return;
         }
         if self.tool.painting() || self.tool.picking() {
@@ -730,7 +747,7 @@ impl App {
     }
 
     pub fn redo(&mut self) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.joint_pending() {
             return;
         }
         if let Some(p) = self.redo.pop() {
@@ -808,7 +825,7 @@ impl App {
         }
     }
 
-    fn trim_gpu(&mut self) {
+    pub fn trim_gpu(&mut self) {
         let live: Vec<usize> = self
             .parts
             .iter()
@@ -822,6 +839,12 @@ impl App {
     pub fn use_tool(&mut self, t: Tool) {
         if self.tool == t {
             return;
+        }
+        if self.joinery.open.is_some() {
+            return self.leave_joint(crate::joint::Next::Tool(t));
+        }
+        if t == Tool::Joint {
+            self.enter_joints();
         }
         let was = self.tool;
         self.tool = t;
@@ -1180,7 +1203,7 @@ impl App {
     }
 
     /// Same shape, finer triangles: swapped in without a history step.
-    fn replace_surface(&mut self, s: Arc<Surface>) {
+    pub fn replace_surface(&mut self, s: Arc<Surface>) {
         let id = self.selected;
         if let Some(p) = self.parts.iter_mut().find(|p| Some(p.id) == id) {
             let was = std::mem::replace(&mut p.surf, s.clone());
@@ -1540,6 +1563,7 @@ impl App {
             Tool::Part | Tool::Slice if self.plane.is_some() => true,
             Tool::Part | Tool::Slice | Tool::Paint | Tool::Outline => self.paint.as_ref().is_some_and(|p| p.any() || !p.stops.is_empty()),
             Tool::Plane | Tool::Printer => true,
+            Tool::Joint => self.joinery.open.is_some(),
         })
     }
 
@@ -1578,6 +1602,7 @@ impl App {
                 self.preview();
             }
             Tool::Printer => self.count_grid(),
+            Tool::Joint => self.let_go(),
         }
     }
 
@@ -1709,6 +1734,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.dark = ui.visuals().dark_mode;
         self.poll();
+        self.resync_joint();
+        self.find_joints();
         crate::script::step(self);
         self.keys_and_drops();
         self.panels(ui);

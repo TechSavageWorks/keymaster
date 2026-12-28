@@ -1,11 +1,12 @@
 //! What is open: parts, their history, and the work done off the interface thread.
 
+use crate::joint::Again;
 use crate::several;
 use keymaster_core::chips;
 use keymaster_core::cut::{self, Pieces};
 use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::inlay::inlay;
-use keymaster_core::joints::{self, Joint, Settings};
+use keymaster_core::joints::{self, Joint, Kind, Settings};
 use keymaster_core::layout::{Layout, Body};
 use keymaster_core::mesh::{Aabb, TriMesh};
 use keymaster_core::parts::{join_places, Place};
@@ -14,6 +15,7 @@ use keymaster_core::repair;
 use keymaster_core::seat::{overlap, seat};
 use keymaster_core::slide;
 use keymaster_core::select::Surface;
+use keymaster_core::shape::Contact;
 use keymaster_core::solid::Seam;
 use keymaster_core::{io, solid};
 use std::collections::HashSet;
@@ -39,6 +41,10 @@ pub struct Part {
     pub keys: Vec<Arc<TriMesh>>,
     /// Cuts this part came from, so it can be combined with the others again.
     pub seams: Vec<Arc<Seam>>,
+    /// Where it met other parts when it was cut, so those joints can be changed by hand.
+    pub links: Vec<Arc<Link>>,
+    /// The joint a loose dowel belongs to.
+    pub of: u64,
     /// Joints found on the model it was cut from, and the cuts made since. The Part tool looks
     /// for them again.
     pub places: Vec<Place>,
@@ -65,11 +71,33 @@ impl Part {
             pin: false,
             keys: vec![],
             seams: vec![],
+            links: vec![],
+            of: 0,
             places: vec![],
         }
     }
     pub fn mesh(&self) -> &TriMesh {
         &self.surf.m
+    }
+}
+
+/// One joint between two parts, and what of theirs belongs to it.
+pub struct Link {
+    pub contact: Contact,
+    pub seam: Arc<Seam>,
+    /// Its keys, as the parts list them.
+    pub keys: Vec<Arc<TriMesh>>,
+    /// The line it was cut along.
+    pub rings: Arc<Vec<Vec<DVec3>>>,
+}
+
+impl Link {
+    /// The plane it was cut at, unless it was cut along paint.
+    pub fn plane(&self) -> Option<(DVec3, DVec3)> {
+        let f = &self.contact.face.frame;
+        let near = |r: &&Vec<DVec3>| r.iter().map(|p| p.distance(f.o)).fold(f64::INFINITY, f64::min);
+        let ring = self.rings.iter().min_by(|a, b| near(a).total_cmp(&near(b)));
+        ring.is_none_or(|r| r.iter().all(|p| f.height(*p).abs() < 0.01)).then_some((f.o, f.n))
     }
 }
 
@@ -669,10 +697,29 @@ fn cleaned(plan: &Plan) -> Pieces {
 
 /// Turns finished meshes into parts named after the one they came from.
 pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<String>) {
-    let b = joints::build(&cleaned(plan), &plan.joints, &plan.settings);
+    let pieces = cleaned(plan);
+    let b = joints::build(&pieces, &plan.joints, &plan.settings);
     let n = b.parts.len();
+    let new: Vec<Arc<Seam>> = b.seams.into_iter().map(Arc::new).collect();
     let mut seams = from.seams.clone();
-    seams.extend(b.seams.into_iter().map(Arc::new));
+    seams.extend(new.iter().cloned());
+    // What it takes to change these joints by hand later.
+    let rings = Arc::new(plan.rings.clone());
+    let mut dowel_of = Vec::new();
+    let links: Vec<(usize, usize, Arc<Link>)> = pieces
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let made = |j: &&Joint| j.face == i && j.problem.is_none();
+            let own: Vec<Joint> = plan.joints.iter().filter(|j| b.keyed && j.face == i).cloned().collect();
+            let keys = own.iter().filter(made).map(|j| Arc::new(joints::preview(f, j, &plan.settings))).collect();
+            (f.a, f.b, Arc::new(Link { contact: Contact::new(f, own, &plan.settings), seam: new[i].clone(), keys, rings: rings.clone() }))
+        })
+        .collect();
+    if plan.settings.kind == Kind::Dowel {
+        dowel_of.extend(plan.joints.iter().filter(|j| j.problem.is_none() && j.rail == 0.0).map(|j| links[j.face].2.contact.id));
+    }
     let mut places = from.places.clone();
     places.extend(plan.pieces.faces.iter().map(Place::of_cut));
     let mut out: Vec<Part> = b
@@ -685,6 +732,8 @@ pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<Stri
             let mut p = Part::new(format!("{} {}", from.name, i + 1), if i == 0 { from.color } else { from.color + i }, m);
             p.spread = from.spread + plan.apart.get(i).copied().unwrap_or_default();
             p.seams = seams.clone();
+            p.links = from.links.clone();
+            p.links.extend(links.iter().filter(|l| l.0 != l.1 && (l.0 == i || l.1 == i)).map(|l| l.2.clone()));
             p.places = places.clone();
             p.surf.came_from(&from.surf);
             p
@@ -692,19 +741,19 @@ pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<Stri
         .collect();
     debug_assert_eq!(out.len(), n);
     share_keys(&from.keys, &mut out);
-    if b.keyed {
-        for j in plan.joints.iter().filter(|j| j.problem.is_none()) {
-            let f = &plan.pieces.faces[j.face];
-            let own = if j.swapped(&plan.settings) { f.b } else { f.a };
-            out[own].keys.push(Arc::new(joints::preview(f, j, &plan.settings)));
+    for (a, b, l) in &links {
+        for (j, k) in l.contact.joints.iter().filter(|j| j.problem.is_none()).zip(&l.keys) {
+            out[if j.swapped(&plan.settings) { *b } else { *a }].keys.push(k.clone());
         }
     }
-    out.extend(dowels(from, b.pins, &out, beside));
+    let mut pins = dowels(from, b.pins, &out, beside);
+    pins.iter_mut().zip(dowel_of).for_each(|(p, of)| p.of = of);
+    out.extend(pins);
     (out, b.warnings)
 }
 
 /// Loose dowels, in a row beside the model and clear of the parts.
-fn dowels(from: &Part, pins: Vec<TriMesh>, parts: &[Part], beside: &Beside) -> Vec<Part> {
+pub fn dowels(from: &Part, pins: Vec<TriMesh>, parts: &[Part], beside: &Beside) -> Vec<Part> {
     let mut x = beside.all.unwrap_or(from.bounds).max.x + 10.0;
     let mut row = TriMesh::default();
     let mut out = Vec::new();
@@ -786,7 +835,9 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings, 
         let more = (0..40).map(|i| out * (i as f64 * step)).find(|by| parts.iter().all(|p| l.clear(&p.body, p.spread + *by)));
         parts.iter_mut().for_each(|p| p.spread += more.unwrap_or_default());
     }
-    parts.extend(dowels(from, pins.iter().map(|p| p.mesh().clone()).collect(), &parts, beside));
+    let mut row = dowels(from, pins.iter().map(|p| p.mesh().clone()).collect(), &parts, beside);
+    row.iter_mut().zip(&pins).for_each(|(p, was)| p.of = was.of);
+    parts.extend(row);
     warnings.dedup();
     (parts, warnings)
 }
@@ -796,7 +847,7 @@ pub enum Done {
     /// The listed part becomes these.
     Replaced { id: u64, parts: Vec<Part>, warnings: Vec<String>, what: &'static str, was_cut: bool },
     /// The listed parts become one.
-    Combined { ids: Vec<u64>, part: Box<Part>, note: String },
+    Combined { ids: Vec<u64>, part: Box<Part>, note: String, again: Option<crate::joint::Again> },
     Saved(Result<PathBuf, String>),
     Failed(String),
     Update(Box<crate::update::State>),
@@ -808,6 +859,12 @@ pub enum Done {
     Thin(Arc<Surface>, f64, Option<crate::thinview::Found>),
     /// The paint on a surface was changed by a button or a frame. With a finer mesh, the paint is on that.
     Painted { on: Arc<Surface>, finer: Option<Arc<Surface>>, mask: Vec<bool> },
+    /// Joints that can be changed by hand, for the parts as they were at this stamp.
+    Joints(Vec<usize>, Vec<crate::joint::Spot>),
+    /// A joint to work on, or why it can't be.
+    Opened(Result<Box<crate::joint::Open>, String>),
+    /// Both parts after a change to it.
+    Shaped(crate::joint::Ticket, Result<Box<crate::joint::Pair>, String>),
     /// Slivers to close in the paint as it was at this count of changes, then spots that look missed.
     Missed { on: Arc<Surface>, changes: u64, close: Vec<usize>, missed: Vec<usize>, spots: usize },
 }
@@ -846,6 +903,7 @@ pub fn unite(p: &Part) -> Done {
             q.spread = p.spread;
             q.keys = p.keys.clone();
             q.seams = p.seams.clone();
+            q.links = p.links.clone();
             q.places = p.places.clone();
             Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "Shells merged into one solid.", was_cut: false }
         }
@@ -902,6 +960,11 @@ pub fn combine(mut parts: Vec<Part>, beside: &Beside) -> Done {
         }
     }
     q.seams = seams;
+    for l in parts.iter().flat_map(|p| &p.links) {
+        if !q.links.iter().any(|k| Arc::ptr_eq(k, l)) {
+            q.links.push(l.clone());
+        }
+    }
     q.places = join_places(parts.iter().map(|p| p.places.clone()));
     // A key with solid all around it has melted into the part.
     let open = |k: &TriMesh| {
@@ -909,7 +972,33 @@ pub fn combine(mut parts: Vec<Part>, beside: &Beside) -> Done {
         k.v.iter().any(|v| q.surf.tree.winding(&q.surf.m, *v + (*v - c).normalize_or_zero() * 0.05) == 0)
     };
     q.keys = parts.iter().flat_map(|p| &p.keys).filter(|k| open(k)).cloned().collect();
-    Done::Combined { ids, part: Box::new(q), note }
+    Done::Combined { ids, part: Box::new(q), note, again: None }
+}
+
+/// Puts two parts together again, with their cut set up as it was, to be changed.
+pub fn reopen(parts: Vec<Part>, link: &Link, beside: &Beside) -> Done {
+    let Some(small) = parts.iter().min_by(|a, b| a.mesh().volume().total_cmp(&b.mesh().volume())).cloned() else { return Done::Failed(String::new()) };
+    let Done::Combined { ids, part, .. } = combine(parts, beside) else { return Done::Failed("These parts could not be put together.".into()) };
+    let again = match link.plane() {
+        Some((o, n)) => {
+            let near = link.rings.iter().filter_map(|r| r.iter().min_by(|a, b| a.distance(o).total_cmp(&b.distance(o))).copied());
+            Again::Flat(o, n, near.min_by(|a, b| a.distance(o).total_cmp(&b.distance(o))).into_iter().collect())
+        }
+        None => {
+            // What came off is painted: all of the surface that is that of the smaller part.
+            let on = |p: DVec3| small.surf.tree.nearest(small.mesh(), p).is_some_and(|h| h.p.distance(p) < 0.005);
+            let cell = (part.bounds.size().length() / 400.0).max(0.2);
+            let rim = |m: &TriMesh, t: usize| {
+                let v = m.tri(t).map(on);
+                if v[0] == v[1] && v[1] == v[2] { f64::INFINITY } else { cell }
+            };
+            let mut mask = vec![false; part.mesh().t.len()];
+            let s = part.surf.refined(rim, &mut mask).map_or_else(|| part.surf.clone(), Arc::new);
+            let mask = (0..s.m.t.len()).map(|t| on(s.m.centroid(t))).collect();
+            Again::Painted(s, mask)
+        }
+    };
+    Done::Combined { ids, part, note: "Both parts are together again. Change the cut, then press Cut.".into(), again: Some(again) }
 }
 
 pub fn separate(p: &Part, beside: &Beside) -> Done {
@@ -923,6 +1012,7 @@ pub fn separate(p: &Part, beside: &Beside) -> Done {
         .map(|(i, m)| {
             let mut q = Part::new(format!("{} {}", p.name, i + 1), p.color + i, m);
             q.seams = p.seams.clone();
+            q.links = p.links.clone();
             q.places = p.places.clone();
             q
         })
@@ -943,6 +1033,17 @@ pub fn transform(p: &Part, m: DAffine3) -> Done {
     q.places = p.places.iter().map(|k| k.transformed(&m)).collect();
     q.keys = p.keys.iter().map(|k| Arc::new(k.transformed(&m))).collect();
     q.seams = p.seams.iter().map(|s| Arc::new(s.transformed(&m))).collect();
+    q.of = p.of;
+    q.links = p
+        .links
+        .iter()
+        .map(|l| {
+            let seam = p.seams.iter().position(|s| Arc::ptr_eq(s, &l.seam)).map_or_else(|| Arc::new(l.seam.transformed(&m)), |i| q.seams[i].clone());
+            let key = |k: &Arc<TriMesh>| p.keys.iter().position(|o| Arc::ptr_eq(o, k)).map_or_else(|| Arc::new(k.transformed(&m)), |i| q.keys[i].clone());
+            let rings = l.rings.iter().map(|r| r.iter().map(|v| m.transform_point3(*v)).collect()).collect();
+            Arc::new(Link { contact: l.contact.transformed(&m), seam, keys: l.keys.iter().map(key).collect(), rings: Arc::new(rings) })
+        })
+        .collect();
     Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "", was_cut: false }
 }
 

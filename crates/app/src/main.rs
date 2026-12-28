@@ -4,6 +4,7 @@
 mod app;
 mod camera;
 mod folds;
+mod joint;
 mod model;
 mod natural;
 mod panels;

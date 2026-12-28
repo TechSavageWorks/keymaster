@@ -54,7 +54,7 @@ pub fn step(a: &mut App) {
     }
     s.frames += 1;
     // Let work finish and the picture settle between steps.
-    let settled = a.busy.is_none() && !a.finding_parts() && !a.finding_thin() && !a.reading_folds() && !a.checking() && !a.paint.as_ref().is_some_and(|p| p.looking) && s.shot.is_none() && s.frames > 8;
+    let settled = a.busy.is_none() && !a.finding_parts() && !a.finding_thin() && !a.reading_folds() && !a.checking() && !a.joint_pending() && !a.finding_joints() && !a.paint.as_ref().is_some_and(|p| p.looking) && s.shot.is_none() && s.frames > 8;
     if settled {
         s.frames = 0;
         if let Some(l) = s.steps.pop_front() {
@@ -80,6 +80,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             "paint" => Tool::Paint,
             "outline" => Tool::Outline,
             "printer" => Tool::Printer,
+            "joint" => Tool::Joint,
             _ => Tool::Plane,
         }),
         // Rays: from a point, along a direction, in model space.
@@ -266,6 +267,33 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
                 }
             }
         }
+        // One of the joints in the list, then what to do there, the brush and its size.
+        "joint" => a.open_joint(n(1) as usize),
+        "joint-mode" => a.joint_mode(w.get(1) == Some(&"keys")),
+        "hand" => {
+            use crate::joint::Hand::*;
+            a.prefs.hand = [Raise, Carve, Smooth, Flatten, Restore][(n(1) as usize).min(4)];
+            if n(2) > 0.0 {
+                a.prefs.hand_size = n(2);
+            }
+            if n(3) > 0.0 {
+                a.prefs.hand_strength = n(3);
+            }
+        }
+        // Moves the pointer to a spot on a cut face: the side, then from -1 to 1 across and up.
+        "on-joint" => {
+            if let Some(p) = a.joint_spot(n(1) as usize, n(2), n(3)) {
+                a.feed.0.push(eframe::egui::Event::PointerMoved(p));
+                s.mouse = p;
+            }
+        }
+        // Whether both parts fit: what the parts have in common, and what is missing between them.
+        "joint-words" => {
+            let t = a.joint_words();
+            s.note(&format!("  {t}"));
+        }
+        "move-cut" => a.leave_joint(crate::joint::Next::Recut),
+        "joint-done" => a.leave_joint(crate::joint::Next::List),
         "erase" => a.erase = n(1) > 0.0,
         // The nozzle, for filament.
         "nozzle" => {
