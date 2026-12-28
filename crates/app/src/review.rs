@@ -550,7 +550,7 @@ fn cases(s: &Arc<Surface>, kinds: &[&str], most: usize) -> Vec<Case> {
     out
 }
 
-fn settings(i: usize) -> (Settings, String) {
+pub(crate) fn settings(i: usize) -> (Settings, String) {
     let resin = i % 2 == 0;
     let m = if resin { RESIN } else { FILAMENT };
     let shapes = [Shape::Square, Shape::Round, Shape::Hex, Shape::DShape, Shape::Slot, Shape::Cross];

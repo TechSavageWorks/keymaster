@@ -591,6 +591,9 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
         rings = s.line;
         s.bits
     });
+    // A bit that stays is only worth its name if the part comes off then. On piles of blocks that
+    // run through each other it may still catch, and the person has to know.
+    let fit = if fit == Fit::BitStays && k.slide && !slides(&pieces) { Fit::Stuck } else { fit };
     let caught = if fit == Fit::Stuck { slide::ways(&pieces).into_iter().filter(|w| !w.2.free()).flat_map(|w| slide::caught(&pieces, w)).collect() } else { vec![] };
     Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, sunk, filled: 0, layer, stray: stray.get(), left: vec![], fit, stays, caught, edge: vec![], apart: vec![] }, field, crossed))
 }
@@ -1133,6 +1136,21 @@ mod tests {
 
     /// Loose paint round the corner of a block with slots in it, whose edge wanders in and out of
     /// the slots. Where a face that follows it is too crumpled, the cut comes out flat instead.
+    #[test]
+    fn a_part_that_still_catches_is_never_called_free() {
+        // A pile of loose blocks that run through each other, with a ball of paint on it.
+        let (m, _) = crate::review::made_up(24, 5);
+        let (m, _) = keymaster_core::repair::repair(m);
+        let s = Arc::new(Surface::new(m));
+        let t = (2 * 7919 + 13) * s.m.t.len() / (3 * 7919 + 13) % s.m.t.len();
+        let (c, r) = (s.m.centroid(t), s.m.bounds().size().length() * 0.16);
+        let mask: Vec<bool> = (0..s.m.t.len()).map(|u| s.m.centroid(u).distance(c) < r).collect();
+        let (k, _) = crate::review::settings(0);
+        let p = plan(&s, &Spec::Painted { mask: Arc::new(mask), smooth: 14, flat: false, shift: 0.0 }, &k).unwrap();
+        assert!(p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
+        assert!(p.fit == Fit::Stuck || slides(&p.pieces), "{:?} although it catches", p.fit);
+    }
+
     #[test]
     fn loose_paint_over_slots_gets_a_flat_face() {
         let v = |x: f64, y: f64, z: f64| DVec3::new(x, y, z);
