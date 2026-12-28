@@ -885,8 +885,9 @@ impl App {
     /// Key settings changed: the cut stays, only the keys are placed again.
     pub fn refresh_keys(&mut self) {
         let k = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
-        // The gap round a part that is let into the other belongs to the cut.
-        let same = |r: &Ready| r.plan.peel.is_none() && (r.plan.pieces.faces.iter().all(|f| f.fill.is_none()) || (r.plan.settings.gap, r.plan.settings.wall) == (k.gap, k.wall));
+        // The gap round a part that is let into the other belongs to the cut, and the wall says where
+        // there is room for that.
+        let same = |r: &Ready| r.plan.settings.recess == k.recess && (k.recess == 0.0 || r.plan.settings.wall == k.wall) && r.plan.peel.is_none() && (r.plan.pieces.faces.iter().all(|f| f.fill.is_none()) || (r.plan.settings.gap, r.plan.settings.wall) == (k.gap, k.wall));
         let Some(Ok(mut r)) = self.ready.take_if(|r| matches!(r, Ok(r) if same(r))) else { return self.preview() };
         let p = &mut r.plan;
         if self.keys_by_hand && k.kind != Kind::None && p.settings.kind == k.kind {

@@ -619,20 +619,6 @@ impl App {
                 again |= r.drag_stopped() || (r.changed() && !r.dragged());
             });
         }
-        ui.horizontal(|ui| {
-            again |= ui
-                .checkbox(&mut self.prefs.sturdy, "Sink into a pocket")
-                .on_hover_text("The part goes a little way into the other one, into a pocket in its own shape. That lines it up, hides the seam and leaves no thin edges. Where there isn't enough around the cut, it stays plain")
-                .changed();
-            if self.prefs.sturdy {
-                let mut deep = self.prefs.pocket_depth();
-                let r = number(ui, &mut deep, 0.4..=5.0, 0.1, "mm").on_hover_text("How deep the pocket is, where there is room for it");
-                if r.changed() {
-                    self.prefs.pocket = deep;
-                    again = true;
-                }
-            }
-        });
         if !self.prefs.flat {
             ui.horizontal(|ui| {
                 again |= ui
@@ -693,6 +679,27 @@ impl App {
         }
     }
 
+    /// Whether parts go into each other, and how deep. Says whether that was changed.
+    fn pocket_settings(&mut self, ui: &mut Ui) -> bool {
+        let mut c = false;
+        ui.horizontal(|ui| {
+            c |= ui
+                .checkbox(&mut self.prefs.sturdy, "Sink into a pocket")
+                .on_hover_text("The part goes a little way into the other one, into a pocket in its own shape. That lines it up, hides the seam and leaves no thin edges. Where there isn't enough around the cut, it stays plain.")
+                .changed();
+            if self.prefs.sturdy {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut deep = self.prefs.pocket_depth();
+                    if number(ui, &mut deep, 0.4..=5.0, 0.1, "mm").on_hover_text("How deep the pocket is. Small parts get a shallower one.").changed() {
+                        self.prefs.pocket = deep;
+                        c = true;
+                    }
+                });
+            }
+        });
+        c
+    }
+
     fn key_settings(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(bold("Keys").size(15.0));
@@ -707,6 +714,7 @@ impl App {
             self.prefs.wall = self.prefs.material().wall;
             c = true;
         }
+        c |= self.pocket_settings(ui);
         let names: Vec<(u8, &str)> = KINDS.iter().enumerate().map(|(i, k)| (i as u8, k.1)).collect();
         c |= segmented(ui, "kind", &mut self.prefs.kind, &names);
         let kind = KINDS[self.prefs.kind as usize % KINDS.len()].0;
