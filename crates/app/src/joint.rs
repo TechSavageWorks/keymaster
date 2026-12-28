@@ -688,6 +688,16 @@ impl App {
         format!("{} keys, {bad} left out, shaped {:.2} to {:.2} mm, closed {fine}, in each other {both:.4} mm3, volumes {:.1} and {:.1}", o.joints.len(), high.0, high.1, a.volume(), b.volume())
     }
 
+    /// What is wrong with the open joint, for checking a build.
+    pub fn joint_wrong(&self, shaped: bool) -> Option<&'static str> {
+        let Some(o) = &self.joinery.open else { return Some("no joint is open") };
+        let [a, b] = [0, 1].map(|i| &o.now.surfs[i].m);
+        if keymaster_core::solid::common(a, b).is_ok_and(|m| m.volume() > 0.05) {
+            return Some("the parts reach into each other");
+        }
+        (shaped && !o.now.t.iter().any(|t| t.abs() > 0.1)).then_some("nothing was shaped")
+    }
+
     // ---- Changing it
 
     fn change_joint(&mut self, change: impl FnOnce(&mut Open)) {
@@ -1094,9 +1104,16 @@ impl App {
             paint.rect_filled(Rect::from_center_size(pos2(r.left() + 14.0, r.center().y), vec2(10.0, 10.0)), 3.0, col);
             paint.galley(pos2(r.left() + 25.0, r.center().y - g.size().y / 2.0), g, pal.text);
         };
+        // From straight above, a peg and its hole look the same.
+        let pegs: Vec<usize> = (0..o.joints.len()).filter(|i| o.joints[*i].problem.is_none() && joints::kind_of(&o.joints[*i], &o.settings) == Kind::Peg).map(|i| o.owner(i)).collect();
+        let has = |side: usize| match (pegs.contains(&side), pegs.contains(&(1 - side))) {
+            (true, false) => ": peg",
+            (false, true) => ": hole",
+            _ => "",
+        };
         for side in 0..2 {
             if let Some(q) = self.cam.project(rect, o.look.middle(side) + o.look.up * o.look.half.y) {
-                label(q - vec2(0.0, 20.0), &names[side], PARTS[colors[side] % PARTS.len()]);
+                label(q - vec2(0.0, 20.0), &format!("{}{}", names[side], has(side)), PARTS[colors[side] % PARTS.len()]);
             }
         }
         // Handles of the keys.

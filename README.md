@@ -55,6 +55,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Made of many blocks? No problem:** a cut goes through every overlapping piece at that spot, and the rest stays with what it is attached to.
 - **Paint a surface, get a solid part:** when only the front of something is painted, Keymaster lets the part into the model, so it is thick enough to print, lifts straight out and gets a key where there is room. Small spots you missed come along. **Take the whole part instead** shows on the model what it would take.
 - **Put parts back together:** choose the parts that belong together and press **Combine into one**. The cut and its keys close again.
+- **Change a joint after the cut:** press **Edit a joint**, and both cut faces open side by side like a book. Raise, carve, smooth or flatten either one with a brush, and the other part follows at once with the gap kept. Drag, turn, resize, add or remove keys the same way. The brush stops where a wall would get too thin to print. **Move the whole cut** takes the cut back so you can place it anew.
 - **Wireframe:** see the triangles over the model, together with any tool.
 - **See it first:** the parts, seams and keys show before you cut, an arrow shows which way a painted part slides off, red rings show where it would get stuck, and a legend says what the colors mean. **Together / Apart** moves the parts away from each other. The model stays where it is while you cut, and what comes off stands clear of it. Nothing is cut until you press **Cut**.
 - **See through:** turns the parts to glass so the keys inside them show, before and after the cut.
@@ -68,7 +69,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Six shapes:** square, round, hexagon, D-shape, slot and cross. All but round also stop parts from turning.
 - **Sized to fit:** each key gets shorter, then smaller, until it fits with a sturdy wall around it.
 - **Small keys for small parts:** a pipe, a horn or a badge that only touches in a narrow strip gets a small rail and a matching slot. The two ends differ, so it goes on only one way round.
-- **Yours to change:** drag a key's dot to move it, right-click to remove it, or add one by hand. A key that would break through the surface turns red and says why.
+- **Yours to change:** drag a key's dot to move it, right-click to remove it, or add one by hand, before the cut or after it. A key that would break through the surface turns red and says why.
 
 ### Files
 
@@ -108,7 +109,21 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 <details>
 <summary>Painting an area to cut off</summary>
 
-<img src="docs/images/paint.png" alt="The sample dragon's head painted blue with Fill. The neck under the pointer is outlined to show what a click would paint, a green arrow shows which way the head slides off, beside the Paint and Erase switch and the Area size, Grow and Shrink controls">
+<img src="docs/images/paint.png" alt="The sample dragon's snout painted blue with Fill. A white outline at the jaw shows what a click would paint, a green arrow shows which way the snout slides off, beside the Paint and Erase switch and the Area size, Grow and Shrink controls">
+
+</details>
+
+<details>
+<summary>Changing a joint by hand, both parts at once</summary>
+
+<img src="docs/images/joint.png" alt="The cut faces of the sample dragon's head and neck side by side. A brush raises the face of the head, and a dashed ring shows the same spot on the neck, which makes room">
+
+</details>
+
+<details>
+<summary>Moving the keys of a finished joint</summary>
+
+<img src="docs/images/joint-keys.png" alt="The same two cut faces with the peg on one part and its socket on the other, with handles to move and turn both together">
 
 </details>
 
@@ -164,6 +179,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Resize or turn a part:** use **Scale** and **Turn 90°** under **Selected part**.
 - **Combine parts:** hold Ctrl and click the other parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
 - **Move a seam:** after picking a part that is cut along its folds, or painting one, drag **Move seam**. To the right the part grows, to the left it shrinks.
+- **Shape a finished joint:** press **Edit a joint** and click its number. With **Shape the cut**, brush on either face; hold Shift to switch between **Raise** and **Carve**, and use **Restore brush** or **Restore all** to go back. With **Move the keys**, drag a key, turn or widen it by its handles, click an empty spot to add one, and right-click one to remove it. Every change is in both parts right away, so just press **Done**. The outer edge of the cut stays where it is; **Move the whole cut** is for that.
 - **Sink parts into a pocket:** leave **Sink into a pocket** ticked under **Keys**, and set how deep beside it. The usual depth is 1.2 mm, less on small parts. A cut through the middle of a limb has nothing around it to sink into and stays plain. Untick it for plain faces everywhere.
 - **Cut off something that wraps around:** leave **Slides on and off** ticked under **Cut face**. The part stays in one piece and an arrow shows the way off. The line above **Cut** says when a small bit stays on the model for that, and when the part would still get stuck. **Cut it in two pieces instead** looks for a split into two that slide on one after the other. Untick it to cut one piece whatever happens.
 - **Select something Part doesn't offer:** choose **Paint**, then **Fill**, and point at it. Raise or lower **Area size** until the right area shows, then click. What is striped gets painted. Drag to add more, and hold Shift to take some away.
@@ -179,6 +195,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 | F | Show everything |
 | X, W, C, T | See through, Wireframe, Section, Thin spots |
 | 1 to 6 | Choose a cutting tool |
+| 7 | Edit a joint |
 | Enter | Cut |
 | Ctrl+click, Ctrl+J | Choose more parts, combine them |
 | [ and ] | Smaller or bigger part, area for Fill, or brush |

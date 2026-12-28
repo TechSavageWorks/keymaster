@@ -288,9 +288,13 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             }
         }
         // Whether both parts fit: what the parts have in common, and what is missing between them.
+        // `shaped` also asks for a change to the cut face.
         "joint-words" => {
             let t = a.joint_words();
             s.note(&format!("  {t}"));
+            if let Some(e) = a.joint_wrong(rest == "shaped") {
+                s.note(&format!("  Err({e})"));
+            }
         }
         // Comes closer to where the pointer is.
         "closer" => a.cam.zoom(n(1), Some(s.mouse), a.view),

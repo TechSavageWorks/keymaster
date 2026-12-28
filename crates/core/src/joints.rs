@@ -200,7 +200,7 @@ pub(crate) fn form(j: &Joint, s: &Settings, width: f64, grow: f64) -> Vec<DVec2>
 }
 
 /// A rail is always part of the piece: it is too small to be loose, or a magnet.
-pub(crate) fn kind_of(j: &Joint, s: &Settings) -> Kind {
+pub fn kind_of(j: &Joint, s: &Settings) -> Kind {
     if j.rail > 0.0 && s.kind != Kind::None { Kind::Peg } else { s.kind }
 }
 
