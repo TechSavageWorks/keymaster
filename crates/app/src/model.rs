@@ -1143,7 +1143,8 @@ mod tests {
         let s = Arc::new(Surface::new(fine.refine(|_, _| 1.5, &mut none).unwrap()));
         let mask: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t).distance(v(0.0, 0.0, 40.0)) < 22.0).collect();
         let spec = |flat| Spec::Painted { mask: Arc::new(mask.clone()), smooth: 14, flat, shift: 0.0 };
-        let k = Settings::default();
+        // A pocket would hide how level the face is.
+        let k = Settings { recess: 0.0, ..Settings::default() };
         // This one is only folded, and stays as painted.
         let kept = plan(&s, &spec(false), &k).unwrap();
         let rough = roughest(&kept);
