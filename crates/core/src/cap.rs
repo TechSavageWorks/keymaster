@@ -80,6 +80,7 @@ pub fn clearance(p: DVec2, loops: &[Vec<DVec2>]) -> f64 {
     if c { d } else { -d }
 }
 
+#[derive(Clone)]
 pub struct Filled {
     /// Indices below the total loop length are loop points in order; the rest are `extra`.
     pub t: Vec<[u32; 3]>,

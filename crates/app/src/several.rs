@@ -3,11 +3,12 @@
 
 use crate::model::{plan_area, solid, works, worthless, Edge, Fit, Plan, Spec};
 use keymaster_core::bvh::Bvh;
-use keymaster_core::cut::{CutFace, Pieces};
+use keymaster_core::cut::{self, CutFace, Pieces};
 use keymaster_core::glam::DVec3;
 use keymaster_core::joints::{self, Settings};
 use keymaster_core::mesh::TriMesh;
 use keymaster_core::select::Surface;
+use keymaster_core::slide;
 use keymaster_core::shells::tolerance;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -55,6 +56,11 @@ pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan
         mask
     };
     let groups = &groups;
+    // A loose lasso over a detailed model. Nothing in it is a part, and each area takes long.
+    let ragged = |g: &Vec<usize>| slide::ragged(&cut::rings(&s.m, &s.nb, &s.seam_moved(&of(g, s.m.t.len()), *smooth, *shift)));
+    if groups[..tried].iter().any(ragged) {
+        return None;
+    }
     let painted = &|mask: Vec<bool>| Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
     let planned = |which: &[usize], split: bool| -> Vec<Option<Plan>> {
         std::thread::scope(|at_once| {

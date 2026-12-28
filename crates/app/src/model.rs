@@ -349,7 +349,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<(
                 return (c.pieces, c.rings, f);
             }
             let seam = slide::Seam { rounds: *smooth, shift: *shift };
-            match split.then(|| slide::divided(s, mask, &c, seam)).flatten() {
+            match (split && !slide::ragged(&c.rings)).then(|| slide::divided(s, mask, &c, seam)).flatten() {
                 Some(d) => {
                     fit.set(if d.less.is_some() { Fit::BitStays } else { Fit::InTwo });
                     let f = d.less.map_or(f, |mask| s.seam_moved(&mask, *smooth, *shift));

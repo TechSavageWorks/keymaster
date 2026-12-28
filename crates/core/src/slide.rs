@@ -448,6 +448,13 @@ pub struct Seam {
     pub shift: f64,
 }
 
+/// Whether seams are too ragged to look for a way to divide a part, or to cut its areas one by one.
+/// A loose lasso over a detailed model leaves such seams, and every try would take most of a minute.
+/// The seam round something that is a part has a few hundred points.
+pub fn ragged(rings: &[Ring]) -> bool {
+    rings.iter().map(|r| r.p.len()).sum::<usize>() > 1500
+}
+
 /// One half of a divided part, and the directions it could go in.
 struct Half {
     on: Vec<bool>,
