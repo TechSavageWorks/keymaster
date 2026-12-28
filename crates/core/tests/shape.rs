@@ -1,0 +1,258 @@
+//! Changing a cut face and its keys by hand: both parts have to follow.
+
+mod common;
+use common::*;
+use keymaster_core::bvh::Bvh;
+use keymaster_core::cut::{cut, plane_field, Pieces};
+use keymaster_core::glam::{DAffine3, DVec2, DVec3};
+use keymaster_core::joints::{self, Joint, Kind, Settings, Shape, FILAMENT, RESIN};
+use keymaster_core::mesh::{box_mesh, TriMesh};
+use keymaster_core::recess::{recess, Recess};
+use keymaster_core::select::Surface;
+use keymaster_core::shape::{Bench, Brush, Contact, Shaped};
+use keymaster_core::slide;
+use keymaster_core::solid::{self, Seam};
+
+fn materials() -> [Settings; 2] {
+    [RESIN, FILAMENT].map(|m| Settings { gap: m.gap, wall: m.wall, smallest: m.smallest, thinnest: m.thinnest, recess: m.recess, ..Settings::default() })
+}
+
+fn shared(a: &TriMesh, b: &TriMesh) -> f64 {
+    solid::common(a, b).map_or(0.0, |m| m.volume())
+}
+
+struct Open {
+    whole: TriMesh,
+    parts: Vec<TriMesh>,
+    contact: Contact,
+    seam: Seam,
+}
+
+/// A solid cut at a plane, finished with its keys, sunk into a pocket or not.
+fn open(whole: TriMesh, o: DVec3, n: DVec3, s: &Settings, sunk: bool) -> Open {
+    let from = Surface::new(whole.clone());
+    let mut p = cut(&from.m, &from.nb, &plane_field(&whole, o, n), None, true).unwrap();
+    assert_eq!(p.faces.len(), 1);
+    if sunk {
+        recess(&mut p, &from.m, &from.tree, &Recess { depth: s.recess, gap: s.gap, wall: s.thinnest });
+    }
+    let joints = joints::place(&from.m, &from.tree, &p.faces, s);
+    let built = joints::build(&p, &joints, s);
+    assert!(built.keyed);
+    let f = &p.faces[0];
+    let contact = Contact::new(f, joints, s);
+    Open { whole, parts: vec![built.parts[f.a].clone(), built.parts[f.b].clone()], contact, seam: built.seams[0].clone() }
+}
+
+fn bench(o: &Open) -> Bench {
+    Bench::open(&o.parts[0], &o.parts[1], &o.contact, &o.seam).unwrap()
+}
+
+/// Closed, apart from each other, free to slide off, and one solid again when combined.
+fn right(whole: &TriMesh, s: &Shaped, what: &str) {
+    s.parts.iter().for_each(|m| assert_solid(m, what));
+    let over = shared(&s.parts[0], &s.parts[1]);
+    assert!(over < 0.05, "{what}: they share {over} at {:?}, keys {:?}", solid::common(&s.parts[0], &s.parts[1]).unwrap().bounds(), s.contact.joints);
+    let p = Pieces { parts: s.parts.to_vec(), positive: vec![false, true], faces: vec![s.contact.face.clone()], ..Pieces::default() };
+    for (a, b, w) in slide::ways(&p) {
+        assert!(w.free(), "{what}: stuck, {w:?} {:?} {:?}", s.contact.joints, slide::caught(&p, (a, b, w)).iter().map(|q| (s.contact.face.frame.to_2d(*q), s.contact.face.frame.height(*q))).collect::<Vec<_>>());
+    }
+    let again = solid::rejoin(&[&s.parts[0], &s.parts[1]], &[&s.seam]).unwrap();
+    near(again.volume(), whole.volume(), whole.volume() * 2e-4 + 0.5, what);
+    let shells = |m: &TriMesh| m.shells(&m.neighbors()).1;
+    if shells(&again) != shells(whole) {
+        let (l, n) = again.shells(&again.neighbors());
+        for i in 0..n {
+            let m = again.subset((0..again.t.len()).filter(|t| l[*t] == i as u32));
+            println!("{} {:?}", m.volume(), m.bounds());
+        }
+    }
+    assert_eq!(shells(&again), shells(whole), "{what}: combined");
+}
+
+fn block() -> TriMesh {
+    box_mesh(DVec3::new(-15.0, -12.0, -20.0), DVec3::new(15.0, 12.0, 20.0))
+}
+
+/// Strokes over a face: a bump, a dent and some smoothing between them.
+fn strokes(b: &Bench, size: f64) -> Vec<f64> {
+    let mut t = b.start.t.clone();
+    for i in 0..8 {
+        b.dab(&mut t, Brush::Push, DVec2::new(-size * 0.5, size * 0.03 * i as f64), size * 0.4, 0.3);
+        b.dab(&mut t, Brush::Push, DVec2::new(size * 0.5, -size * 0.03 * i as f64), size * 0.4, -0.3);
+    }
+    b.dab(&mut t, Brush::Smooth, DVec2::ZERO, size * 0.6, 0.5);
+    t
+}
+
+#[test]
+fn nothing_changed_gives_the_same_parts() {
+    for s in materials() {
+        for sunk in [false, true] {
+            let o = open(block(), DVec3::ZERO, DVec3::Z, &s, sunk);
+            let b = bench(&o);
+            let n = b.build(&b.start.t, &o.contact.joints, &s).unwrap();
+            right(&o.whole, &n, "unchanged");
+            for (new, old) in n.parts.iter().zip(&o.parts) {
+                near(new.volume(), old.volume(), 0.5, "unchanged");
+            }
+        }
+    }
+}
+
+#[test]
+fn both_parts_follow_what_is_shaped() {
+    for s in materials() {
+        let s = Settings { size: Some(4.0), ..s };
+        for sunk in [false, true] {
+            let what = format!("gap {} sunk {sunk}", s.gap);
+            let o = open(block(), DVec3::ZERO, DVec3::Z, &s, sunk);
+            let b = bench(&o);
+            let t = strokes(&b, 12.0);
+            let n = b.build(&t, &o.contact.joints, &s).unwrap();
+            right(&o.whole, &n, &what);
+            let up = b.settled(&t).iter().fold(0.0, |a: f64, t| a.max(*t));
+            assert!(up > 1.0, "{what}: only {up}");
+            // The bump is on the first part and the second one makes room for it.
+            let f = &n.contact.face;
+            let trees = [Bvh::new(&n.parts[0]), Bvh::new(&n.parts[1])];
+            let mid = f.frame.at(DVec2::new(-6.0, 1.0), up * 0.5);
+            assert_eq!([0, 1].map(|i| trees[i].winding(&n.parts[i], mid)), [1, 0], "{what}");
+            let mid = f.frame.at(DVec2::new(6.0, -1.0), -1.0);
+            assert_eq!([0, 1].map(|i| trees[i].winding(&n.parts[i], mid)), [0, 1], "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_joint_can_be_changed_again_and_put_back() {
+    let s = &materials()[0];
+    let mut o = open(block(), DVec3::ZERO, DVec3::Z, s, true);
+    let first = o.parts.clone();
+    for _ in 0..3 {
+        let b = bench(&o);
+        let n = b.build(&strokes(&b, 12.0), &o.contact.joints, s).unwrap();
+        right(&o.whole, &n, "again");
+        (o.parts, o.contact, o.seam) = (n.parts.to_vec(), n.contact, n.seam);
+    }
+    let b = bench(&o);
+    let n = b.build(&vec![0.0; b.start.t.len()], &o.contact.joints, s).unwrap();
+    right(&o.whole, &n, "back");
+    for (new, old) in n.parts.iter().zip(&first) {
+        near(new.volume(), old.volume(), 1.0, "back");
+    }
+}
+
+#[test]
+fn keys_can_be_moved_turned_sized_added_and_taken_away() {
+    for s in materials() {
+        for (kind, shape) in [(Kind::Peg, Shape::Square), (Kind::Peg, Shape::Slot), (Kind::Dowel, Shape::Round), (Kind::Magnet, Shape::Round)] {
+            let what = format!("{kind:?} {shape:?} {}", s.gap);
+            let k = Settings { kind, shape, count: Some(1), size: Some(5.0), ..s.clone() };
+            let o = open(block(), DVec3::ZERO, DVec3::Z, &k, false);
+            let b = bench(&o);
+            let one = o.contact.joints[0].clone();
+            let list = [
+                Joint { at: DVec2::new(-7.0, 2.0), angle: 0.7, width: 4.0, long: Some(9.0), ..one.clone() },
+                Joint { at: DVec2::new(7.0, -2.0), width: 6.0, long: Some(2.0), ..one.clone() },
+            ];
+            let n = b.build(&strokes(&b, 12.0), &list, &k).unwrap();
+            right(&o.whole, &n, &what);
+            assert!(n.contact.joints.iter().all(|j| j.problem.is_none()), "{what}: {:?}", n.contact.joints);
+            if kind != Kind::Magnet {
+                assert_eq!([0, 1].map(|i| n.contact.joints[i].length), [9.0, 2.0]);
+            }
+            let bare = b.build(&b.start.t, &[], &k).unwrap();
+            right(&o.whole, &bare, &what);
+            near(bare.parts[0].volume(), o.whole.volume() / 2.0, 0.6, &what);
+            // On the other part.
+            let other = Settings { swap: true, ..k.clone() };
+            right(&o.whole, &b.build(&b.start.t, &list, &other).unwrap(), &what);
+        }
+    }
+}
+
+#[test]
+fn walls_never_get_too_thin() {
+    for s in materials() {
+        let o = open(tube(&[(DVec3::new(0., 0., -9.), 6.0), (DVec3::new(0., 0., 9.), 6.0)], 60), DVec3::ZERO, DVec3::Z, &s, false);
+        let b = bench(&o);
+        let mut t = b.start.t.clone();
+        for _ in 0..200 {
+            b.dab(&mut t, Brush::Push, DVec2::new(3.0, 0.0), 5.0, 0.5);
+        }
+        let n = b.build(&t, &[], &s).unwrap();
+        right(&o.whole, &n, "pushed far");
+        let f = &n.contact.face;
+        let r = f.relief.as_ref().unwrap();
+        let tree = Bvh::new(&o.whole);
+        let top = (0..r.t.len()).max_by(|a, b| r.t[*a].total_cmp(&r.t[*b])).unwrap();
+        assert!(r.t[top] > 2.0, "{}", r.t[top]);
+        for k in (0..r.t.len()).filter(|k| r.t[*k] > 0.3) {
+            let p = f.frame.at(r.node(k), f.height(r.node(k)));
+            let room = tree.nearest(&o.whole, p).unwrap().t;
+            assert!(room > s.thinnest + s.gap - 0.05, "{room}");
+        }
+    }
+}
+
+#[test]
+fn sculpted_and_slanted_faces_work_too() {
+    for s in materials() {
+        let wavy: Vec<_> = (0..=60).map(|i| (DVec3::new((i as f64 * 0.1).sin() * 4.0, 0.0, i as f64 - 30.0), 9.0 + (i as f64 * 0.35).sin() * 1.5)).collect();
+        let whole = tube(&wavy, 64).transformed(&DAffine3::from_rotation_y(0.4));
+        for sunk in [false, true] {
+            let o = open(whole.clone(), DVec3::new(0.5, 0.0, 2.0), DVec3::new(0.3, 0.2, 1.0).normalize(), &s, sunk);
+            println!("{:?}", slide::ways(&Pieces { parts: o.parts.clone(), positive: vec![false, true], faces: vec![o.contact.face.clone()], ..Pieces::default() }));
+            let b = bench(&o);
+            let n = b.build(&strokes(&b, 7.0), &o.contact.joints, &s).unwrap();
+            right(&o.whole, &n, &format!("wavy, sunk {sunk}, gap {}", s.gap));
+        }
+    }
+}
+
+/// Whatever was taken out or shaped, the surface is where the grid says, without grooves or
+/// ridges in between, and nowhere steeper than what slides.
+#[test]
+fn taking_keys_out_leaves_no_traces() {
+    for s in materials() {
+        let k = Settings { shape: Shape::Slot, count: Some(1), size: Some(5.0), ..s };
+        let o = open(block(), DVec3::ZERO, DVec3::Z, &k, true);
+        let b = bench(&o);
+        let n = b.build(&strokes(&b, 12.0), &[], &k).unwrap();
+        right(&o.whole, &n, "no keys");
+        let g = &b.start;
+        let t = &n.contact.face.relief.as_ref().unwrap().t;
+        for side in 0..2 {
+            let level = b.level(side, t, k.gap);
+            let tree = Bvh::new(&n.parts[side]);
+            let free = |q: usize| b.free[q] && b.free[q + 1] && b.free[q + g.nx];
+            for q in (0..t.len()).filter(|q| b.free[*q]).filter(|q| free(*q)) {
+                let p = g.node(q) + DVec2::new(0.61, 0.37) * g.step;
+                let h = g.read(&level, p);
+                let f = &n.contact.face.frame;
+                let off = tree.nearest(&n.parts[side], f.at(p, h)).unwrap().t;
+                assert!(off < 0.02, "side {side}: {off} off at {p}");
+                let rise = (level[q + 1] - level[q]).abs().max((level[q + g.nx] - level[q]).abs()) / g.step;
+                assert!(rise < 2.3, "side {side}: rises by {rise} at {p}");
+            }
+        }
+    }
+}
+
+/// Keys get narrower where there is less room, and only as much as they have to.
+#[test]
+fn keys_shrink_to_the_room_there_is() {
+    let s = &materials()[0];
+    let k = Settings { count: Some(1), size: Some(8.0), ..s.clone() };
+    let o = open(block(), DVec3::ZERO, DVec3::Z, &k, false);
+    let tree = Bvh::new(&o.whole);
+    let faces = std::slice::from_ref(&o.contact.face);
+    let mut j = o.contact.joints.clone();
+    j[0].at = DVec2::ZERO;
+    let same = joints::fitted(&o.whole, &tree, faces, &j, &k);
+    assert_eq!(same[0].width, j[0].width);
+    j[0].at = DVec2::new(0.0, 7.5);
+    let less = joints::fitted(&o.whole, &tree, faces, &j, &k);
+    assert!(less[0].problem.is_none() && less[0].width < 8.0 && less[0].width > 2.0, "{:?}", less[0]);
+}

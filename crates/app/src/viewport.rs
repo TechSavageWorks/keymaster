@@ -25,6 +25,12 @@ pub enum Drag {
     Slice(Pos2),
     /// A box or lasso over what to paint.
     Frame { from: Pos2, erase: bool },
+    /// Shaping the cut face of one of the two parts laid open.
+    Shape { side: usize },
+    /// A key of theirs, and the side it was taken on: moving, turning, or making it wider.
+    JointKey(usize, usize),
+    JointTurn(usize, usize),
+    JointWide(usize, usize),
 }
 
 const HANDLE: f32 = 74.0;
@@ -161,12 +167,18 @@ impl App {
         ui.painter().image(tex, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         let paint = ui.painter().with_clip_rect(rect);
         self.overlay(&paint, rect);
+        if self.tool == Tool::Joint && self.joinery.open.is_none() {
+            self.joint_marks(&paint, rect);
+        }
         self.view_buttons(ui, rect);
     }
 
     // ---- Scene
 
     fn scene(&mut self, ui: &Ui, rect: Rect) -> TextureId {
+        if let Some(t) = self.joint_scene(ui, rect) {
+            return t;
+        }
         let pal = theme::of(ui);
         for i in 0..self.parts.len() {
             let s = self.parts[i].surf.clone();
@@ -398,6 +410,9 @@ impl App {
         let pal = theme::palette(self.dark);
         if self.parts.is_empty() {
             return;
+        }
+        if self.joinery.open.is_some() {
+            return self.joint_overlay(paint, rect);
         }
         if let Some((c, n)) = self.center() {
             if !matches!(self.drag, Drag::Slice(_)) {
@@ -760,6 +775,9 @@ impl App {
         if self.busy.is_some() {
             self.drag = Drag::None;
         }
+        if self.joinery.open.is_some() {
+            return self.joint_mouse(ui, resp, rect);
+        }
         self.read_folds();
         let over = self.hover.filter(|h| rect.contains(*h) && self.drag == Drag::None).and_then(|h| self.seen_ray(rect, h));
         self.show_fill(over, self.erasing());
@@ -844,7 +862,7 @@ impl App {
                     }
                 }
             }
-            Drag::Slice(_) => {}
+            Drag::Slice(_) | Drag::Shape { .. } | Drag::JointKey(..) | Drag::JointTurn(..) | Drag::JointWide(..) => {}
             Drag::Frame { from, .. } => match self.prefs.brush {
                 BrushKind::Box => {
                     let r = Rect::from_two_pos(from, pos);
@@ -905,7 +923,7 @@ impl App {
         }
     }
 
-    fn start_drag(&self, ui: &Ui, rect: Rect, p: Pos2, mods: Modifiers) -> Drag {
+    pub fn start_drag(&self, ui: &Ui, rect: Rect, p: Pos2, mods: Modifiers) -> Drag {
         let (first, middle) = ui.input(|i| (i.pointer.primary_down(), i.pointer.middle_down()));
         if middle || (!first && mods.shift) {
             return Drag::Pan;
@@ -940,6 +958,9 @@ impl App {
     }
 
     fn click(&mut self, rect: Rect, p: Pos2, mods: Modifiers) {
+        if self.tool == Tool::Joint {
+            return self.joint_click(rect, p);
+        }
         // A planned cut shows the chosen part pulled apart, so clicks go to where it is seen.
         let apart = self.split_ray(rect, p).filter(|_| self.tool == Tool::Part && self.also.is_empty()).zip(self.selected).map(|((o, d), id)| (id, o, d));
         let on = apart.or_else(|| self.part_at(rect, p));
@@ -1090,7 +1111,7 @@ fn tilt_axes(n: DVec3) -> [(DVec3, Color32); 2] {
 }
 
 /// A few words next to the pointer, with a dot in the color of what they are about.
-fn tag(paint: &Painter, at: Pos2, text: &str, col: Color32, pal: &theme::Palette) {
+pub fn tag(paint: &Painter, at: Pos2, text: &str, col: Color32, pal: &theme::Palette) {
     let own = paint.layout_no_wrap(text.into(), FontId::proportional(13.0), pal.text);
     let size = own.size() + vec2(30.0, 10.0);
     let all = paint.clip_rect();

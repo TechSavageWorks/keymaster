@@ -2,7 +2,7 @@
 
 use crate::bvh::Bvh;
 use crate::mesh::{Aabb, TriMesh};
-use glam::DVec3;
+use glam::{DAffine3, DVec3};
 use manifold_rust::manifold::Manifold;
 use manifold_rust::types::{BooleanEngine, Error, MeshGL64, OpType};
 use rayon::prelude::*;
@@ -129,6 +129,15 @@ pub struct Seam {
     pub bridge: TriMesh,
     /// What fills the places of chips, see `chips`. They reach up to the surface.
     pub mends: Vec<TriMesh>,
+    /// What fills the room between two faces that were shaped by hand, see `shape`.
+    pub sheet: Option<TriMesh>,
+}
+
+impl Seam {
+    pub fn transformed(&self, m: &DAffine3) -> Seam {
+        let all = |l: &[TriMesh]| l.iter().map(|k| k.transformed(m)).collect();
+        Seam { keys: all(&self.keys), bridge: self.bridge.transformed(m), mends: all(&self.mends), sheet: self.sheet.as_ref().map(|s| s.transformed(m)) }
+    }
 }
 
 /// Half the thickness of a bridge.
@@ -182,10 +191,12 @@ pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
     let (first, rest) = parts.split_first().ok_or("Nothing to combine.")?;
     let trees: Vec<Bvh> = parts.par_iter().map(|m| Bvh::new(m)).collect();
     // Only seams with a part on both sides have solid all round. Corners can lie on the seam
-    // or the surface, middles of triangles don't. Bridges run across keys, so those count too.
+    // or the surface, middles of triangles don't. Bridges run across keys and through what was
+    // shaped by hand, so those count too.
     let mut fill: Vec<TriMesh> = Vec::new();
     let mut key_trees: Vec<Bvh> = Vec::new();
-    for bridge in [false, true] {
+    for stage in 0..3 {
+        let bridge = stage == 2;
         let fits = |k: &TriMesh| {
             let solid = |p: DVec3| {
                 parts.iter().zip(&trees).any(|(m, t)| t.winding(m, p) > 0)
@@ -195,7 +206,11 @@ pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
         };
         let got: Vec<TriMesh> = seams
             .iter()
-            .flat_map(|s| if bridge { std::slice::from_ref(&s.bridge) } else { &s.keys[..] })
+            .flat_map(|s| match stage {
+                0 => &s.keys[..],
+                1 => s.sheet.as_slice(),
+                _ => std::slice::from_ref(&s.bridge),
+            })
             .filter(|k| fits(k))
             .cloned()
             .collect();
@@ -209,6 +224,8 @@ pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
     let m = combine(first, &fill, &[])?;
     let rest: Vec<TriMesh> = rest.iter().map(|m| (*m).clone()).collect();
     let m = combine(&m, &rest, &[])?;
+    // Specks of nothing between two fills. Real hollows stay.
+    let m = without_pockets(m.clone(), &m);
     if m.health().closed() && m.volume() > 0.0 {
         Ok(m)
     } else {

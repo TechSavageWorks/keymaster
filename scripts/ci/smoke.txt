@@ -15,10 +15,36 @@ undo
 part 0 -200 118 0 1 0
 still-whole
 redo
+# Shape the joint and move its key with a real mouse: both parts follow. Then combine them.
+tool joint
+wait
+hand 0 4 80
+on-joint 0 0.05 0.45
+press
+wait
+wait
+wait
+release
+wait
+joint-words shaped
+joint-mode keys
+on-joint 1 0 0
+press
+on-joint 1 0.1 0.1
+wait
+release
+wait
+joint-words shaped
+shot dist/joint.png
+undo
+wait
+joint-words shaped
+joint-done
 select 0
 also 1
 combine
 list
+undo
 undo
 undo
 inside 0

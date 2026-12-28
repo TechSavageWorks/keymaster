@@ -8,11 +8,12 @@ use crate::bvh::Bvh;
 use crate::cap::{self, Filled, Frame};
 use crate::mesh::{Aabb, TriMesh, NONE};
 use crate::select::Surface;
+use crate::shape::Relief;
 use crate::shells::{contact, tolerance, Shells};
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// A closed line where a cut crosses the surface.
 #[derive(Clone, Debug)]
@@ -52,11 +53,18 @@ pub struct CutFace {
     pub keys: bool,
     /// The room between both parts, where one of them is let into the other.
     pub fill: Option<TriMesh>,
+    /// What was shaped by hand, on top of the cap.
+    pub relief: Option<Arc<Relief>>,
 }
 
 impl CutFace {
     /// Height of the cut face over its frame at a point.
     pub fn height(&self, p: DVec2) -> f64 {
+        self.cap_height(p) + self.relief.as_ref().map_or(0.0, |r| r.at(p))
+    }
+
+    /// The same before anything was shaped by hand.
+    fn cap_height(&self, p: DVec2) -> f64 {
         if self.flat {
             return 0.0;
         }
@@ -617,6 +625,7 @@ fn cut_within(
             flat,
             keys: true,
             fill: None,
+            relief: None,
         });
     }
 
