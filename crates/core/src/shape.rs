@@ -24,6 +24,8 @@ const ACROSS: f64 = 130.0;
 const CELL: (f64, f64) = (0.12, 0.8);
 /// Steepest wall that can be made: about 63 degrees, which prints and slides.
 const STEEP: f64 = 2.0;
+/// Steepest rise from the edge of what can be shaped.
+const RISE: f64 = 1.2;
 /// A cap steeper than this is the wall of a pocket, which stays as it is.
 const WALL: f64 = 1.2;
 /// Changes smaller than this are none.
@@ -102,6 +104,55 @@ impl Relief {
             .into_par_iter()
             .map(|k| near.iter().fold(self.t[k], |h, d| h.max(self.at(self.node(k) + *d))))
             .collect()
+    }
+
+    /// Every spot between itself and those next to it.
+    fn softer(&self, t: &[f64]) -> Vec<f64> {
+        let (nx, ny) = (self.nx, self.ny);
+        let mean = |a: f64, b: f64, c: f64| (a + 2.0 * b + c) / 4.0;
+        let row: Vec<f64> = (0..t.len()).map(|k| mean(t[if k % nx > 0 { k - 1 } else { k }], t[k], t[if k % nx + 1 < nx { k + 1 } else { k }])).collect();
+        (0..t.len()).map(|k| mean(row[if k >= nx { k - nx } else { k }], row[k], row[if k / nx + 1 < ny { k + nx } else { k }])).collect()
+    }
+
+    /// How far every spot is from the nearest one that `is`, mm.
+    fn away(&self, is: impl Fn(usize) -> bool) -> Vec<f64> {
+        const NONE: f64 = 1e12;
+        // Squares of distances: first along every row, then along every column.
+        let line = |f: &[f64]| -> Vec<f64> {
+            let n = f.len();
+            let (mut v, mut z) = (vec![0usize; n], vec![0.0; n + 1]);
+            let mut k = 0;
+            (z[0], z[1]) = (f64::NEG_INFINITY, f64::INFINITY);
+            for q in 1..n {
+                loop {
+                    let p = v[k];
+                    let s = ((f[q] + (q * q) as f64) - (f[p] + (p * p) as f64)) / (2.0 * (q - p) as f64);
+                    if s <= z[k] {
+                        k -= 1;
+                        continue;
+                    }
+                    k += 1;
+                    (v[k], z[k], z[k + 1]) = (q, s, f64::INFINITY);
+                    break;
+                }
+            }
+            k = 0;
+            (0..n)
+                .map(|q| {
+                    while z[k + 1] < q as f64 {
+                        k += 1;
+                    }
+                    (q as f64 - v[k] as f64).powi(2) + f[v[k]]
+                })
+                .collect()
+        };
+        let mut d: Vec<f64> = (0..self.t.len()).map(|k| if is(k) { 0.0 } else { NONE }).collect();
+        d.chunks_mut(self.nx).for_each(|row| row.copy_from_slice(&line(row)));
+        for x in 0..self.nx {
+            let c = line(&(0..self.ny).map(|y| d[y * self.nx + x]).collect::<Vec<_>>());
+            c.into_iter().enumerate().for_each(|(y, c)| d[y * self.nx + x] = c);
+        }
+        d.into_iter().map(|d| d.sqrt() * self.step).collect()
     }
 
     /// The lowest or the highest among the spots within `r`.
@@ -331,7 +382,11 @@ impl Bench {
         let ends = [0, 1].map(|i| (0..n).map(|k| cap[k] + off[i][k] + if i == 0 { start.t[k] } else { after[k] }).collect::<Vec<f64>>());
         // The second part keeps the gap from what is shaped, so the last bit before a wall stays.
         let clear = s.gap + 1.5 * start.step;
-        let free: Vec<bool> = (0..n).into_par_iter().map(|k| good[k] && start.around(start.node(k), clear).all(|(j, _)| good[j])).collect();
+        // Measured from the seam itself rather than from the grid, which would leave steps along it.
+        let rim: Vec<f64> = (0..n).into_par_iter().map(|k| cap::clearance(start.node(k), &face.outline)).collect();
+        let walls = start.away(|k| !good[k] && rim[k] > clear);
+        let inner: Vec<f64> = (0..n).map(|k| if good[k] { rim[k].min(walls[k]) - clear } else { 0.0 }).collect();
+        let free: Vec<bool> = inner.iter().map(|d| *d > 0.0).collect();
 
         // How far each spot can go. `need` stays between it and the outside.
         let need = s.thinnest + s.gap;
@@ -354,7 +409,9 @@ impl Bench {
                     }
                     t.min(most)
                 };
-                (start.t[k] - way(-1.0), start.t[k] + way(1.0))
+                // It rises gently from the edge, where it stays as it was cut.
+                let edge = inner[k] * RISE * inner[k] / (inner[k] + 4.0 * start.step);
+                ((start.t[k] - way(-1.0)).max(-edge).min(start.t[k]), (start.t[k] + way(1.0)).min(edge).max(start.t[k]))
             })
             .collect();
 
@@ -483,7 +540,14 @@ impl Bench {
         let mut up: Vec<f64> = t.iter().map(|t| t.max(0.0)).collect();
         let mut down: Vec<f64> = t.iter().map(|t| (-t).max(0.0)).collect();
         rayon::join(|| g.eased(&mut up), || g.eased(&mut down));
-        (0..t.len()).map(|k| if self.free[k] { up[k] - down[k] } else { 0.0 }).map(|t| if t.abs() < SAME { 0.0 } else { t }).collect()
+        let only = |k: usize, h: f64| if self.free[k] { h } else { 0.0 };
+        let mut t: Vec<f64> = (0..t.len()).map(|k| only(k, up[k] - down[k])).collect();
+        // Steps of the grid would show as feathers along the edge.
+        for _ in 0..3 {
+            t = g.softer(&t).into_iter().enumerate().map(|(k, h)| only(k, h)).collect();
+        }
+        bound(&mut t);
+        t.into_iter().map(|t| if t.abs() < SAME { 0.0 } else { t }).collect()
     }
 
     /// The cut face with this shape.

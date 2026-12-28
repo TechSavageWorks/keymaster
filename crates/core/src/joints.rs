@@ -618,6 +618,27 @@ fn check_with(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint
     }
 }
 
+/// The same keys, each made only as much narrower as it takes to fit where it is.
+pub fn fitted(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], wished: &[Joint], s: &Settings) -> Vec<Joint> {
+    let mut out = wished.to_vec();
+    check_all(skin, tree, faces, &mut out, s);
+    for i in 0..out.len() {
+        if out[i].problem.is_none() || out[i].rail > 0.0 || s.kind == Kind::Magnet {
+            continue;
+        }
+        let was = out[i].clone();
+        while out[i].problem.is_some() && out[i].width * 0.92 >= s.smallest {
+            out[i].width *= 0.92;
+            check_all(skin, tree, faces, &mut out, s);
+        }
+        if out[i].problem.is_some() {
+            out[i] = was;
+            check_all(skin, tree, faces, &mut out, s);
+        }
+    }
+    out
+}
+
 /// Moves one key to where the person drags it, and checks them all again.
 pub fn drag(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint], i: usize, at: DVec2, s: &Settings, room: &mut Measured) {
     joints[i].at = at;

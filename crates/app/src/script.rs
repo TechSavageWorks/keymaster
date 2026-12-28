@@ -292,6 +292,8 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             let t = a.joint_words();
             s.note(&format!("  {t}"));
         }
+        // Comes closer to where the pointer is.
+        "closer" => a.cam.zoom(n(1), Some(s.mouse), a.view),
         "move-cut" => a.leave_joint(crate::joint::Next::Recut),
         "joint-done" => a.leave_joint(crate::joint::Next::List),
         "erase" => a.erase = n(1) > 0.0,

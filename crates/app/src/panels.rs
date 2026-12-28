@@ -411,8 +411,10 @@ impl App {
                         }
                     });
                 }
-                let wide = Button::new(format!("{}  Edit a joint", icon::PUZZLE_PIECE)).min_size(vec2(ui.available_width(), 34.0)).corner_radius(9);
-                let wide = if self.tool == Tool::Joint { wide.fill(theme::of(ui).accent) } else { wide };
+                let (pal, on) = (theme::of(ui), self.tool == Tool::Joint);
+                let wide = bold(format!("{}  Edit a joint", icon::PUZZLE_PIECE)).color(if on { pal.on_accent } else { pal.text });
+                let wide = Button::new(wide).min_size(vec2(ui.available_width(), 36.0)).corner_radius(9);
+                let wide = if on { wide.fill(pal.accent) } else { wide };
                 if ui.add(wide).on_hover_text("Shape a cut or move its keys after cutting. The other part follows.  (7)").clicked() {
                     self.use_tool(Tool::Joint);
                 }
