@@ -25,6 +25,7 @@ cargo run --release -p keymaster-core --example parts -- model.stl   # parts fou
 cargo run --release -p keymaster-core --example apart -- model.stl   # cuts all of them off and checks the pieces
 cargo run --release -p keymaster-core --example leftover -- model.stl   # places a leftover piece no longer offers
 target/release/Keymaster dragon.stl --script steps.txt   # steps, a real mouse and screenshots, see script.rs
+target/release/Keymaster --review out model.stl random:7:3   # every kind of cut, measured and drawn, see review.rs
 scripts/check-root.sh
 ```
 

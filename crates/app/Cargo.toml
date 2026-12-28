@@ -15,6 +15,7 @@ bytemuck = { version = "1", features = ["derive"] }
 eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "persistence", "accesskit"] }
 egui-phosphor = "0.15"
 image = { version = "0.25", default-features = false, features = ["png"] }
+rayon = "1"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

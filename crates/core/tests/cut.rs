@@ -404,3 +404,52 @@ fn a_drawn_seam_is_clean() {
     let (o, n) = keymaster_core::parts::level(&s, &rough, &paint).expect("it is nearly flat");
     assert!(n.z > 0.9999 && o.z > 0.0 && o.z < 0.05, "flush with the block: {o} {n}");
 }
+
+/// The cross section of blocks that run into each other without being joined crosses itself.
+/// Its face is made of the loops it crosses into, not of a fan over all of it.
+#[test]
+fn a_face_whose_outline_crosses_itself_is_filled_loop_by_loop() {
+    use keymaster_core::cap::{fill, Frame};
+    let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (4.0, 10.0), (4.0, 4.0), (12.0, 4.0), (12.0, 14.0), (0.0, 14.0)];
+    // Short sides, as a model has them.
+    let mut l: Vec<DVec3> = Vec::new();
+    for i in 0..corners.len() {
+        let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
+        let (a, b) = (DVec3::new(a.0, a.1, 0.0), DVec3::new(b.0, b.1, 0.0));
+        let n = (a.distance(b) / 0.37).ceil() as usize;
+        l.extend((0..n).map(|k| a + (b - a) * (k as f64 / n as f64)));
+    }
+    let f = fill(&[l.clone()], &Frame::new(DVec3::ZERO, DVec3::Z), false);
+    assert!(!f.rough, "both loops are the right way round");
+    assert!(f.extra.is_empty());
+    let area: f64 = f.t.iter().map(|t| (l[t[1] as usize] - l[t[0] as usize]).cross(l[t[2] as usize] - l[t[0] as usize]).z / 2.0).sum();
+    // The square of 6 by 6 in the corner, and the rest of both blocks, which cover it again.
+    near(area, 36.0 + (12.0 * 14.0 - 2.0 * 4.0), 1.0, "area of the face");
+    assert!(f.t.iter().all(|t| (l[t[1] as usize] - l[t[0] as usize]).cross(l[t[2] as usize] - l[t[0] as usize]).z > -0.2), "nothing but the slivers at the crossing faces the wrong way");
+    // Every side of the outline has one triangle, and every other edge two.
+    let mut edges = std::collections::HashMap::new();
+    for t in &f.t {
+        for k in 0..3 {
+            *edges.entry((t[k], t[(k + 1) % 3])).or_insert(0) += 1;
+        }
+    }
+    let n = l.len() as u32;
+    assert!((0..n).all(|i| edges.get(&(i, (i + 1) % n)) == Some(&1) && !edges.contains_key(&((i + 1) % n, i))));
+    assert!(edges.iter().all(|(&(a, b), &c)| c == 1 && ((b + n - a) % n == 1 || edges.contains_key(&(b, a)))));
+}
+
+/// Loose shells smaller than anything that prints go, whether solid or a bubble, and nothing else.
+#[test]
+fn specks_are_dropped_and_parts_kept() {
+    let mut m = cube(20.0);
+    assert!(m.without_specks(0.4).is_none(), "one shell is never a speck");
+    let mut bubble = box_mesh(DVec3::splat(1.0), DVec3::splat(1.05));
+    bubble.flip();
+    m.append(&bubble);
+    m.append(&box_mesh(DVec3::splat(30.0), DVec3::splat(30.2)));
+    m.append(&box_mesh(DVec3::splat(40.0), DVec3::new(40.1, 40.1, 43.0)));
+    let clean = m.without_specks(0.4).expect("two specks");
+    assert_eq!(clean.shells(&clean.neighbors()).1, 2, "the cube and the thin pin stay");
+    near(clean.volume(), 8000.0 + 0.03, 1e-6, "volume");
+    assert!(box_mesh(DVec3::ZERO, DVec3::splat(0.1)).without_specks(0.4).is_none(), "never all of it");
+}
