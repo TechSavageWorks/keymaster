@@ -299,18 +299,23 @@ impl TriMesh {
         })
     }
 
-    /// The mesh without loose shells smaller than `least` every way: specks and bubbles that no
-    /// printer makes, which a cut or a boolean can leave behind. `None` where there are none.
+    /// The mesh without loose shells smaller than `least` every way, or a few times that with next
+    /// to no volume: specks, flakes and bubbles that no printer makes, which a cut or a boolean
+    /// can leave behind. `None` where there are none.
     pub fn without_specks(&self, least: f64) -> Option<TriMesh> {
         let (of, n) = self.shells(&self.neighbors());
         if n < 2 {
             return None;
         }
         let mut size = vec![Aabb::EMPTY; n];
+        let mut volume = vec![0.0; n];
         for (t, s) in of.iter().enumerate() {
-            self.tri(t).into_iter().for_each(|p| size[*s as usize].add(p));
+            let [a, b, c] = self.tri(t);
+            [a, b, c].into_iter().for_each(|p| size[*s as usize].add(p));
+            volume[*s as usize] += a.dot(b.cross(c)) / 6.0;
         }
-        let speck: Vec<bool> = size.iter().map(|b| b.size().max_element() < least).collect();
+        let flake = |i: usize| size[i].size().max_element() < 4.0 * least && volume[i].abs() < 0.5 * least.powi(3);
+        let speck: Vec<bool> = (0..n).map(|i| size[i].size().max_element() < least || flake(i)).collect();
         // Never all of it.
         if !speck.contains(&true) || speck.iter().all(|s| *s) {
             return None;
