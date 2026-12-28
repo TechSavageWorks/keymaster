@@ -122,6 +122,14 @@ pub enum Spec {
         /// Only the cross sections nearest these points, or everything when there are none.
         only: Vec<DVec3>,
     },
+    /// The flat cut at a joint `parts` found, and all the part takes off there.
+    Joint {
+        o: DVec3,
+        n: DVec3,
+        only: Vec<DVec3>,
+        mask: Arc<Vec<bool>>,
+        smooth: usize,
+    },
     Painted {
         mask: Arc<Vec<bool>>,
         smooth: usize,
@@ -239,6 +247,9 @@ fn edge(s: &Surface, mask: &[bool], field: &[f64], crossed: Vec<usize>) -> Edge 
 }
 
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
+    if let Spec::Joint { o, n, only, mask, smooth } = spec {
+        return at_joint(s, Spec::Plane { o: *o, n: *n, only: only.clone() }, (mask, *smooth), k);
+    }
     let all = plan_area(s, spec, k, true);
     if matches!(&all, Ok(p) if works(p)) {
         return all.map(|p| match spec {
@@ -253,6 +264,25 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
         return all;
     }
     solved(s, spec, k).map_or(all, Ok)
+}
+
+/// A flat cut can run through the short stub of an arm that stands on a flat side, where nothing is
+/// beside it to sink into. The fold at the end of the arm is the better place then, if the part gets
+/// a pocket there.
+fn at_joint(s: &Arc<Surface>, flat: Spec, (mask, smooth): (&Arc<Vec<bool>>, usize), k: &Settings) -> Result<Plan, String> {
+    /// How much larger or smaller the part may come out.
+    const ALIKE: f64 = 0.8;
+    let sunk = |p: &Plan| p.pieces.faces.iter().any(|f| f.fill.is_some());
+    let least = |p: &Plan| p.pieces.parts.iter().map(|m| m.volume()).fold(f64::INFINITY, f64::min);
+    let flat = plan(s, &flat, k)?;
+    if k.recess == 0.0 || sunk(&flat) || flat.pieces.parts.len() != 2 {
+        return Ok(flat);
+    }
+    let fold = Spec::Painted { mask: mask.clone(), smooth, flat: false, shift: 0.0 };
+    Ok(match plan(s, &fold, &Settings { two: false, ..k.clone() }) {
+        Ok(p) if works(&p) && sunk(&p) && p.fit == Fit::Slides && p.pieces.parts.len() == 2 && (ALIKE..1.0 / ALIKE).contains(&(least(&p) / least(&flat))) => Plan { edge: vec![], left: vec![], settings: k.clone(), ..p },
+        _ => flat,
+    })
 }
 
 /// What is painted can't come off as it is, so this works out what was meant: spots that were
@@ -426,7 +456,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
         })
     };
     let done = match spec {
-        Spec::Plane { o, n, only } => run(cut::plane_field(&s.m, *o, *n), (!only.is_empty()).then(|| (*o, *n, only.clone())), true),
+        Spec::Plane { o, n, only } | Spec::Joint { o, n, only, .. } => run(cut::plane_field(&s.m, *o, *n), (!only.is_empty()).then(|| (*o, *n, only.clone())), true),
         Spec::Painted { mask, smooth, flat, shift } => {
             let f = s.seam_moved(mask, *smooth, *shift);
             let rings = cut::rings(&s.m, &s.nb, &f);
@@ -1003,6 +1033,31 @@ mod tests {
         let again = cut(owner, if z > 40.0 { 20.0 } else { 60.0 });
         assert!(again.iter().map(|p| p.keys.len()).sum::<usize>() > n, "old and new keys are all kept");
         assert!(again.iter().all(|p| p.mesh().health().closed() && p.mesh().volume() > 0.0));
+    }
+
+    /// A joint found by a click cuts straight through the stub of an arm. The arm comes off at the
+    /// wall it stands on instead, and sinks into a pocket there.
+    #[test]
+    fn a_joint_through_a_stub_moves_to_its_foot() {
+        let v = |x: f64, y: f64, z: f64| DVec3::new(x, y, z);
+        let wall = box_mesh(v(-20.0, -20.0, -20.0), v(0.0, 20.0, 20.0));
+        let arm = solid::combine(&box_mesh(v(-1.0, -5.0, -5.0), v(3.0, 5.0, 5.0)), &[box_mesh(v(1.2, -9.0, -30.0), v(18.0, 9.0, 9.0))], &[]).unwrap();
+        let s = Arc::new(Surface::new(solid::combine(&wall, &[arm], &[]).unwrap()));
+        let mask: Arc<Vec<bool>> = Arc::new((0..s.m.t.len()).map(|t| s.m.centroid(t).x > 1e-6).collect());
+        let o = v(0.6, 0.0, 0.0);
+        let k = Settings::default();
+        let sunk = |p: &Plan| p.pieces.faces.iter().filter(|f| f.fill.is_some()).count();
+        let flat = plan(&s, &Spec::Plane { o, n: DVec3::X, only: vec![o] }, &k).unwrap();
+        assert_eq!(sunk(&flat), 0, "there is nothing beside the stub");
+        let joint = Spec::Joint { o, n: DVec3::X, only: vec![o], mask, smooth: 14 };
+        let p = plan(&s, &joint, &k).unwrap();
+        assert!(sunk(&p) == 1 && p.fit == Fit::Slides && p.pieces.parts.len() == 2);
+        assert!(p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
+        let arm = p.pieces.parts.iter().map(|m| m.bounds()).find(|b| b.max.x > 10.0).unwrap();
+        assert!((-1.15..-0.7).contains(&arm.min.x), "it goes in to {:.2}", arm.min.x);
+        // Without pockets the straight cut stays.
+        let p = plan(&s, &joint, &Settings { recess: 0.0, ..k }).unwrap();
+        assert!(sunk(&p) == 0 && p.pieces.faces[0].flat);
     }
 
     /// Painting one side of a block gives a part, as long as that part is thick enough to print.

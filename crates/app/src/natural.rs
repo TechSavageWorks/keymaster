@@ -65,6 +65,13 @@ impl App {
         self.natural.found.get(&(Arc::as_ptr(&self.current()?.surf) as usize))?.as_ref()
     }
 
+    /// What the picked part takes off, as long as its cut wasn't moved by hand.
+    pub fn joint_mask(&self, o: DVec3, n: DVec3) -> Option<Vec<bool>> {
+        let ((list, i), f) = self.natural.choice.as_ref().filter(|_| self.tool == Tool::Part).zip(self.found())?;
+        f.joint(list[*i]).filter(|k| k.at() == o && k.n == n)?;
+        Some(f.mask(&self.current()?.surf, list[*i]))
+    }
+
     pub fn finding_parts(&self) -> bool {
         self.natural.seeking.is_some()
     }

@@ -860,7 +860,13 @@ impl App {
         self.peek = false;
         let settings = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
         let spec = match self.tool {
-            t if t.planar() && !self.paint_shown() => self.plane.map(|(o, n)| Spec::Plane { o, n, only: self.only.clone() }),
+            t if t.planar() && !self.paint_shown() => self.plane.map(|(o, n)| {
+                let only = self.only.clone();
+                match self.joint_mask(o, n) {
+                    Some(mask) => Spec::Joint { o, n, only, mask: Arc::new(mask), smooth: self.prefs.smooth as usize },
+                    None => Spec::Plane { o, n, only },
+                }
+            }),
             _ if self.paint_shown() => self.paint.as_ref().filter(|p| p.any()).map(|p| Spec::Painted {
                 mask: Arc::new(p.mask.clone()),
                 smooth: self.prefs.smooth as usize,
