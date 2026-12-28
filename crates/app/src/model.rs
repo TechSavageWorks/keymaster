@@ -9,7 +9,7 @@ use keymaster_core::joints::{self, Joint, Settings};
 use keymaster_core::layout::{Layout, Body};
 use keymaster_core::mesh::{Aabb, TriMesh};
 use keymaster_core::parts::{join_places, Place};
-use keymaster_core::recess::{recess, Recess};
+use keymaster_core::recess::{self, recess, recess_at, Recess};
 use keymaster_core::repair;
 use keymaster_core::seat::seat;
 use keymaster_core::slide;
@@ -482,13 +482,21 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
         }
         if k.recess > 0.0 && sunk.is_none() {
             // Small models get a shallower one.
-            let depth = k.recess.min(s.m.bounds().size().max_element() * 0.02);
+            let depth = k.recess.min(s.m.bounds().size().max_element() * 0.02 * recess::larger(k.recess));
             let was = (k.slide && fit != Fit::Stuck).then(|| pieces.clone());
-            recess(&mut pieces, &s.m, &s.tree, &Recess { depth, gap: k.gap, wall: k.wall });
-            // A wall must not hold the part it is there for.
+            let by = Recess { depth, gap: k.gap, wall: k.wall };
+            recess(&mut pieces, &s.m, &s.tree, &by);
+            // A wall must not hold the part it is there for. Then each face is tried by itself.
             if let Some(was) = was.filter(|_| pieces.faces.iter().any(|f| f.fill.is_some()) && !slides(&pieces)) {
                 if slides(&was) {
+                    let many = was.faces.len() > 1;
                     pieces = was;
+                    for i in (0..pieces.faces.len()).filter(|_| many) {
+                        let mut next = pieces.clone();
+                        if recess_at(&mut next, i, &s.m, &s.tree, &by) && slides(&next) {
+                            pieces = next;
+                        }
+                    }
                 }
             }
         }

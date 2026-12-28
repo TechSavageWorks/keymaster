@@ -154,6 +154,8 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         }
         "sturdy" => {
             a.prefs.sturdy = n(1) > 0.0;
+            // Any more than 1 is the depth in hundredths of a millimeter.
+            a.prefs.pocket = if n(1) > 1.0 { n(1) / 100.0 } else { 0.0 };
             a.preview();
         }
         "two" => {

@@ -619,12 +619,22 @@ impl App {
                 again |= r.drag_stopped() || (r.changed() && !r.dragged());
             });
         }
+        ui.horizontal(|ui| {
+            again |= ui
+                .checkbox(&mut self.prefs.sturdy, "Sink into a pocket")
+                .on_hover_text("The part goes a little way into the other one, into a pocket in its own shape. That lines it up, hides the seam and leaves no thin edges. Where there isn't enough around the cut, it stays plain")
+                .changed();
+            if self.prefs.sturdy {
+                let mut deep = self.prefs.pocket_depth();
+                let r = number(ui, &mut deep, 0.4..=5.0, 0.1, "mm").on_hover_text("How deep the pocket is, where there is room for it");
+                if r.changed() {
+                    self.prefs.pocket = deep;
+                    again = true;
+                }
+            }
+        });
         if !self.prefs.flat {
             ui.horizontal(|ui| {
-                again |= ui
-                    .checkbox(&mut self.prefs.sturdy, "Sturdy edges")
-                    .on_hover_text("Where an edge would come out thin or leaning, the part gets a small wall and drops into a matching recess, the same depth all round")
-                    .changed();
                 again |= ui
                     .checkbox(&mut self.prefs.slide, "Slides on and off")
                     .on_hover_text("Shapes the cut so the part can be pulled straight off and pushed back on, with its keys pointing the same way. A part that would get stuck in one piece comes off in two")

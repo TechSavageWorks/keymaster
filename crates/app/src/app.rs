@@ -102,8 +102,11 @@ pub struct Prefs {
     pub behind: bool,
     pub smooth: f64,
     pub flat: bool,
-    /// Lets a part into the body where its edge would be thin.
+    /// Lets a part into the other one, in a pocket of its own shape.
     pub sturdy: bool,
+    /// How deep, mm. What suits the way of printing when 0.
+    #[serde(default)]
+    pub pocket: f64,
     /// Every part has to come straight off.
     pub slide: bool,
     pub snap: bool,
@@ -149,6 +152,7 @@ impl Default for Prefs {
             smooth: 14.0,
             flat: false,
             sturdy: true,
+            pocket: 0.0,
             slide: true,
             snap: true,
             printer: 1,
@@ -179,6 +183,9 @@ impl Prefs {
     pub fn material(&self) -> joints::Material {
         if self.resin { joints::RESIN } else { joints::Material::filament(self.nozzle) }
     }
+    pub fn pocket_depth(&self) -> f64 {
+        if self.pocket > 0.0 { self.pocket } else { self.material().recess }
+    }
     /// Moves what was never changed by hand to newer defaults.
     pub fn renew(mut self) -> Prefs {
         if self.since == 0 && self.length == 1.2 {
@@ -205,7 +212,7 @@ impl Prefs {
             taper: self.taper,
             wall: self.wall,
             thinnest: self.material().thinnest,
-            recess: if self.sturdy { self.material().recess } else { 0.0 },
+            recess: if self.sturdy { self.pocket_depth() } else { 0.0 },
             slide: self.slide,
             two: false,
             magnet_width: self.magnet_width,

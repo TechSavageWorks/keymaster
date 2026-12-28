@@ -107,7 +107,8 @@ impl Map {
                     true
                 });
                 let Some(other) = l.iter().find(|x| x.1 >= COVER * 2.0) else { return Column { edge: edge as f32, ..nothing } };
-                let hidden = covered || edge > 0.0 && other.0 <= -ROOT;
+                // Down in a recess its wall is in the way beside the face.
+                let hidden = covered && face.fill.is_none() || edge > 0.0 && other.0 <= -ROOT;
                 Column { hidden, from: other.0 as f32, to: other.1 as f32, edge: edge as f32 }
             })
             .collect();
