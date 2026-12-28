@@ -732,7 +732,8 @@ pub fn build(p: &Pieces, joints: &[Joint], s: &Settings) -> Built {
     let mut sub: Vec<Vec<TriMesh>> = vec![vec![]; n];
     let mut pins = Vec::new();
     let mut seams: Vec<Seam> =
-        p.faces.par_iter().map(|f| Seam { keys: vec![], bridge: f.fill.clone().unwrap_or_else(|| solid::bridge(&f.skin, f.frame.n)) }).collect();
+        p.faces.par_iter().map(|f| Seam { keys: vec![], mends: vec![], bridge: f.fill.clone().unwrap_or_else(|| solid::bridge(&f.skin, f.frame.n)) }).collect();
+    p.mends.iter().for_each(|(f, fill)| seams[*f].mends.push(fill.clone()));
     for j in joints.iter().filter(|j| j.problem.is_none()) {
         let f = &p.faces[j.face];
         match kind_of(j, s) {

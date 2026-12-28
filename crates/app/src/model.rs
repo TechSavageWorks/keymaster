@@ -1,6 +1,7 @@
 //! What is open: parts, their history, and the work done off the interface thread.
 
 use crate::several;
+use keymaster_core::chips;
 use keymaster_core::cut::{self, Pieces};
 use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::joints::{self, Joint, Settings};
@@ -268,15 +269,33 @@ pub(crate) fn plan_area(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool
     }
 }
 
-/// Whether something else than the main part would come off that is only a dab of paint: hardly
-/// more surface outside than its cut face has.
+/// Whether something else than the main part would come off that is only a dab of paint.
 fn dabbed(p: &Pieces) -> bool {
-    let area = |m: &TriMesh| (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum::<f64>();
+    dabs(p).contains(&true)
+}
+
+/// Those pieces: hardly more surface outside than their cut face has.
+fn dabs(p: &Pieces) -> Vec<bool> {
     let most = p.parts.iter().zip(&p.positive).filter(|x| *x.1).map(|x| x.0.volume()).fold(0.0, f64::max);
-    (0..p.parts.len()).filter(|&i| p.positive[i] && p.parts[i].volume() < most * 0.1).any(|i| {
-        let cut: f64 = p.faces.iter().filter(|f| f.a == i || f.b == i).map(|f| area(&f.skin)).sum();
+    let dab = |i: usize| {
+        let cut = cut_area(p, i);
         cut > 0.0 && area(&p.parts[i]) - cut < cut * 1.2
-    })
+    };
+    (0..p.parts.len()).map(|i| p.positive[i] && p.parts[i].volume() < most * 0.1 && dab(i)).collect()
+}
+
+/// Which pieces are no parts worth having, however the rest of the paint is cut.
+pub(crate) fn worthless(p: &Pieces, thinnest: f64) -> Vec<bool> {
+    skins(p, thinnest).into_iter().zip(dabs(p)).map(|(skin, dab)| skin.is_some() || dab).collect()
+}
+
+fn area(m: &TriMesh) -> f64 {
+    (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum()
+}
+
+/// How much of a piece is cut faces.
+fn cut_area(p: &Pieces, i: usize) -> f64 {
+    p.faces.iter().filter(|f| f.a == i || f.b == i).map(|f| area(&f.skin)).sum()
 }
 
 fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<Plan, String> {
@@ -322,7 +341,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<(
         cut::cut_painted(s, &f).map(|(p, r)| {
             stray.set(seams(&cut::rings(&s.m, &s.nb, &f)).len() > seams(&r).len());
             let Spec::Painted { mask, smooth, shift, .. } = spec else { return (p, r, f) };
-            if !k.slide || peeled(&p).is_some() {
+            if !k.slide || peeled(&p, k.thinnest).is_some() {
                 return (p, r, f);
             }
             let c = slide::loosened(s, &f, p, r);
@@ -387,7 +406,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool) -> Result<(
     if pieces.parts.iter().any(|p| p.volume() < total * 1e-7) {
         return Err(PATCH.into());
     }
-    let peel = if let Spec::Painted { .. } = spec { peeled(&pieces) } else { None };
+    let peel = if let Spec::Painted { .. } = spec { peeled(&pieces, k.thinnest) } else { None };
     let mut fit = fit.get();
     let layer = keymaster_core::thin::layer(&s.m, &s.tree, &pieces.faces, k.thinnest);
     if peel.is_none() {
@@ -429,10 +448,13 @@ fn slides(p: &Pieces) -> bool {
 
 /// Average thickness of a painted piece that is only the surface peeled off. A wing painted all over
 /// is thin too, but it comes off at a small face.
-fn peeled(p: &Pieces) -> Option<f64> {
-    let area = |m: &TriMesh| (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum::<f64>();
-    let cut: f64 = p.faces.iter().map(|f| area(&f.skin)).sum();
-    p.parts.iter().filter(|m| cut > area(m) * 0.33).filter_map(skin).reduce(f64::min)
+fn peeled(p: &Pieces, thinnest: f64) -> Option<f64> {
+    skins(p, thinnest).into_iter().flatten().reduce(f64::min)
+}
+
+/// The same for every piece, by its own cut faces only.
+fn skins(p: &Pieces, thinnest: f64) -> Vec<Option<f64>> {
+    p.parts.iter().enumerate().map(|(i, m)| skin(m, thinnest).filter(|_| cut_area(p, i) > area(m) * 0.33)).collect()
 }
 
 /// The seams among the lines round a painted area. Crumbs where the brush just missed a triangle
@@ -443,18 +465,33 @@ fn seams(rings: &[cut::Ring]) -> Vec<usize> {
 }
 
 /// How thick a piece is when it is only a skin peeled off the surface, not something with a
-/// body of its own. A large plate can be thin next to its size and still be a part.
-fn skin(m: &TriMesh) -> Option<f64> {
-    /// Whatever is thicker than this, in millimeters, is a part.
+/// body of its own. A plate or a shell can be thin next to its size and still be a part, as long as
+/// it prints.
+fn skin(m: &TriMesh, thinnest: f64) -> Option<f64> {
+    /// Whatever is thicker than this on average, against the thinnest wall that prints, is a
+    /// part. Most run out thin at their edges.
     const PLATE: f64 = 2.0;
     let area: f64 = (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum();
     let thick = 2.0 * m.volume() / area.max(1e-12);
-    (thick < ((area / 2.0).sqrt() * 0.09).min(PLATE)).then_some(thick)
+    (thick < ((area / 2.0).sqrt() * 0.09).min(PLATE * thinnest)).then_some(thick)
+}
+
+/// The pieces without the spikes and flecks that are too thin to print. That takes seconds on a
+/// large model, so it is done once, when the cut is made.
+fn cleaned(plan: &Plan) -> Pieces {
+    let mut p = plan.pieces.clone();
+    if plan.peel.is_none() && !p.faces.is_empty() {
+        chips::clear(&mut p, &plan.surf.m, &plan.surf.tree, plan.settings.thinnest);
+        if plan.fit != Fit::Stuck && plan.settings.slide && slides(&plan.pieces) && !slides(&p) {
+            return plan.pieces.clone();
+        }
+    }
+    p
 }
 
 /// Turns finished meshes into parts named after the one they came from.
 pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<String>) {
-    let b = joints::build(&plan.pieces, &plan.joints, &plan.settings);
+    let b = joints::build(&cleaned(plan), &plan.joints, &plan.settings);
     let n = b.parts.len();
     let mut seams = from.seams.clone();
     seams.extend(b.seams.into_iter().map(Arc::new));
@@ -728,7 +765,7 @@ pub fn transform(p: &Part, m: DAffine3) -> Done {
     q.seams = p
         .seams
         .iter()
-        .map(|s| Arc::new(Seam { keys: s.keys.iter().map(|k| k.transformed(&m)).collect(), bridge: s.bridge.transformed(&m) }))
+        .map(|s| Arc::new(Seam { keys: s.keys.iter().map(|k| k.transformed(&m)).collect(), bridge: s.bridge.transformed(&m), mends: s.mends.iter().map(|k| k.transformed(&m)).collect() }))
         .collect();
     Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "", was_cut: false }
 }
@@ -866,6 +903,20 @@ mod tests {
         let again = cut(owner, if z > 40.0 { 20.0 } else { 60.0 });
         assert!(again.iter().map(|p| p.keys.len()).sum::<usize>() > n, "old and new keys are all kept");
         assert!(again.iter().all(|p| p.mesh().health().closed() && p.mesh().volume() > 0.0));
+    }
+
+    /// Painting one side of a block gives a part, as long as that part is thick enough to print.
+    #[test]
+    fn only_skins_that_do_not_print_are_refused() {
+        let peel = |thick: f64, thinnest: f64| {
+            let s = Surface::new(box_mesh(DVec3::ZERO, DVec3::new(60.0, 60.0, 40.0)));
+            let (p, _) = cut::cut_painted(&s, &cut::plane_field(&s.m, DVec3::Z * thick, DVec3::Z)).unwrap();
+            peeled(&p, thinnest)
+        };
+        assert!(peel(1.9, 0.4).is_none(), "prints in resin");
+        assert!(peel(0.5, 0.4).is_some());
+        assert!(peel(1.0, 0.8).is_some());
+        assert!(peel(1.9, 0.8).is_none());
     }
 
     /// What is shown as painted is what comes off, also where smoothing moves the cut.

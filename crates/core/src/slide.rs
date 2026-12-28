@@ -588,7 +588,7 @@ fn in_turn(s: &Surface, x: &Half, y: &Half, seam: Seam) -> Option<Cut> {
         faces.extend((0..n).filter_map(|i| face(skin.subset((0..label.len()).filter(|&t| label[t] as usize == i)), way, 0, b)));
     }
     faces.extend(second.pieces.faces.into_iter().map(|f| CutFace { a: f.a + 1, b: f.b + 1, ..f }));
-    let pieces = Pieces { parts, positive: vec![true, true, false], faces, warnings: [first.pieces.warnings, second.pieces.warnings].concat() };
+    let pieces = Pieces { parts, positive: vec![true, true, false], faces, mends: vec![], warnings: [first.pieces.warnings, second.pieces.warnings].concat() };
     // The first part has to pass both of the others on its one way out.
     for b in [1, 2] {
         let meet = between(&pieces, 0, b);

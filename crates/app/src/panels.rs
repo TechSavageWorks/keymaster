@@ -800,7 +800,8 @@ impl App {
                     let keys = format!("{good} {small}{}", if good == 1 { "key" } else { "keys" });
                     let n = p.pieces.parts.len();
                     if let Some(t) = p.peel {
-                        (format!("Only the surface is painted, so this would peel off a skin {t:.1} mm thick. Paint all the way around the part, or take it whole."), pal.bad)
+                        let by = if self.prefs.resin { "in resin".into() } else { format!("with a {} mm nozzle", self.prefs.nozzle) };
+                        (format!("This would come off as a skin about {t:.1} mm thick, too thin to print {by}. Paint around to the other side of the part too, or take it whole."), pal.bad)
                     } else if let Some(t) = p.layer {
                         let t = if t < 0.1 { "less than 0.1".into() } else { format!("{t:.1}") };
                         (format!("This leaves a layer {t} mm thick, too thin to print {}. Move the cut a little.", if self.prefs.resin { "in resin".into() } else { format!("with a {} mm nozzle", self.prefs.nozzle) }), pal.bad)

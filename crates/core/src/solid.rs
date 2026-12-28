@@ -66,12 +66,23 @@ pub fn combine(base: &TriMesh, add: &[TriMesh], cut: &[TriMesh]) -> Result<TriMe
     Ok(from_kernel(&m))
 }
 
+/// What two solids have in common.
+pub fn common(a: &TriMesh, b: &TriMesh) -> Result<TriMesh, String> {
+    let m = to_kernel(a)?.boolean_with_engine(&to_kernel(b)?, OpType::Intersect, BooleanEngine::Auto);
+    match m.status() {
+        Error::NoError if !m.is_empty() => Ok(from_kernel(&m)),
+        e => Err(e.to_str().into()),
+    }
+}
+
 /// What it takes to close a cut again: solids that fill the room its keys took, and one a
 /// hair thick that bridges the cut face itself.
 #[derive(Clone, Debug, Default)]
 pub struct Seam {
     pub keys: Vec<TriMesh>,
     pub bridge: TriMesh,
+    /// What fills the places of chips, see `chips`. They reach up to the surface.
+    pub mends: Vec<TriMesh>,
 }
 
 /// Half the thickness of a bridge.
@@ -142,8 +153,10 @@ pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
             .filter(|k| fits(k))
             .cloned()
             .collect();
+        let mends: Vec<TriMesh> = seams.iter().filter(|s| bridge && !s.mends.is_empty() && fits(&s.bridge)).flat_map(|s| s.mends.clone()).collect();
         key_trees.extend(got.iter().map(Bvh::new));
         fill.extend(got);
+        fill.extend(mends);
     }
     // They go in before the parts meet. Joining the parts first would leave a film between
     // the two cut faces, and booleans on a film go wrong.

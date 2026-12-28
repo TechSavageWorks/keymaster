@@ -1,7 +1,7 @@
 //! Several parts picked or painted at once that don't touch: each is cut off by itself, one after
 //! the other, and all of them come off with one press.
 
-use crate::model::{plan_area, solid, works, Edge, Fit, Plan, Spec};
+use crate::model::{plan_area, solid, works, worthless, Edge, Fit, Plan, Spec};
 use keymaster_core::bvh::Bvh;
 use keymaster_core::cut::{CutFace, Pieces};
 use keymaster_core::glam::DVec3;
@@ -29,7 +29,22 @@ pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan
     if areas.len() < 2 || !mask.contains(&false) {
         return None;
     }
-    let mut groups = all.map(|p| by_part(s, &areas, &p.pieces)).filter(|g| g.len() > 1).unwrap_or(areas);
+    let mut left: Vec<usize> = Vec::new();
+    let together = all.map(|p| (p, by_part(s, &areas, &p.pieces))).filter(|(_, g)| g.len() > 1);
+    let mut groups = match together {
+        Some((p, groups)) => {
+            // By itself, a skin or a dab comes out the same again. Only a seam right on the edge of
+            // the paint may do better when it gives way a little, and there it is tried.
+            let bad = if *smooth > 1 { worthless(&p.pieces, k.thinnest) } else { vec![false; p.pieces.parts.len()] };
+            let (no, yes): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(i, _)| bad[*i]);
+            left.extend(no.into_iter().flat_map(|g| g.1));
+            yes.into_iter().map(|g| g.1).collect()
+        }
+        None => areas,
+    };
+    if groups.is_empty() {
+        return None;
+    }
     let size = |l: &[usize]| l.iter().map(|&t| s.m.cross(t).length()).sum::<f64>();
     groups.sort_by(|a, b| size(b).total_cmp(&size(a)));
     let least = size(&groups[0]) * SLIP;
@@ -58,7 +73,7 @@ pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan
         }
     }
     // The seams and what is painted are shown on the whole part, so those come from here.
-    let mut left: Vec<usize> = groups[tried..].iter().flatten().copied().collect();
+    left.extend(groups[tried..].iter().flatten());
     let mut plan: Option<Plan> = None;
     for (g, p) in groups.iter().zip(own) {
         let Some(p) = p else {
@@ -152,15 +167,17 @@ fn side_by_side(s: &Surface, a: &Pieces, b: &Pieces) -> Option<Pieces> {
 }
 
 /// Areas that come off together in the same part, such as the blocks an arm is made of, are one.
-fn by_part(s: &Surface, areas: &[Vec<usize>], p: &Pieces) -> Vec<Vec<usize>> {
+/// Each comes with the number of that part.
+fn by_part(s: &Surface, areas: &[Vec<usize>], p: &Pieces) -> Vec<(usize, Vec<usize>)> {
     let parts: Vec<_> = (0..p.parts.len()).filter(|&i| p.positive[i]).map(|i| (&p.parts[i], Bvh::new(&p.parts[i]))).collect();
-    let mut out = vec![Vec::new(); parts.len()];
+    let own: Vec<usize> = (0..p.parts.len()).filter(|&i| p.positive[i]).collect();
+    let mut out: Vec<(usize, Vec<usize>)> = own.into_iter().map(|i| (i, Vec::new())).collect();
     for a in areas {
         if let Some(i) = nearest(&parts, middle(s, a)) {
-            out[i].extend(a);
+            out[i].1.extend(a);
         }
     }
-    out.retain(|g| !g.is_empty());
+    out.retain(|g| !g.1.is_empty());
     out
 }
 
@@ -228,7 +245,7 @@ fn joined(was: Pieces, body: usize, now: Pieces) -> Pieces {
     faces.extend(now.faces.into_iter().map(|f| CutFace { a: place(false, f.a), b: place(false, f.b), ..f }));
     let (mut first, mut second): (Vec<_>, Vec<_>) = (was.parts.into_iter().map(Some).collect(), now.parts.into_iter().map(Some).collect());
     let parts = order.iter().filter_map(|&(one, i, _)| if one { first[i].take() } else { second[i].take() }).collect();
-    Pieces { parts, positive: order.iter().map(|x| x.2).collect(), faces, warnings: [was.warnings, now.warnings].concat() }
+    Pieces { parts, positive: order.iter().map(|x| x.2).collect(), faces, mends: vec![], warnings: [was.warnings, now.warnings].concat() }
 }
 
 #[cfg(test)]
