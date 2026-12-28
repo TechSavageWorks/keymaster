@@ -11,7 +11,7 @@ use keymaster_core::mesh::{Aabb, TriMesh};
 use keymaster_core::parts::{join_places, Place};
 use keymaster_core::recess::{self, recess, recess_at, Recess};
 use keymaster_core::repair;
-use keymaster_core::seat::seat;
+use keymaster_core::seat::{overlap, seat};
 use keymaster_core::slide;
 use keymaster_core::select::Surface;
 use keymaster_core::solid::Seam;
@@ -309,9 +309,14 @@ fn at_joint(s: &Arc<Surface>, flat: Spec, (mask, smooth): (&Arc<Vec<bool>>, usiz
     if k.recess == 0.0 || sunk(&flat) || flat.pieces.parts.len() != 2 {
         return Ok(flat);
     }
+    // Blocks that run through each other can take minutes to fit, so those keep the flat cut.
+    if cut::cut_painted(s, &s.seam_moved(mask, smooth, 0.0)).map_or(true, |(p, _)| overlap(&p)) {
+        return Ok(flat);
+    }
     let fold = Spec::Painted { mask: mask.clone(), smooth, flat: false, shift: 0.0 };
-    Ok(match plan(s, &fold, &Settings { two: false, ..k.clone() }) {
-        Ok(p) if works(&p) && sunk(&p) && p.fit == Fit::Slides && p.pieces.parts.len() == 2 && (ALIKE..1.0 / ALIKE).contains(&(least(&p) / least(&flat))) => Plan { edge: vec![], left: vec![], settings: k.clone(), ..p },
+    let good = |p: &Plan| works(p) && sunk(p) && p.fit == Fit::Slides && p.pieces.parts.len() == 2 && (ALIKE..1.0 / ALIKE).contains(&(least(p) / least(&flat)));
+    Ok(match plan_area(s, &fold, &Settings { two: false, ..k.clone() }, false) {
+        Ok(p) if good(&p) => Plan { edge: vec![], left: vec![], settings: k.clone(), ..p },
         _ => flat,
     })
 }

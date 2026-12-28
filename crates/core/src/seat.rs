@@ -71,6 +71,13 @@ pub fn seat(p: &mut Pieces) {
     }
 }
 
+/// Whether parts on different sides of a cut run through each other, so that one has to give way.
+pub fn overlap(p: &Pieces) -> bool {
+    let trees: Vec<Bvh> = p.parts.iter().map(Bvh::new).collect();
+    let sides = |a: usize| (0..p.parts.len()).filter(move |&b| p.positive[a] != p.positive[b]);
+    (0..p.parts.len()).any(|a| sides(a).any(|b| p.parts[a].bounds().overlaps(&p.parts[b].bounds()) && sunk(&p.parts[a], &p.parts[b], &trees[b])))
+}
+
 /// Parts that overlap by no more than this fit as they are, with a little sanding.
 const SNUG: f64 = 0.1;
 
