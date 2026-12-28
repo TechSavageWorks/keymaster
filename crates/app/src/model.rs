@@ -141,6 +141,8 @@ pub enum Spec {
 
 const PATCH: &str = "Only a flat patch is painted. Paint the sides too, or take the whole part.";
 
+const TIP: &str = "This cut only takes off a tip too small to print. Move it further into the part.";
+
 /// A checked cut, waiting for the person to press Cut.
 pub struct Plan {
     pub surf: Arc<Surface>,
@@ -246,10 +248,39 @@ fn edge(s: &Surface, mask: &[bool], field: &[f64], crossed: Vec<usize>) -> Edge 
     out
 }
 
+/// How rough a cut face may be at its worst spot (`cap::worst_spot`) before a flat one is tried.
+/// Clean faces with a few folds reach about 12, crumpled ones with spikes start at about 20.
+const CRUMPLED: f64 = 16.0;
+
+fn roughest(p: &Plan) -> f64 {
+    p.pieces.faces.iter().filter(|f| f.a != f.b && !f.flat).map(|f| keymaster_core::cap::worst_spot(&f.skin)).fold(0.0, f64::max)
+}
+
+/// The plan for a cut. Paint whose edge wanders over corners and slots can only get a crumpled
+/// face with spikes on both parts. A flat cut through the same seam is taken then, where it takes
+/// off about as much, and the view shows where it leaves the paint.
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
     if let Spec::Joint { o, n, only, mask, smooth } = spec {
         return at_joint(s, Spec::Plane { o: *o, n: *n, only: only.clone() }, (mask, *smooth), k);
     }
+    plan_under(s, spec, k, CRUMPLED)
+}
+
+fn plan_under(s: &Arc<Surface>, spec: &Spec, k: &Settings, crumpled: f64) -> Result<Plan, String> {
+    let as_painted = planned(s, spec, k)?;
+    let Spec::Painted { mask, smooth, flat: false, shift } = spec else { return Ok(as_painted) };
+    if as_painted.peel.is_some() || roughest(&as_painted) < crumpled {
+        return Ok(as_painted);
+    }
+    let level = Spec::Painted { mask: mask.clone(), smooth: *smooth, flat: true, shift: *shift };
+    let least = |p: &Plan| p.pieces.parts.iter().map(|m| m.volume()).fold(f64::INFINITY, f64::min);
+    match plan_area(s, &level, k, true) {
+        Ok(p) if works(&p) && p.pieces.parts.len() == as_painted.pieces.parts.len() && (0.4..2.5).contains(&(least(&p) / least(&as_painted).max(1e-9))) => Ok(p),
+        _ => Ok(as_painted),
+    }
+}
+
+fn planned(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
     let all = plan_area(s, spec, k, true);
     if matches!(&all, Ok(p) if works(p)) {
         return all.map(|p| match spec {
@@ -456,7 +487,16 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
         })
     };
     let done = match spec {
-        Spec::Plane { o, n, only } | Spec::Joint { o, n, only, .. } => run(cut::plane_field(&s.m, *o, *n), (!only.is_empty()).then(|| (*o, *n, only.clone())), true),
+        // A flat cut all the way through leaves tips too small to print on their neighbor.
+        Spec::Plane { o, n, only } if only.is_empty() => {
+            let reach = (k.thinnest * 3.0).max(1.5);
+            match cut::but_tips(s, *o, *n, 8.0 * reach.powi(3), reach) {
+                Ok(Some((p, rings))) => Ok((p, rings, cut::plane_field(&s.m, *o, *n))),
+                Ok(None) => return Err(TIP.into()),
+                Err(e) => Err(e),
+            }
+        }
+        Spec::Plane { o, n, only } | Spec::Joint { o, n, only, .. } => run(cut::plane_field(&s.m, *o, *n), Some((*o, *n, only.clone())), true),
         Spec::Painted { mask, smooth, flat, shift } => {
             let f = s.seam_moved(mask, *smooth, *shift);
             let rings = cut::rings(&s.m, &s.nb, &f);
@@ -498,7 +538,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
     let total: f64 = s.m.volume();
     let sunk = if sink { Some(sunk(&mut pieces, s, k).ok_or(PATCH)?) } else { None };
     if pieces.parts.iter().any(|p| p.volume() < total * 1e-7) {
-        return Err(PATCH.into());
+        return Err(if matches!(spec, Spec::Plane { .. }) { TIP } else { PATCH }.into());
     }
     let peel = if let Spec::Painted { .. } = spec { peeled(&pieces, k.thinnest) } else { None };
     let mut fit = fit.get();
@@ -632,6 +672,8 @@ pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<Stri
         .into_iter()
         .enumerate()
         .map(|(i, m)| {
+            // No part keeps specks: loose bits smaller than the thinnest wall that prints.
+            let m = m.without_specks(plan.settings.thinnest).unwrap_or(m);
             let mut p = Part::new(format!("{} {}", from.name, i + 1), if i == 0 { from.color } else { from.color + i }, m);
             p.spread = from.spread + plan.apart.get(i).copied().unwrap_or_default();
             p.seams = seams.clone();
@@ -1058,6 +1100,57 @@ mod tests {
         // Without pockets the straight cut stays.
         let p = plan(&s, &joint, &Settings { recess: 0.0, ..k }).unwrap();
         assert!(sunk(&p) == 0 && p.pieces.faces[0].flat);
+    }
+
+    /// A flat cut that also clips the tip of something leaves that tip where it is, and one that
+    /// takes nothing but a tip says so in words that fit a flat cut.
+    #[test]
+    fn a_flat_cut_leaves_tips_on_their_neighbor() {
+        let block = box_mesh(DVec3::ZERO, DVec3::splat(40.0));
+        let v = |x: f64, y: f64, z: f64| DVec3::new(x, y, z);
+        // An arm that comes out of the upper half and droops to just below the cut.
+        let arm = crate::review::tube(&[(v(38.0, 20.0, 30.0), 1.5), (v(48.0, 20.0, 30.0), 1.5), (v(50.0, 20.0, 24.0), 1.2), (v(50.0, 20.0, 19.4), 0.4)], 12);
+        let spike = crate::review::tube(&[(v(20.0, 20.0, 38.0), 2.0), (v(20.0, 20.0, 46.0), 0.3)], 12);
+        let mut all = block;
+        all.append(&arm);
+        all.append(&spike);
+        let s = Arc::new(Surface::new(solid::unite(&all).unwrap()));
+        let k = Settings::default();
+        let p = plan(&s, &Spec::Plane { o: v(0.0, 0.0, 20.0), n: DVec3::Z, only: vec![] }, &k).unwrap();
+        assert_eq!(p.pieces.parts.len(), 2, "the tip of the arm is no part of its own");
+        assert_eq!(p.rings.len(), 1, "and no line is shown round it");
+        assert!(p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 1000.0));
+        let total: f64 = p.pieces.parts.iter().map(|m| m.volume()).sum();
+        assert!((total - s.m.volume()).abs() < 1e-6 * total);
+        let e = plan(&s, &Spec::Plane { o: v(0.0, 0.0, 45.6), n: DVec3::Z, only: vec![] }, &k).err().expect("only a tip");
+        assert_eq!(e, TIP);
+    }
+
+    /// Loose paint round the corner of a block with slots in it, whose edge wanders in and out of
+    /// the slots. Where a face that follows it is too crumpled, the cut comes out flat instead.
+    #[test]
+    fn loose_paint_over_slots_gets_a_flat_face() {
+        let v = |x: f64, y: f64, z: f64| DVec3::new(x, y, z);
+        let slots: Vec<TriMesh> = (0..4).map(|i| box_mesh(v(6.0 + i as f64 * 7.0, -1.0, 3.0), v(8.5 + i as f64 * 7.0, 12.0, 41.0))).collect();
+        let block = solid::combine(&box_mesh(DVec3::ZERO, v(40.0, 30.0, 40.0)), &[], &slots).unwrap();
+        let fine = Surface::new(block);
+        let mut none = vec![false; fine.m.t.len()];
+        let s = Arc::new(Surface::new(fine.refine(|_, _| 1.5, &mut none).unwrap()));
+        let mask: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t).distance(v(0.0, 0.0, 40.0)) < 22.0).collect();
+        let spec = |flat| Spec::Painted { mask: Arc::new(mask.clone()), smooth: 14, flat, shift: 0.0 };
+        let k = Settings::default();
+        // This one is only folded, and stays as painted.
+        let kept = plan(&s, &spec(false), &k).unwrap();
+        let rough = roughest(&kept);
+        assert!(rough > 1.0 && rough < CRUMPLED, "folded, not crumpled: {rough:.1}");
+        // Were that too much, the cut would come out flat, and the view would show where it
+        // leaves the paint.
+        let p = plan_under(&s, &spec(false), &k, rough * 0.5).unwrap();
+        assert!(roughest(&p) < 0.01, "flat: {:.2}", roughest(&p));
+        assert!(p.pieces.parts.len() == 2 && p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
+        assert!(!p.edge.is_empty());
+        let least = |p: &Plan| p.pieces.parts.iter().map(|m| m.volume()).fold(f64::INFINITY, f64::min);
+        assert!((0.4..2.5).contains(&(least(&p) / least(&kept))), "and takes off about as much");
     }
 
     /// Painting one side of a block gives a part, as long as that part is thick enough to print.

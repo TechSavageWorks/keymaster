@@ -1783,6 +1783,7 @@ dependencies = [
  "egui-phosphor",
  "image",
  "keymaster-core",
+ "rayon",
  "rfd",
  "serde",
  "serde_json",

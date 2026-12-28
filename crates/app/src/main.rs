@@ -8,6 +8,7 @@ mod model;
 mod natural;
 mod panels;
 mod render;
+mod review;
 mod script;
 mod several;
 mod theme;
@@ -18,6 +19,10 @@ mod viewport;
 use eframe::egui;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--review") {
+        return review::run(&args[i + 1..]);
+    }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

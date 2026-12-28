@@ -299,6 +299,25 @@ impl TriMesh {
         })
     }
 
+    /// The mesh without loose shells smaller than `least` every way: specks and bubbles that no
+    /// printer makes, which a cut or a boolean can leave behind. `None` where there are none.
+    pub fn without_specks(&self, least: f64) -> Option<TriMesh> {
+        let (of, n) = self.shells(&self.neighbors());
+        if n < 2 {
+            return None;
+        }
+        let mut size = vec![Aabb::EMPTY; n];
+        for (t, s) in of.iter().enumerate() {
+            self.tri(t).into_iter().for_each(|p| size[*s as usize].add(p));
+        }
+        let speck: Vec<bool> = size.iter().map(|b| b.size().max_element() < least).collect();
+        // Never all of it.
+        if !speck.contains(&true) || speck.iter().all(|s| *s) {
+            return None;
+        }
+        Some(self.subset((0..self.t.len()).filter(|t| !speck[of[*t] as usize])))
+    }
+
     /// Area-weighted normal per vertex.
     pub fn vertex_normals(&self) -> Vec<DVec3> {
         let mut n = vec![DVec3::ZERO; self.v.len()];
