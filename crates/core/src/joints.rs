@@ -129,6 +129,8 @@ pub struct Joint {
     pub flip: bool,
     /// How far it reaches past the cut face.
     pub length: f64,
+    /// The length asked for by hand. It gets shorter where there is no room.
+    pub long: Option<f64>,
     /// Why it can't be built here, in plain words.
     pub problem: Option<&'static str>,
 }
@@ -183,7 +185,7 @@ pub fn outline(shape: Shape, width: f64, grow: f64) -> Vec<DVec2> {
 }
 
 /// Outline of this key, `width` wide at the height in question.
-fn form(j: &Joint, s: &Settings, width: f64, grow: f64) -> Vec<DVec2> {
+pub(crate) fn form(j: &Joint, s: &Settings, width: f64, grow: f64) -> Vec<DVec2> {
     if j.rail == 0.0 {
         return outline(shape_of(s), width, grow);
     }
@@ -198,7 +200,7 @@ fn form(j: &Joint, s: &Settings, width: f64, grow: f64) -> Vec<DVec2> {
 }
 
 /// A rail is always part of the piece: it is too small to be loose, or a magnet.
-fn kind_of(j: &Joint, s: &Settings) -> Kind {
+pub(crate) fn kind_of(j: &Joint, s: &Settings) -> Kind {
     if j.rail > 0.0 && s.kind != Kind::None { Kind::Peg } else { s.kind }
 }
 
@@ -210,7 +212,7 @@ impl Joint {
 }
 
 /// Radius of a circle round a key.
-fn room_of(j: &Joint, s: &Settings) -> f64 {
+pub fn room_of(j: &Joint, s: &Settings) -> f64 {
     if j.rail > 0.0 { j.rail.max(j.width) / 2.0 } else { reach(shape_of(s), j.width) }
 }
 
@@ -295,7 +297,7 @@ impl Room<'_> {
     }
 
     /// Length of a key that fits here, or why none does.
-    fn check(&self, s: &Settings, at: DVec2, angle: f64, width: f64, others: &[(DVec2, f64)]) -> Result<f64, &'static str> {
+    fn check(&self, s: &Settings, at: DVec2, angle: f64, width: f64, long: Option<f64>, others: &[(DVec2, f64)]) -> Result<f64, &'static str> {
         // The key's own outline counts, not a circle round it: a slot fits a narrow face lengthwise.
         let turn = DVec2::from_angle(angle);
         let hole: Vec<DVec2> = dense(&outline(shape_of(s), width, s.gap), s.wall * 0.5).into_iter().map(|p| turn.rotate(p)).collect();
@@ -312,14 +314,14 @@ impl Room<'_> {
         let into = if s.swap { -1.0 } else { 1.0 };
         let both = s.kind != Kind::Peg;
         let deep = self.depth(at, &around, into).min(if both { self.depth(at, &around, -into) } else { f64::INFINITY });
-        let (most, least) = lengths(s, width);
+        let (most, least) = wanted(s, width, long);
         let length = most.min(deep - s.gap - s.wall);
         if length < least {
             return Err("Breaks through the surface");
         }
         // The foot of a peg reaches down to the lowest spot of the face under it.
         let middle = self.face.height(at);
-        let foot = hole.iter().map(|q| (middle - self.face.height(at + *q)) * into).fold(0.0, f64::max);
+        let foot = hole.iter().flat_map(|q| under(self.face).iter().map(move |by| *q * *by)).map(|q| (middle - self.face.height(at + q)) * into).fold(0.0, f64::max);
         if !both && self.depth(at, &around, -into) < foot + ROOT {
             return Err("Too thin to hold a peg");
         }
@@ -328,7 +330,7 @@ impl Room<'_> {
 }
 
 /// The same outline with points no further apart than `step`.
-fn dense(l: &[DVec2], step: f64) -> Vec<DVec2> {
+pub(crate) fn dense(l: &[DVec2], step: f64) -> Vec<DVec2> {
     let step = step.max(0.05);
     (0..l.len())
         .flat_map(|i| {
@@ -342,6 +344,15 @@ fn dense(l: &[DVec2], step: f64) -> Vec<DVec2> {
 /// Longest and shortest a key of this width may be.
 fn lengths(s: &Settings, width: f64) -> (f64, f64) {
     if s.kind == Kind::Magnet { (s.magnet_height, s.magnet_height) } else { (width * s.length_ratio, width * s.length_ratio.min(STUBBY)) }
+}
+
+/// The same for a key whose length was set by hand.
+fn wanted(s: &Settings, width: f64, long: Option<f64>) -> (f64, f64) {
+    let (most, least) = lengths(s, width);
+    match long {
+        Some(l) if s.kind != Kind::Magnet => (l, least.min(l)),
+        _ => (most, least),
+    }
 }
 
 /// Cosine of how far apart the keys between two parts may point: about five degrees, which the
@@ -506,7 +517,7 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
                 })
                 .unwrap();
             let (_, p) = pool.swap_remove(best);
-            if let Ok(length) = room.check(s, p, angle, width, &got) {
+            if let Ok(length) = room.check(s, p, angle, width, None, &got) {
                 got.push((p, r));
                 long_as.push(length);
             } else {
@@ -518,7 +529,7 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
             return got
                 .into_iter()
                 .zip(long_as)
-                .map(|((at, _), length)| Joint { face, at, angle, width, rail: 0.0, flip: false, length, problem: None })
+                .map(|((at, _), length)| Joint { face, at, angle, width, rail: 0.0, flip: false, length, long: None, problem: None })
                 .collect();
         }
     }
@@ -586,15 +597,15 @@ fn check_with(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint
             let fits = room.map(skin, tree, faces, j, s).ok_or("Too small for a key").and_then(|m| m.check(j, s));
             match fits {
                 Ok(_) if near => j.problem = Some("Overlaps another key"),
-                Ok(l) => (j.length, j.problem) = (l, None),
+                Ok(l) => (j.length, j.problem) = (j.long.map_or(l, |w| w.min(l)), None),
                 Err(e) => j.problem = Some(e),
             }
             continue;
         }
         let room = Room { skin, tree, face: &faces[j.face], tol, others: beside(faces, j.face) };
-        (j.length, j.problem) = match room.check(s, j.at, j.angle, j.width, &others) {
+        (j.length, j.problem) = match room.check(s, j.at, j.angle, j.width, j.long, &others) {
             Ok(l) => (l, None),
-            Err(e) => (lengths(s, j.width).1, Some(e)),
+            Err(e) => (wanted(s, j.width, j.long).1, Some(e)),
         };
     }
     for i in 0..joints.len() {
@@ -650,12 +661,12 @@ pub fn at_spot(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], face: usize, at: D
     let first = if s.kind == Kind::Magnet { s.magnet_width } else { s.size.unwrap_or(s.largest) };
     let mut w = first;
     loop {
-        let (length, problem) = match room.check(s, at, angle, w, &near) {
+        let (length, problem) = match room.check(s, at, angle, w, None, &near) {
             Ok(l) => (l, None),
             Err(e) => (lengths(s, w).1, Some(e)),
         };
         let fixed = s.kind == Kind::Magnet || s.size.is_some();
-        let key = Joint { face, at, angle, width: w, rail: 0.0, flip: false, length, problem };
+        let key = Joint { face, at, angle, width: w, rail: 0.0, flip: false, length, long: None, problem };
         if problem.is_none() {
             return key;
         }
@@ -667,11 +678,20 @@ pub fn at_spot(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], face: usize, at: D
     }
 }
 
+/// How far inside its outline to look under a key: what was shaped by hand can be lowest anywhere.
+fn under(face: &CutFace) -> &'static [f64] {
+    if face.relief.is_some() { &[1.0, 0.8, 0.6, 0.4, 0.2] } else { &[1.0] }
+}
+
 /// Lowest and highest point of the cut face under a key.
 fn footing(face: &CutFace, j: &Joint, s: &Settings, grow: f64) -> (f64, f64) {
     let turn = DVec2::from_angle(j.angle);
-    form(j, s, j.width, grow)
-        .into_iter()
+    let mut rim = form(j, s, j.width, grow);
+    if face.relief.is_some() {
+        rim = dense(&rim, j.width / 8.0);
+    }
+    rim.into_iter()
+        .flat_map(|p| under(face).iter().map(move |by| p * *by))
         .map(|p| j.at + turn.rotate(p))
         // A rail may reach past the face.
         .filter(|p| j.rail == 0.0 || cap::clearance(*p, &face.outline) > 0.0)
@@ -735,7 +755,7 @@ pub fn build(p: &Pieces, joints: &[Joint], s: &Settings) -> Built {
     let mut sub: Vec<Vec<TriMesh>> = vec![vec![]; n];
     let mut pins = Vec::new();
     let mut seams: Vec<Seam> =
-        p.faces.par_iter().map(|f| Seam { keys: vec![], mends: vec![], bridge: f.fill.clone().unwrap_or_else(|| solid::bridge(&f.skin, f.frame.n)) }).collect();
+        p.faces.par_iter().map(|f| Seam { keys: vec![], mends: vec![], sheet: None, bridge: f.fill.clone().unwrap_or_else(|| solid::bridge(&f.skin, f.frame.n)) }).collect();
     p.mends.iter().for_each(|(f, fill)| seams[*f].mends.push(fill.clone()));
     for j in joints.iter().filter(|j| j.problem.is_none()) {
         let f = &p.faces[j.face];

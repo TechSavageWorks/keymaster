@@ -942,11 +942,7 @@ pub fn transform(p: &Part, m: DAffine3) -> Done {
     q.pin = p.pin;
     q.places = p.places.iter().map(|k| k.transformed(&m)).collect();
     q.keys = p.keys.iter().map(|k| Arc::new(k.transformed(&m))).collect();
-    q.seams = p
-        .seams
-        .iter()
-        .map(|s| Arc::new(Seam { keys: s.keys.iter().map(|k| k.transformed(&m)).collect(), bridge: s.bridge.transformed(&m), mends: s.mends.iter().map(|k| k.transformed(&m)).collect() }))
-        .collect();
+    q.seams = p.seams.iter().map(|s| Arc::new(s.transformed(&m))).collect();
     Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "", was_cut: false }
 }
 

@@ -20,6 +20,7 @@ pub mod recess;
 pub mod repair;
 pub mod seat;
 pub mod select;
+pub mod shape;
 pub mod shells;
 pub mod slide;
 pub mod solid;
