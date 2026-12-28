@@ -1,5 +1,6 @@
 //! What is open: parts, their history, and the work done off the interface thread.
 
+use crate::several;
 use keymaster_core::cut::{self, Pieces};
 use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::joints::{self, Joint, Settings};
@@ -143,8 +144,10 @@ pub struct Plan {
     pub peel: Option<f64>,
     /// Thickness of a layer the cut leaves that is too thin to print.
     pub layer: Option<f64>,
-    /// Only the largest painted area is cut off. The others are just patches.
+    /// Some of the paint is no more than patches and isn't cut off.
     pub stray: bool,
+    /// The triangles of those patches, as far as they are known.
+    pub left: Vec<usize>,
     /// How the parts come apart.
     pub fit: Fit,
     /// Where the cut doesn't run along the edge of the paint itself.
@@ -226,17 +229,37 @@ fn edge(s: &Surface, mask: &[bool], field: &[f64], crossed: Vec<usize>) -> Edge 
 }
 
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
-    let all = plan_all(s, spec, k);
-    // A patch painted elsewhere by accident shouldn't stand in the way of the rest.
-    if let (Spec::Painted { mask, smooth, flat, shift }, false) = (spec, matches!(&all, Ok(p) if p.peel.is_none() && !dabbed(&p.pieces))) {
-        if let Some(mask) = s.largest_area(mask).filter(|_| mask.contains(&false)) {
-            let main = Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
-            if let Some(p) = plan_all(s, &main, k).ok().filter(|p| p.peel.is_none()) {
-                return Ok(Plan { stray: true, ..p });
-            }
-        }
+    let all = plan_area(s, spec, k);
+    if matches!(&all, Ok(p) if works(p)) {
+        return all.map(|p| match spec {
+            Spec::Painted { mask, .. } if p.stray => Plan { left: several::left_on(s, mask, &p.pieces), ..p },
+            _ => p,
+        });
     }
-    all
+    // Areas that don't work out together may each by itself, and a patch painted elsewhere by
+    // accident shouldn't stand in the way of the rest.
+    several::one_by_one(s, spec, k, all.as_ref().ok()).unwrap_or(all)
+}
+
+/// Whether all of a cut comes off as parts worth having.
+pub(crate) fn works(p: &Plan) -> bool {
+    p.peel.is_none() && p.fit != Fit::Stuck && !dabbed(&p.pieces)
+}
+
+/// The plan for what is painted. A seam that has to keep to every corner of the paint can make a
+/// part hook in or fall into thin pieces. Where a smoother one doesn't, that is taken, and the view
+/// shows where it leaves the paint.
+pub(crate) fn plan_area(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
+    /// As smooth as seams are unless the person chooses otherwise.
+    const PLAIN: usize = 14;
+    let exact = plan_all(s, spec, k);
+    match spec {
+        Spec::Painted { mask, smooth: 0 | 1, flat: false, shift } if !matches!(&exact, Ok(p) if works(p)) => {
+            let spec = Spec::Painted { mask: mask.clone(), smooth: PLAIN, flat: false, shift: *shift };
+            plan_all(s, &spec, k).ok().filter(works).map_or(exact, Ok)
+        }
+        _ => exact,
+    }
 }
 
 /// Whether something else than the main part would come off that is only a dab of paint: hardly
@@ -390,7 +413,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<(Plan, Vec<f64
         _ => rings.iter().flat_map(|r| r.crossed()).collect(),
     };
     let rings = rings.into_iter().map(|r| r.p).collect();
-    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, layer, stray: stray.get(), fit, edge: vec![], apart: vec![] }, field, crossed))
+    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, layer, stray: stray.get(), left: vec![], fit, edge: vec![], apart: vec![] }, field, crossed))
 }
 
 /// Whether all parts of a cut come off each other.
@@ -509,7 +532,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings, 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings: vec![], peel: None, layer: None, stray: false, fit: Fit::Slides, edge: vec![], apart: vec![] };
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings: vec![], peel: None, layer: None, stray: false, left: vec![], fit: Fit::Slides, edge: vec![], apart: vec![] };
                     let (got, w) = finish(&p, &pl, &Beside::default());
                     warnings.extend(w);
                     next.extend(got);
@@ -988,6 +1011,7 @@ mod tests {
         let dab = |c: DVec3| c.distance(DVec3::new(5.0, 0.0, 8.0)) < 2.5;
         let p = plan(&s, &paint(&|c| c.z > 25.0 || dab(c)), &Settings::default()).unwrap();
         assert!(p.stray && p.pieces.parts.len() == 2);
+        assert!(!p.left.is_empty() && p.left.iter().all(|&t| dab(s.m.centroid(t))));
         let p = plan(&s, &paint(&|c| c.z > 25.0), &Settings::default()).unwrap();
         assert!(!p.stray && p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
         assert!(plan(&s, &paint(&|_| false), &Settings::default()).is_err());

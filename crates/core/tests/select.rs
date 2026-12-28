@@ -249,9 +249,11 @@ fn a_stray_patch_is_told_from_the_part() {
     let s = sculpt();
     let mut on = fill(&s, 0.6, DVec3::Z * 38.0);
     let head = on.clone();
-    assert!(s.largest_area(&on).is_none());
+    assert_eq!(s.separate_areas(&on).len(), 1);
     s.tree.in_sphere(&s.m, DVec3::Z * -20.0, 3.0).into_iter().for_each(|t| on[t] = true);
-    assert_eq!(s.largest_area(&on).unwrap(), head);
+    let mut largest = s.separate_areas(&on).swap_remove(0);
+    largest.sort_unstable();
+    assert_eq!(largest, (0..head.len()).filter(|&t| head[t]).collect::<Vec<_>>());
 }
 
 #[test]
@@ -440,4 +442,47 @@ fn a_needle_is_no_fold() {
     let h = s.pick(DVec3::new(0.3, 0.1, 50.0), -DVec3::Z).unwrap();
     assert!(s.crease_near(&h, 2.0).is_none());
     assert!(s.crease_near(&s.pick(DVec3::new(9.0, 0.0, 50.0), -DVec3::Z).unwrap(), 2.0).is_some_and(|q| (q.x - 10.0).abs() < 1e-6), "the edge is still there");
+}
+
+/// A column with a cross section that is given, standing on `z = 0`.
+fn column(l: &[DVec2], high: f64) -> TriMesh {
+    let n = l.len() as u32;
+    let mut m = TriMesh { v: [0.0, high].iter().flat_map(|z| l.iter().map(move |p| p.extend(*z))).collect(), t: vec![] };
+    let mid = l.iter().sum::<DVec2>() / n as f64;
+    m.v.extend([mid.extend(0.0), mid.extend(high)]);
+    for i in 0..n {
+        let j = (i + 1) % n;
+        m.t.extend([[i, j, j + n], [i, j + n, i + n], [j, i, 2 * n], [i + n, j + n, 2 * n + 1]]);
+    }
+    m
+}
+
+/// A square with corners rounded by `r`, in steps of 18 degrees.
+fn rounded(half: f64, r: f64) -> Vec<DVec2> {
+    let corner = |k: i32| (0..=5).map(move |i| {
+        let a = (k as f64 * 90.0 + i as f64 * 18.0).to_radians();
+        DVec2::from_angle((k as f64 * 90.0 + 45.0).to_radians()) * (half - r) * 2f64.sqrt() + DVec2::from_angle(a) * r
+    });
+    (0..4).flat_map(corner).collect()
+}
+
+/// An edge is an edge however finely it is rounded, on large triangles and on small ones. What is
+/// round for real stays one area.
+#[test]
+fn a_finely_rounded_edge_ends_the_smallest_area() {
+    let block = |r: f64| column(&rounded(20.0, r), 50.0);
+    let round: Vec<DVec2> = (0..40).map(|i| DVec2::from_angle((i as f64 * 9.0).to_radians()) * 20.0).collect();
+    for (name, s) in [("large", Surface::new(block(0.15))), ("small", fine(block(0.15), 1.5))] {
+        let area = |on: &[bool], is_in: &dyn Fn(DVec3) -> bool| (0..on.len()).filter(|&t| on[t] && is_in(s.m.centroid(t))).map(|t| s.m.cross(t).length() / 2.0).sum::<f64>();
+        for side in [DVec3::X, DVec3::Y, -DVec3::X, -DVec3::Y] {
+            let on = fill(&s, 0.0, side * 20.0 + DVec3::Z * 25.0);
+            let own = area(&on, &|c| c.dot(side) > 19.8);
+            let other = area(&on, &|c| c.dot(side) < 19.8);
+            assert!(own > 1950.0 && other < 20.0, "{name} {side}: {own} of its own and {other} of others");
+        }
+    }
+    let s = fine(column(&round, 50.0), 1.5);
+    let on = fill(&s, 0.0, DVec3::new(20.0, 0.0, 25.0));
+    let got: f64 = (0..on.len()).filter(|&t| on[t]).map(|t| s.m.cross(t).length() / 2.0).sum();
+    assert!(got > 6000.0, "{got} mm2 of a round side");
 }

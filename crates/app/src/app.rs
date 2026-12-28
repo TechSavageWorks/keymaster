@@ -290,6 +290,8 @@ pub struct Ready {
     /// Graphics for the pieces and the keys, made when first drawn.
     pub pieces: Vec<GpuMesh>,
     pub keys: Vec<GpuMesh>,
+    /// What is painted but can't come off.
+    pub left: Option<GpuMesh>,
 }
 
 pub struct App {
@@ -639,7 +641,9 @@ impl App {
                 vec![]
             };
             let keys = self.key_meshes(&plan);
-            Ready { plan, pieces, keys }
+            let m = &plan.surf.m;
+            let left = (!plan.left.is_empty()).then(|| self.render.upload(&TriMesh::from_shared(&m.v, plan.left.iter().map(|&t| m.t[t]).collect()), None));
+            Ready { plan, pieces, keys, left }
         }));
         self.mark_missed();
         self.repaint_mask();
@@ -1183,11 +1187,12 @@ impl App {
         // What is lit up belongs to the surface in hand, which may just have been divided.
         let over: &[usize] = if self.folds.tris.last().is_some_and(|t| *t < p.mask.len()) { &self.folds.tris } else { &[] };
         // Colored as far as the cut really goes, once that is known.
-        let edge: &[_] = match &self.ready {
-            Some(Ok(r)) if self.answered == self.ticket && Arc::ptr_eq(&r.plan.surf, &p.surf) && matches!(self.drag, crate::viewport::Drag::None) => &r.plan.edge,
-            _ => &[],
+        let (edge, left): (&[_], &[usize]) = match &self.ready {
+            Some(Ok(r)) if self.answered == self.ticket && Arc::ptr_eq(&r.plan.surf, &p.surf) && matches!(self.drag, crate::viewport::Drag::None) => (&r.plan.edge, &r.plan.left),
+            _ => (&[], &[]),
         };
-        self.render.paint_all(g, &p.mask, edge, if p.marked { &p.missed.0 } else { &[] }, over);
+        // Red is for what needs a look: missed spots, or else paint that isn't cut off.
+        self.render.paint_all(g, &p.mask, edge, if p.marked { &p.missed.0 } else { left }, over);
     }
 
     /// One touch of the brush. `eye` and `dir` are a ray in the part's own space.
@@ -1392,7 +1397,7 @@ impl App {
     }
 
     fn mark_missed(&mut self) {
-        let mark = self.blocked() || self.paint.as_ref().is_some_and(|p| p.asked);
+        let mark = self.blocked() && self.tool != Tool::Part || self.paint.as_ref().is_some_and(|p| p.asked);
         if let Some(p) = self.paint.as_mut().filter(|p| p.marked != (mark && !p.missed.0.is_empty())) {
             p.marked ^= true;
             self.repaint_mask();

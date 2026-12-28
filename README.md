@@ -39,7 +39,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 ### Cutting
 
-- **Part:** Keymaster finds where the model naturally comes apart, at its joints and in its folds, on smooth sculpts and blocky robots alike. Point to see the part in color, click to take it, and press **Smaller part** or **Bigger part** to go from hand to forearm to arm, or from an ear to the whole head. **Right where I click** cuts straight across that spot instead.
+- **Part:** Keymaster finds where the model naturally comes apart, at its joints and in its folds, on smooth sculpts and blocky robots alike. Point to see the part in color, click to take it, and press **Smaller part** or **Bigger part** to go from hand to forearm to arm, or from an ear to the whole head. Hold Ctrl or Shift and click to pick several parts and cut them all off at once. **Right where I click** cuts straight across that spot instead.
 - **Plane:** slide and tilt a flat cut with handles or exact numbers, through **Everything it crosses** or **One spot only**.
 - **Slice:** draw a line across the view, like a knife seen edge on.
 - **Paint:** mark the area to cut off. **Fill** reads how the model folds and takes a whole helmet, boot or arm with one touch, and **Area size** sets how much. Stripes on the model show what a click will paint before you click. Or use a brush on the surface, a brush right through the model, a **Box** or a **Lasso**.
@@ -48,7 +48,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Plain cut faces:** every cut gets the simplest face its outline allows, flat or gently bent, so both parts are clean to print and glue. What is blue is what comes off.
 - **Parts that slide on and off:** Keymaster looks for a straight way to pull each part off, shapes the cut face for it and points the pegs that way. A part that wraps around the model, such as a helmet's shell, comes off in two pieces that slide on one after the other.
 - **Edges that don't break:** where a cut would leave a thin, sharp edge, **Sturdy edges** gives it a small wall and lets the part into a matching recess, as deep on one side as on the other.
-- **One selection for every tool:** take a part with **Part**, Shift+click to add another, then switch to **Paint** and keep going.
+- **One selection for every tool:** take a part with **Part**, Ctrl+click or Shift+click to add more, then switch to **Paint** and keep going.
 - **Outline:** click points around an area. The line can follow creases and folds, points close to one snap to it, a dot shows where the next one lands, and around something that stands on a flat face the cut comes out flat and flush.
 - **Printer:** pick your printer or type its size, and get the fewest cuts that fit. Tiny tips stay on their neighbor where there is room.
 - **Made of many blocks? No problem:** a cut goes through every overlapping piece at that spot, and the rest stays with what it is attached to.
@@ -77,9 +77,9 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 ## Screenshots
 
 <details>
-<summary>Pointing at a part before cutting it off</summary>
+<summary>Picking several parts before cutting them off</summary>
 
-<img src="docs/images/part.png" alt="The sample dragon with one whole wing in amber under the pointer and a white line where it would be cut">
+<img src="docs/images/part.png" alt="The sample dragon with one wing picked in blue, the other in amber under the pointer, and a label saying Click to add this one">
 
 </details>
 
@@ -151,7 +151,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 1. Download `Keymaster.exe` and run it.
 2. Drop an STL, OBJ or 3MF file on the window, or press **Open model**.
-3. With **Part** chosen, point at an arm, a head or a tail and click it.
+3. With **Part** chosen, point at an arm, a head or a tail and click it. Hold Ctrl or Shift and click to take more parts off with the same cut.
 4. Choose **For resin** or **For filament**, check the key, then press **Cut**.
 5. Repeat for other parts, and press **Export parts**.
 
@@ -161,7 +161,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Make parts easier to push together:** raise **Gap**. **For resin** starts at 0.1 mm on each side and **For filament** at 0.2 mm.
 - **Check that it will print:** choose **For resin** or **For filament**, set **Nozzle** for filament, and press **Thin spots**. Red walls may not print. **Show me** takes you to each of them, and pointing at red measures the wall right there. Scaling the part up is the quickest fix.
 - **Resize or turn a part:** use **Scale** and **Turn 90°** under **Selected part**.
-- **Combine parts:** hold Ctrl and click the parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
+- **Combine parts:** hold Ctrl and click the other parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
 - **Move a seam:** after picking a part that is cut along its folds, or painting one, drag **Move seam**. To the right the part grows, to the left it shrinks.
 - **Keep edges sturdy:** leave **Sturdy edges** ticked under **Cut face**. A part that would end in a thin, sharp edge drops into a recess about 1 mm deep instead. Untick it for a plain face.
 - **Cut off something that wraps around:** leave **Slides on and off** ticked under **Cut face**. The line above **Cut** says when the part comes off in two pieces, when a small bit stays on the model, and when it would still get stuck. Untick it to cut one piece whatever happens.
@@ -181,7 +181,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 | Enter | Cut |
 | Ctrl+click, Ctrl+J | Choose more parts, combine them |
 | [ and ] | Smaller or bigger part, area for Fill, or brush |
-| Shift+click with Part | Add a part, or take it out |
+| Ctrl+click or Shift+click with Part | Add a part, or take it out |
 | E, or hold Shift, while painting | Erase instead of paint |
 | + and - | Grow or shrink what is painted |
 | Esc | Clear what is set up |
