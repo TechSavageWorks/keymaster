@@ -521,6 +521,9 @@ impl App {
                 let from = home + self.piece_offset(r, i) + c + d * out * 0.9;
                 let long = self.cam.pixel(rect, from) * 74.0;
                 let (Some(a), Some(z)) = (self.cam.project(rect, from), self.cam.project(rect, from + d * long)) else { continue };
+                if !rect.contains(a) && !rect.contains(z) {
+                    continue;
+                }
                 let way = (z - a).normalized();
                 if d == DVec3::ZERO || (z - a).length() < 12.0 {
                     // It points at the viewer or straight away.
