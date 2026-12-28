@@ -3,6 +3,7 @@
 pub mod areas;
 pub mod bvh;
 pub mod cap;
+pub mod chips;
 pub mod cut;
 pub mod fit;
 pub mod gaps;

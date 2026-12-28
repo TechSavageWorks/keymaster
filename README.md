@@ -47,6 +47,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Seams where you want them:** cuts follow the fold around a part, and **Move seam** shifts them a little either way. **Smooth** evens them out.
 - **Plain cut faces:** every cut gets the simplest face its outline allows, flat or gently bent, so both parts are clean to print and glue. What is blue is what comes off.
 - **Parts that slide on and off:** Keymaster looks for a straight way to pull each part off, shapes the cut face for it and points the pegs that way. A part that wraps around the model, such as a helmet's shell, comes off in two pieces that slide on one after the other.
+- **No spikes or flecks:** thin spikes, walls and flecks a cut would leave, too thin for your resin or nozzle, go to the part next to them. Thin details of the model itself stay.
 - **Edges that don't break:** where a cut would leave a thin, sharp edge, **Sturdy edges** gives it a small wall and lets the part into a matching recess, as deep on one side as on the other.
 - **One selection for every tool:** take a part with **Part**, Shift+click to add another, then switch to **Paint** and keep going.
 - **Outline:** click points around an area. The line can follow creases and folds, points close to one snap to it, a dot shows where the next one lands, and around something that stands on a flat face the cut comes out flat and flush.

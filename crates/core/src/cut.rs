@@ -84,6 +84,8 @@ pub struct Pieces {
     /// True for parts on the positive side of the cut.
     pub positive: Vec<bool>,
     pub faces: Vec<CutFace>,
+    /// Solids that fill the places of chips taken off a part, and the face each belongs to.
+    pub mends: Vec<(usize, TriMesh)>,
     pub warnings: Vec<String>,
 }
 
