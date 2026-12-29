@@ -322,7 +322,7 @@ impl App {
         let Some(s) = self.flat_now() else { return say("Checking what touches the bed…", pal.muted) };
         let f = &s.flat;
         if self.flat.by <= 0.0 {
-            return if f.foot.stands { say("This part stands on the bed already. The slider makes more of it touch.", pal.good) } else { say("Move the slider to take something off the bottom.", pal.muted) };
+            return if f.foot.stands { say("This part stands on the bed already. The slider makes more of it touch.", pal.good) } else { say("Move the slider to make more of it touch the bed.", pal.muted) };
         }
         if f.pieces > 1 {
             return (format!("The part would fall into {} pieces. Take off less.", f.pieces), pal.bad, None);
