@@ -1358,11 +1358,6 @@ impl App {
                     }
                 });
             });
-            // A key in the shape of the cut takes the place of all others, and the other way round.
-            again |= s.shape != was.shape && [s.shape, was.shape].contains(&joints::Shape::Cut);
-            if s.shape == joints::Shape::Cut && s.kind == Kind::Peg {
-                row(ui, "Taper angle", "How much the sides lean in", |ui| number(ui, &mut s.plug_lean, 0.0..=45.0, 0.5, "°"));
-            }
         }
         row(ui, "Gap", "Space on every side of the keys and of what you shape", |ui| number(ui, &mut s.gap, 0.0..=2.0, 0.01, "mm"));
         ui.separator();

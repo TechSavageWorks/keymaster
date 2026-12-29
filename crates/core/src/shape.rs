@@ -244,7 +244,7 @@ impl Contact {
         };
         let joints = self.joints.iter().map(|j| Joint { at: j.at * by, width: j.width * by, rail: j.rail * by, length: j.length * by, long: j.long.map(|l| l * by), ..j.clone() }).collect();
         let s = &self.settings;
-        let settings = Settings { gap: s.gap * by, plug_height: s.plug_height * by, magnet_width: s.magnet_width * by, magnet_height: s.magnet_height * by, ..s.clone() };
+        let settings = Settings { gap: s.gap * by, magnet_width: s.magnet_width * by, magnet_height: s.magnet_height * by, ..s.clone() };
         Contact { id: self.id, face, joints, settings }
     }
 

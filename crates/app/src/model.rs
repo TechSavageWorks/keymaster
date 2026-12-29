@@ -15,11 +15,11 @@ use keymaster_core::recess::{self, recess, recess_at, Recess};
 use keymaster_core::repair;
 use keymaster_core::seat::{overlap, seat};
 use keymaster_core::slide;
-use keymaster_core::select::{Pull, Shift, Surface};
+use keymaster_core::select::Surface;
 use keymaster_core::shape::Contact;
 use keymaster_core::solid::Seam;
 use keymaster_core::{io, solid};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -163,8 +163,8 @@ pub enum Spec {
         mask: Arc<Vec<bool>>,
         smooth: usize,
         flat: bool,
-        /// Where the seam is moved to.
-        shift: Shift,
+        /// How far the seam is moved outward, mm.
+        shift: f64,
     },
 }
 
@@ -298,11 +298,10 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
 fn plan_under(s: &Arc<Surface>, spec: &Spec, k: &Settings, crumpled: f64) -> Result<Plan, String> {
     let as_painted = planned(s, spec, k)?;
     let Spec::Painted { mask, smooth, flat: false, shift } = spec else { return Ok(as_painted) };
-    // What was dragged by hand stays where it was put.
-    if as_painted.peel.is_some() || !shift.pulls.is_empty() || roughest(&as_painted) < crumpled {
+    if as_painted.peel.is_some() || roughest(&as_painted) < crumpled {
         return Ok(as_painted);
     }
-    let level = Spec::Painted { mask: mask.clone(), smooth: *smooth, flat: true, shift: shift.clone() };
+    let level = Spec::Painted { mask: mask.clone(), smooth: *smooth, flat: true, shift: *shift };
     let least = |p: &Plan| p.pieces.parts.iter().map(|m| m.volume()).fold(f64::INFINITY, f64::min);
     match plan_area(s, &level, k, true) {
         Ok(p) if works(&p) && p.pieces.parts.len() == as_painted.pieces.parts.len() && (0.4..2.5).contains(&(least(&p) / least(&as_painted).max(1e-9))) => Ok(p),
@@ -343,7 +342,7 @@ fn at_joint(s: &Arc<Surface>, flat: Spec, (mask, smooth): (&Arc<Vec<bool>>, usiz
     if cut::cut_painted(s, &s.seam_moved(mask, smooth, 0.0)).map_or(true, |(p, _)| overlap(&p)) {
         return Ok(flat);
     }
-    let fold = Spec::Painted { mask: mask.clone(), smooth, flat: false, shift: Shift::default() };
+    let fold = Spec::Painted { mask: mask.clone(), smooth, flat: false, shift: 0.0 };
     let good = |p: &Plan| works(p) && sunk(p) && p.fit == Fit::Slides && p.pieces.parts.len() == 2 && (ALIKE..1.0 / ALIKE).contains(&(least(p) / least(&flat)));
     Ok(match plan_area(s, &fold, &Settings { two: false, ..k.clone() }, false) {
         Ok(p) if good(&p) => Plan { edge: vec![], left: vec![], settings: k.clone(), ..p },
@@ -364,14 +363,14 @@ fn solved(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Option<Plan> {
     let missed = s.gaps(mask, s.m.bounds().size().length() * SLIP, true);
     let mut full = mask.to_vec();
     missed.iter().for_each(|&t| full[t] = true);
-    let full = Spec::Painted { mask: Arc::new(full), smooth: *smooth, flat: *flat, shift: shift.clone() };
+    let full = Spec::Painted { mask: Arc::new(full), smooth: *smooth, flat: *flat, shift: *shift };
     // Finding a way for the parts to slide can take long, so first a look at whether it is any use.
     let quick = Settings { slide: false, recess: 0.0, ..k.clone() };
     let whole = (!missed.is_empty() && plan_all(s, &full, &quick, false, false).is_ok_and(|p| works(&p))).then(|| plan_area(s, &full, k, true).ok().filter(works)).flatten();
     let mut p = whole.or_else(|| {
         let on = |spec: &Spec| plan_all(s, spec, k, false, true).ok().filter(|p| p.sunk.is_some() && works(p));
         // A calmer edge finds room where one with teeth has none.
-        on(&full).or_else(|| on(&Spec::Painted { mask: mask.clone(), smooth: (*smooth).max(PLAIN), flat: false, shift: shift.clone() }))
+        on(&full).or_else(|| on(&Spec::Painted { mask: mask.clone(), smooth: (*smooth).max(PLAIN), flat: false, shift: *shift }))
     })?;
     // The view shows them as painted.
     p.filled = s.spots(&missed);
@@ -403,7 +402,7 @@ pub(crate) fn plan_area(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool
     let exact = plan_all(s, spec, k, split, false);
     match spec {
         Spec::Painted { mask, smooth: 0 | 1, flat: false, shift } if !matches!(&exact, Ok(p) if works(p)) => {
-            let spec = Spec::Painted { mask: mask.clone(), smooth: PLAIN, flat: false, shift: shift.clone() };
+            let spec = Spec::Painted { mask: mask.clone(), smooth: PLAIN, flat: false, shift: *shift };
             plan_all(s, &spec, k, split, false).ok().filter(works).map_or(exact, Ok)
         }
         _ => exact,
@@ -442,9 +441,13 @@ fn cut_area(p: &Pieces, i: usize) -> f64 {
 /// With `sink`, what is only a surface goes into the model.
 fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool) -> Result<Plan, String> {
     if let Spec::Painted { mask, smooth, flat, shift } = spec {
-        let own = s.without_slivers(mask, k.thinnest * SLIVER).unwrap_or_else(|| mask.to_vec());
-        let (on, mask, from) = ground(s, &own, *smooth);
-        let spec = Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: shift.clone() };
+        /// Slivers narrower than this, against the thinnest wall, can't be seen or painted on
+        /// purpose.
+        const SLIVER: f64 = 0.1;
+        let mut mask = s.without_slivers(mask, k.thinnest * SLIVER).unwrap_or_else(|| mask.to_vec());
+        let own = mask.clone();
+        let (on, from) = s.held(&mut mask, *smooth < 2).map_or((s.clone(), None), |(on, from)| (Arc::new(on), Some(from)));
+        let spec = Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
         let (p, field, mut crossed) = plan_on(&on, &spec, k, split, sink)?;
         if let Some(from) = from {
             crossed.iter_mut().for_each(|t| *t = from[*t] as usize);
@@ -454,48 +457,6 @@ fn plan_all(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool
         return Ok(Plan { surf: s.clone(), edge, ..p });
     }
     plan_on(s, spec, k, split, sink).map(|p| p.0)
-}
-
-/// Slivers narrower than this, against the thinnest wall, can't be seen or painted on purpose.
-const SLIVER: f64 = 0.1;
-
-/// A seam that is being dragged: what it takes to follow the pointer quickly.
-pub struct Dragged {
-    on: Arc<Surface>,
-    field: Vec<f64>,
-    /// How far everything is from the seam.
-    far: HashMap<u32, f64>,
-}
-
-impl Dragged {
-    /// `wide` is the furthest it can be dragged.
-    pub fn new(s: &Arc<Surface>, mask: &[bool], smooth: usize, shift: &Shift, thinnest: f64, wide: f64) -> Dragged {
-        let own = s.without_slivers(mask, thinnest * SLIVER).unwrap_or_else(|| mask.to_vec());
-        let (on, mask, _) = ground(s, &own, smooth);
-        let field = on.seam_moved(&mask, smooth, shift);
-        let far = on.away(&field, wide);
-        Dragged { on, field, far }
-    }
-
-    pub fn rings(&self) -> Vec<Vec<DVec3>> {
-        cut::rings(&self.on.m, &self.on.nb, &self.field).into_iter().map(|r| r.p).collect()
-    }
-
-    /// The seam once it runs through this spot, and the pull that takes it there.
-    pub fn to(&self, at: DVec3, reach: f64) -> Option<(Pull, Vec<Vec<DVec3>>)> {
-        let pull = self.on.pull_to(&self.far, at, reach)?;
-        let mut f = self.field.clone();
-        self.on.pull(&mut f, &self.far, &pull);
-        let rings = cut::rings(&self.on.m, &self.on.nb, &f);
-        Some((pull, rings.into_iter().map(|r| r.p).collect()))
-    }
-}
-
-/// Paint as a seam is worked out from, on a surface that may be finer than the one painted on.
-fn ground(s: &Arc<Surface>, own: &[bool], smooth: usize) -> (Arc<Surface>, Vec<bool>, Option<Vec<u32>>) {
-    let mut mask = own.to_vec();
-    let (on, from) = s.held(&mut mask, smooth < 2).map_or((s.clone(), None), |(on, from)| (Arc::new(on), Some(from)));
-    (on, mask, from)
 }
 
 /// The plan, the field it cuts along and the triangles it runs over.
@@ -532,7 +493,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
             if c.stuck.is_empty() {
                 return (c.pieces, c.rings, f);
             }
-            let seam = slide::Seam { rounds: *smooth, shift: shift.clone() };
+            let seam = slide::Seam { rounds: *smooth, shift: *shift };
             // One part stays one part, unless the person wants two.
             let one = || {
                 let c = slide::eased(s, &f, &c)?;
@@ -543,10 +504,10 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
             if let Some(c) = if split && !k.two { one() } else { None } {
                 return (c.pieces, c.rings, f);
             }
-            match (split && !slide::ragged(&c.rings)).then(|| slide::divided(s, mask, &c, &seam, k.two)).flatten() {
+            match (split && !slide::ragged(&c.rings)).then(|| slide::divided(s, mask, &c, seam, k.two)).flatten() {
                 Some(d) => {
                     fit.set(if d.less.is_some() { Fit::BitStays } else { Fit::InTwo });
-                    let f = d.less.map_or(f, |mask| s.seam_moved(&mask, *smooth, shift));
+                    let f = d.less.map_or(f, |mask| s.seam_moved(&mask, *smooth, *shift));
                     (d.pieces, d.rings, f)
                 }
                 None => {
@@ -571,7 +532,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
         }
         Spec::Plane { o, n, only } | Spec::Joint { o, n, only, .. } => run(cut::plane_field(&s.m, *o, *n), Some((*o, *n, only.clone())), true),
         Spec::Painted { mask, smooth, flat, shift } => {
-            let f = s.seam_moved(mask, *smooth, shift);
+            let f = s.seam_moved(mask, *smooth, *shift);
             let rings = cut::rings(&s.m, &s.nb, &f);
             // Whole shells painted leave no seam to lay a plane through.
             match rings.first() {
@@ -583,7 +544,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
                 // A seam that is all but flat gets a flat face, which fits and glues best, unless it
                 // has to stay right on the edge of the paint.
                 Some(r) => {
-                    let level = (*smooth > 1 && shift.pulls.is_empty() && seams(&rings).len() == 1).then(|| keymaster_core::parts::level(s, &r.p, mask)).flatten();
+                    let level = (*smooth > 1 && seams(&rings).len() == 1).then(|| keymaster_core::parts::level(s, &r.p, mask)).flatten();
                     let flat = level.and_then(|(o, n)| {
                         let (f, only) = through(r, o, n);
                         run(f, only, true).ok()
@@ -1311,7 +1272,7 @@ mod tests {
         let (c, r) = (s.m.centroid(t), s.m.bounds().size().length() * 0.16);
         let mask: Vec<bool> = (0..s.m.t.len()).map(|u| s.m.centroid(u).distance(c) < r).collect();
         let (k, _) = crate::review::settings(0);
-        let p = plan(&s, &Spec::Painted { mask: Arc::new(mask), smooth: 14, flat: false, shift: Shift::default() }, &k).unwrap();
+        let p = plan(&s, &Spec::Painted { mask: Arc::new(mask), smooth: 14, flat: false, shift: 0.0 }, &k).unwrap();
         assert!(p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
         assert!(p.fit == Fit::Stuck || slides(&p.pieces), "{:?} although it catches", p.fit);
     }
@@ -1325,7 +1286,7 @@ mod tests {
         let mut none = vec![false; fine.m.t.len()];
         let s = Arc::new(Surface::new(fine.refine(|_, _| 1.5, &mut none).unwrap()));
         let mask: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t).distance(v(0.0, 0.0, 40.0)) < 22.0).collect();
-        let spec = |flat| Spec::Painted { mask: Arc::new(mask.clone()), smooth: 14, flat, shift: Shift::default() };
+        let spec = |flat| Spec::Painted { mask: Arc::new(mask.clone()), smooth: 14, flat, shift: 0.0 };
         // A pocket would hide how level the face is.
         let k = Settings { recess: 0.0, ..Settings::default() };
         // This one is only folded, and stays as painted.
@@ -1361,7 +1322,7 @@ mod tests {
     fn what_was_meant_comes_off() {
         let block = Surface::new(box_mesh(DVec3::ZERO, DVec3::new(40.0, 40.0, 30.0)));
         let s = Arc::new(Surface::new(block.refine(|_, _| 1.0, &mut vec![false; block.m.t.len()]).unwrap()));
-        let paint = |f: &dyn Fn(DVec3) -> bool| Spec::Painted { mask: Arc::new((0..s.m.t.len()).map(|t| f(s.m.centroid(t))).collect()), smooth: 1, flat: false, shift: Shift::default() };
+        let paint = |f: &dyn Fn(DVec3) -> bool| Spec::Painted { mask: Arc::new((0..s.m.t.len()).map(|t| f(s.m.centroid(t))).collect()), smooth: 1, flat: false, shift: 0.0 };
         let near = |c: DVec3, r: f64| (c.truncate() - keymaster_core::glam::DVec2::splat(20.0)).length() < r;
         let k = Settings::default();
         let p = plan(&s, &paint(&|c| c.z > 29.9 && near(c, 12.0)), &k).unwrap();
@@ -1382,7 +1343,7 @@ mod tests {
         let ragged = |c: DVec3| c.z > 20.0 + (c.x * 3.0).sin() + (c.y * 3.0).cos();
         let mask: Vec<bool> = (0..s.m.t.len()).map(|t| ragged(s.m.centroid(t))).collect();
         for smooth in [1, 14, 29] {
-            let spec = Spec::Painted { mask: Arc::new(mask.clone()), smooth, flat: false, shift: Shift::default() };
+            let spec = Spec::Painted { mask: Arc::new(mask.clone()), smooth, flat: false, shift: 0.0 };
             let p = plan(&s, &spec, &Settings { kind: keymaster_core::joints::Kind::None, ..Settings::default() }).unwrap();
             // How much of the outside is shown in blue.
             let area = |m: &TriMesh, t: usize| m.cross(t).length() / 2.0;
@@ -1539,7 +1500,7 @@ mod tests {
         m.append(&box_mesh(DVec3::new(9.0, 2.0, 2.0), DVec3::new(20.0, 8.0, 8.0)));
         let s = Arc::new(Surface::new(m));
         for flat in [false, true] {
-            let spec = |mask| Spec::Painted { mask: Arc::new(mask), smooth: 14, flat, shift: Shift::default() };
+            let spec = |mask| Spec::Painted { mask: Arc::new(mask), smooth: 14, flat, shift: 0.0 };
             let p = plan(&s, &spec((0..24).map(|t| t >= 12).collect()), &Settings::default()).unwrap();
             // Nothing is cut through, but the end sits in the block and gets a key there.
             assert_eq!((p.pieces.parts.len(), p.joints.len()), (2, 1));
@@ -1553,7 +1514,7 @@ mod tests {
         let s = Surface::new(box_mesh(DVec3::ZERO, DVec3::new(10.0, 10.0, 40.0)));
         let mut none = vec![false; s.m.t.len()];
         let s = Arc::new(Surface::new(s.refine(|_, _| 1.0, &mut none).unwrap()));
-        let paint = |f: &dyn Fn(DVec3) -> bool| Spec::Painted { mask: Arc::new((0..s.m.t.len()).map(|t| f(s.m.centroid(t))).collect()), smooth: 14, flat: false, shift: Shift::default() };
+        let paint = |f: &dyn Fn(DVec3) -> bool| Spec::Painted { mask: Arc::new((0..s.m.t.len()).map(|t| f(s.m.centroid(t))).collect()), smooth: 14, flat: false, shift: 0.0 };
         let dab = |c: DVec3| c.distance(DVec3::new(5.0, 0.0, 8.0)) < 2.5;
         let p = plan(&s, &paint(&|c| c.z > 25.0 || dab(c)), &Settings::default()).unwrap();
         assert!(p.stray && p.pieces.parts.len() == 2);
@@ -1587,7 +1548,7 @@ mod tests {
             // Everything below the belt and its front, or everything above it but its front.
             let on = |c: DVec3| if above { c.z > 20.0 && !front(c) } else { c.z < 20.0 || front(c) };
             let mask: Vec<bool> = (0..s.m.t.len()).map(|t| on(s.m.centroid(t))).collect();
-            let p = plan(&s, &Spec::Painted { mask: Arc::new(mask), smooth, flat: false, shift: Shift::default() }, &Settings { recess: 0.0, ..Default::default() }).unwrap();
+            let p = plan(&s, &Spec::Painted { mask: Arc::new(mask), smooth, flat: false, shift: 0.0 }, &Settings { recess: 0.0, ..Default::default() }).unwrap();
             assert_eq!(p.pieces.parts.len(), 2);
             assert!(p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
             assert!((p.pieces.parts.iter().map(|m| m.volume()).sum::<f64>() - s.m.volume()).abs() < 1e-3);

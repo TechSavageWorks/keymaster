@@ -234,10 +234,6 @@ impl App {
                 return Some(l[first]);
             }
             let p = self.hover.filter(|_| idle && self.tool == Tool::Part && self.prefs.whole && self.also.is_empty())?;
-            // On the line the mouse is about to move that.
-            if self.line_under(rect, p).is_some() {
-                return None;
-            }
             let (o, d) = match self.split_ray(rect, p) {
                 Some(r) => r,
                 None => self.part_at(rect, p).filter(|h| Some(h.0) == self.selected).map(|(_, o, d)| (o, d))?,

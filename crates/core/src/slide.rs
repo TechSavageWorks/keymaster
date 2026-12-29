@@ -7,7 +7,7 @@ use crate::cut::{cut_painted, cut_toward, CutError, CutFace, Pieces, Ring, Towar
 use crate::mesh::{flood, TriMesh, NONE};
 use crate::recess::rims;
 use crate::seat::{face, seat};
-use crate::select::{Shift, Surface};
+use crate::select::Surface;
 use crate::shells::tolerance;
 use crate::solid;
 use glam::{DVec2, DVec3};
@@ -471,10 +471,10 @@ fn seated(p: &Pieces) -> Option<Pieces> {
 }
 
 /// How a painted area is cut in the app: the same everywhere it is cut again.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Seam {
     pub rounds: usize,
-    pub shift: Shift,
+    pub shift: f64,
 }
 
 /// Whether seams are too ragged to look for a way to divide a part, or to cut its areas one by one.
@@ -493,7 +493,7 @@ struct Half {
 /// Divides a painted part that can't be slid off into two that can, each its own way. `on` is the
 /// paint and `c` the cut that gets stuck. The part that comes off first is listed first. A half too
 /// small to be a part of its own stays on the body instead, and without `two` only that is tried. `None` when that doesn't do it either.
-pub fn divided(s: &Surface, on: &[bool], c: &Cut, seam: &Seam, two: bool) -> Option<Cut> {
+pub fn divided(s: &Surface, on: &[bool], c: &Cut, seam: Seam, two: bool) -> Option<Cut> {
     /// How many ways to divide it are tried with a real cut.
     const PLANS: usize = 10;
     /// Share of the part's surface that is worth a part of its own, and what is so little that
@@ -729,11 +729,11 @@ fn shadow(a: &TriMesh, b: &TriMesh, d: DVec3) -> Option<TriMesh> {
 type Shared<'a> = &'a (dyn Fn(DVec3) -> Option<f64> + Sync);
 
 /// Cuts one part off that is known to have a way out.
-fn guided(s: &Surface, half: &Half, seam: &Seam, shared: Option<Shared>) -> Option<Cut> {
+fn guided(s: &Surface, half: &Half, seam: Seam, shared: Option<Shared>) -> Option<Cut> {
     let mut mask = half.on.clone();
     let finer = s.held(&mut mask, seam.rounds < 2);
     let s = finer.as_ref().map_or(s, |f| &f.0);
-    let mut field = s.seam_moved(&mask, seam.rounds, &seam.shift);
+    let mut field = s.seam_moved(&mask, seam.rounds, seam.shift);
     if let Some(shared) = shared {
         field.par_iter_mut().zip(&s.m.v).for_each(|(f, p)| *f = shared(*p).unwrap_or(*f));
     }
@@ -749,7 +749,7 @@ fn guided(s: &Surface, half: &Half, seam: &Seam, shared: Option<Shared>) -> Opti
 }
 
 /// Cuts `x` off and then `y` off what is left.
-fn in_turn(s: &Surface, x: &Half, y: &Half, seam: &Seam) -> Option<Cut> {
+fn in_turn(s: &Surface, x: &Half, y: &Half, seam: Seam) -> Option<Cut> {
     /// How deep the wall between both halves is at most, against how long their seam is.
     const WALL: f64 = 0.3;
     // The other half is in the way as long as it is there.

@@ -195,7 +195,7 @@ impl Map {
             spots
                 .par_iter()
                 .flat_map_iter(|at| (0..if *l > 1.0 { 12 } else { 1 }).map(move |k| (at, PI * k as f64 / 12.0)))
-                .map(|(at, angle)| Joint { rail: width * l, flip: self.flip, length: size.deep, ..Joint::new(size.face, *at, angle, width) })
+                .map(|(at, angle)| Joint { face: size.face, at: *at, angle, width, rail: width * l, flip: self.flip, length: size.deep, long: None, problem: None })
                 // The middle is the quickest to look up.
                 .filter(|j| self.read(&size.floor, j.at) >= half + size.wall)
                 .filter_map(|j| Some((score(&j)?, j)))
@@ -327,7 +327,7 @@ fn area(l: &[DVec2]) -> f64 {
 }
 
 /// Distance from the middle of every cell to the nearest cell that is not `on`, or to the border.
-pub(crate) fn distances(nx: usize, ny: usize, on: impl Fn(usize) -> bool + Sync, step: f64) -> Vec<f32> {
+fn distances(nx: usize, ny: usize, on: impl Fn(usize) -> bool + Sync, step: f64) -> Vec<f32> {
     // Along the rows first, then the lower envelope of parabolas down each column.
     let mut d: Vec<f64> = vec![0.0; nx * ny];
     d.par_chunks_mut(nx).enumerate().for_each(|(y, row)| {

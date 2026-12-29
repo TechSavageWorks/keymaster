@@ -164,7 +164,7 @@ fn keyed(m: &TriMesh, o: DVec3, n: DVec3, s: &Settings) -> (Pieces, Vec<joints::
 #[test]
 fn every_shape_and_kind_seals_and_fits() {
     let m = cube(40.0);
-    for shape in [Shape::Square, Shape::Round, Shape::Hex, Shape::DShape, Shape::Slot, Shape::Cross, Shape::Cut] {
+    for shape in [Shape::Square, Shape::Round, Shape::Hex, Shape::DShape, Shape::Slot, Shape::Cross] {
         for kind in [Kind::Peg, Kind::Dowel, Kind::Magnet] {
             for swap in [false, true] {
                 let s = Settings { shape, kind, swap, ..Default::default() };
