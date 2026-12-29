@@ -164,7 +164,8 @@ struct Meshes {
 pub enum Again {
     /// At this plane, only at these spots.
     Flat(DVec3, DVec3, Vec<DVec3>),
-    Painted(Arc<Surface>, Vec<bool>),
+    /// The surface, its colors, and what is painted.
+    Painted(Arc<Surface>, Option<Arc<keymaster_core::color::Coat>>, Vec<bool>),
 }
 
 #[derive(Default)]
@@ -206,7 +207,9 @@ fn find(parts: &[Part]) -> Vec<Spot> {
         let more = |k: usize, not: [usize; 2]| (0..has.len()).filter(|i| !not.contains(i)).any(|i| all[k][i] > 0.04);
         let split = more(0, [i, j]) || more(1, [i, j]);
         let ((a, l), (b, k)) = (has[i], has[j]);
-        let why = if !l.contact.agrees(&k.contact) {
+        let why = if l.contact.settings.kind == Kind::Moving {
+            Some("A joint that moves can't be shaped by hand. Combine both parts to change it, then cut again.")
+        } else if !l.contact.agrees(&k.contact) {
             Some("One of these was turned or resized by itself. Undo that to change the joint.")
         } else if split {
             Some("A later cut runs through this joint. Combine those parts first.")
@@ -314,7 +317,7 @@ fn build(mut c: Change, old: &Link, [a, b]: [&Part; 2]) -> Result<Box<Pair>, Str
     let parts = made.parts.map(|m| {
         let was = [a, b][i];
         let m = m.without_specks(s.thinnest).unwrap_or(m);
-        let mut p = Part::new(was.name.clone(), was.color, m);
+        let mut p = Part::of(&[was], was.name.clone(), was.color, m);
         p.surf.came_from(&was.surf);
         p.id = was.id;
         p.spread = was.spread;
@@ -1018,9 +1021,9 @@ impl App {
                 self.only = only;
                 self.preview();
             }
-            Again::Painted(s, mask) => {
+            Again::Painted(s, coat, mask) => {
                 self.tool = Tool::Paint;
-                self.replace_surface(s);
+                self.replace_surface(s, coat);
                 self.select_all(mask);
             }
         }
@@ -1370,13 +1373,13 @@ impl App {
         let mut items = Vec::new();
         for i in 0..2 {
             let c = PARTS[colors[i] % PARTS.len()];
-            let mut add = |mesh, color: Color32| items.push(Item { mesh, offset: DVec3::ZERO, color: rgba(color), paint: rgba(pal.accent), glow: 0.0, kind: ItemKind::Part, until: None, act: Act::Still });
+            let mut add = |mesh, color: Color32| items.push(Item { mesh, offset: DVec3::ZERO, color: rgba(color), paint: rgba(pal.accent), glow: 0.0, kind: ItemKind::Part, until: None, act: Act::Still, tint: 0.0 });
             // The face is a little lighter, to tell it from the rest.
             add(&m.body[i], c.lerp_to_gamma(Color32::from_gray(if self.dark { 60 } else { 120 }), 0.35));
             add(&m.face[i], c);
         }
         for (g, _, bad) in &m.keys {
-            items.push(Item { mesh: g, offset: DVec3::ZERO, color: rgba(if *bad { pal.bad } else { pal.key }), paint: rgba(pal.accent), glow: 0.0, kind: ItemKind::Key, until: None, act: Act::Still });
+            items.push(Item { mesh: g, offset: DVec3::ZERO, color: rgba(if *bad { pal.bad } else { pal.key }), paint: rgba(pal.accent), glow: 0.0, kind: ItemKind::Key, until: None, act: Act::Still, tint: 0.0 });
         }
         let mut seams = Vec::new();
         for (i, j) in o.joints.iter().enumerate().filter(|_| o.mode == Mode::Keys || bare) {

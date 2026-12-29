@@ -3,10 +3,12 @@
 use crate::joint::Again;
 use crate::several;
 use keymaster_core::chips;
+use keymaster_core::color::{self, Coat, Ink};
 use keymaster_core::cut::{self, Pieces};
 use keymaster_core::flatten::{trimmed, Flat};
 use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::inlay::inlay;
+use keymaster_core::hinge::{self, Style};
 use keymaster_core::joints::{self, Joint, Kind, Settings};
 use keymaster_core::layout::{Layout, Body};
 use keymaster_core::mesh::{Aabb, TriMesh};
@@ -30,6 +32,8 @@ pub struct Part {
     pub name: String,
     pub color: usize,
     pub surf: Arc<Surface>,
+    /// Colors of its triangles, where it has any.
+    pub coat: Option<Arc<Coat>>,
     pub bounds: Aabb,
     /// How far this part stands from its place in the model with the view spread as usual, mm.
     pub spread: DVec3,
@@ -65,6 +69,7 @@ impl Part {
             name,
             color,
             surf,
+            coat: None,
             bounds,
             spread: DVec3::ZERO,
             body,
@@ -77,9 +82,18 @@ impl Part {
             places: vec![],
         }
     }
+    /// A part made from others, with their colors wherever its surface is still theirs.
+    pub fn of(from: &[&Part], name: String, color: usize, m: TriMesh) -> Part {
+        let (m, coat) = color::carried(&coats(from), m);
+        Part { coat: coat.map(Arc::new), ..Part::new(name, color, m) }
+    }
     pub fn mesh(&self) -> &TriMesh {
         &self.surf.m
     }
+}
+
+fn coats<'a>(from: &[&'a Part]) -> Vec<(&'a Surface, Option<&'a Coat>)> {
+    from.iter().map(|p| (&*p.surf, p.coat.as_deref())).collect()
 }
 
 /// One joint between two parts, and what of theirs belongs to it.
@@ -178,6 +192,10 @@ pub struct Plan {
     pub pieces: Pieces,
     pub joints: Vec<Joint>,
     pub settings: Settings,
+    /// The joints are where the person put them.
+    pub by_hand: bool,
+    /// How each joint that moves turns out. Empty where that isn't known.
+    pub reach: Vec<hinge::Reach>,
     /// Room for small keys, measured while one is dragged.
     pub room: joints::Measured,
     pub rings: Vec<Vec<DVec3>>,
@@ -203,6 +221,8 @@ pub struct Plan {
     pub caught: Vec<DVec3>,
     /// How far each piece moves away from where the part stands, to be clear of everything else.
     pub apart: Vec<DVec3>,
+    /// Colors of the pieces, where the part has any.
+    pub inks: Vec<Vec<Ink>>,
 }
 
 /// Whether the parts of a cut can be slid apart, and what it took.
@@ -217,6 +237,18 @@ pub enum Fit {
 }
 
 impl Plan {
+    /// Puts joints that move where the person had them.
+    fn wish(&mut self, l: &[Joint], by: f64) {
+        let faces = &self.pieces.faces;
+        if l.iter().any(|j| j.face >= faces.len()) {
+            return;
+        }
+        let s = &self.surf;
+        self.joints = if by == 0.0 { joints::again(&s.m, &s.tree, faces, l, &self.settings) } else { hinge::turned(&s.m, &s.tree, faces, l, by, &self.settings) };
+        self.reach = hinge::reach(&self.pieces, &self.joints, &self.settings);
+        self.by_hand = true;
+    }
+
     /// Finds where the pieces go when they are shown apart. The largest stays.
     pub fn lay_out(&mut self, from: DVec3, beside: &Beside) {
         let shapes: Vec<Body> = self.pieces.parts.iter().map(Body::new).collect();
@@ -289,6 +321,10 @@ fn roughest(p: &Plan) -> f64 {
 /// face with spikes on both parts. A flat cut through the same seam is taken then, where it takes
 /// off about as much, and the view shows where it leaves the paint.
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
+    if let (Kind::Moving, Spec::Painted { mask, smooth, shift, .. }) = (k.kind, spec) {
+        // Parts only turn and bend against each other where the cut is flat.
+        return planned(s, &Spec::Painted { mask: mask.clone(), smooth: *smooth, flat: true, shift: shift.clone() }, k);
+    }
     if let Spec::Joint { o, n, only, mask, smooth } = spec {
         return at_joint(s, Spec::Plane { o: *o, n: *n, only: only.clone() }, (mask, *smooth), k);
     }
@@ -663,7 +699,8 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
     // run through each other it may still catch, and the person has to know.
     let fit = if fit == Fit::BitStays && k.slide && !slides(&pieces) { Fit::Stuck } else { fit };
     let caught = if fit == Fit::Stuck { slide::ways(&pieces).into_iter().filter(|w| !w.2.free()).flat_map(|w| slide::caught(&pieces, w)).collect() } else { vec![] };
-    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, sunk, filled: 0, layer, stray: stray.get(), left: vec![], fit, stays, caught, edge: vec![], apart: vec![] }, field, crossed))
+    let reach = hinge::reach(&pieces, &joints, k);
+    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), by_hand: false, reach, room: Default::default(), rings, peel, sunk, filled: 0, layer, stray: stray.get(), left: vec![], fit, stays, caught, edge: vec![], apart: vec![], inks: vec![] }, field, crossed))
 }
 
 /// Whether all parts of a cut come off each other.
@@ -757,7 +794,7 @@ pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<Stri
             (f.a, f.b, Arc::new(Link { contact: Contact::new(f, own, &plan.settings), seam: new[i].clone(), keys, rings: rings.clone() }))
         })
         .collect();
-    if plan.settings.kind == Kind::Dowel {
+    if matches!(plan.settings.kind, Kind::Dowel | Kind::Moving) {
         dowel_of.extend(plan.joints.iter().filter(|j| j.problem.is_none() && j.rail == 0.0).map(|j| links[j.face].2.contact.id));
     }
     let mut places = from.places.clone();
@@ -769,7 +806,7 @@ pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<Stri
         .map(|(i, m)| {
             // No part keeps specks: loose bits smaller than the thinnest wall that prints.
             let m = m.without_specks(plan.settings.thinnest).unwrap_or(m);
-            let mut p = Part::new(format!("{} {}", from.name, i + 1), if i == 0 { from.color } else { from.color + i }, m);
+            let mut p = Part::of(&[from], format!("{} {}", from.name, i + 1), if i == 0 { from.color } else { from.color + i }, m);
             p.spread = from.spread + plan.apart.get(i).copied().unwrap_or_default();
             p.seams = seams.clone();
             p.links = from.links.clone();
@@ -788,6 +825,10 @@ pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<Stri
     }
     let mut pins = dowels(from, b.pins, &out, beside);
     pins.iter_mut().zip(dowel_of).for_each(|(p, of)| p.of = of);
+    if plan.settings.kind == Kind::Moving {
+        let what = if plan.settings.moving.style == Style::Hinge { "pin" } else { "ball" };
+        pins.iter_mut().enumerate().for_each(|(i, p)| p.name = format!("{} {what} {}", from.name, i + 1));
+    }
     out.extend(pins);
     (out, b.warnings)
 }
@@ -804,6 +845,7 @@ pub fn dowels(from: &Part, pins: Vec<TriMesh>, parts: &[Part], beside: &Beside) 
         x += b.size().x + 4.0;
         row.append(&m);
         let mut p = Part::new(format!("{} dowel {}", from.name, i + 1), 5, m);
+        p.coat = from.coat.as_ref().map(|c| Arc::new(Coat::all(p.mesh().t.len(), c.main(from.mesh()))));
         p.pin = true;
         out.push(p);
     }
@@ -844,7 +886,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings, 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings: vec![], peel: None, sunk: None, filled: 0, layer: None, stray: false, left: vec![], fit: Fit::Slides, stays: None, caught: vec![], edge: vec![], apart: vec![] };
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), by_hand: false, reach: vec![], room: Default::default(), rings: vec![], peel: None, sunk: None, filled: 0, layer: None, stray: false, left: vec![], fit: Fit::Slides, stays: None, caught: vec![], edge: vec![], apart: vec![], inks: vec![] };
                     let (got, w) = finish(&p, &pl, &Beside::default());
                     warnings.extend(w);
                     next.extend(got);
@@ -898,7 +940,9 @@ pub enum Done {
     /// The walls of a surface thinner than this many millimeters.
     Thin(Arc<Surface>, f64, Option<crate::thinview::Found>),
     /// The paint on a surface was changed by a button or a frame. With a finer mesh, the paint is on that.
-    Painted { on: Arc<Surface>, finer: Option<Arc<Surface>>, mask: Vec<bool> },
+    Painted { on: Arc<Surface>, finer: Option<(Arc<Surface>, Option<Arc<Coat>>)>, mask: Vec<bool> },
+    /// New colors for parts, by their ids and the surfaces they had.
+    Colored(Vec<(u64, Arc<Surface>, Arc<Coat>)>),
     /// Joints that can be changed by hand, for the parts as they were at this stamp.
     Joints(Vec<usize>, Vec<crate::joint::Spot>),
     /// A joint to work on, or why it can't be.
@@ -918,7 +962,9 @@ pub fn load(paths: Vec<PathBuf>, first_color: usize) -> Done {
         match io::load(&p) {
             Err(e) => errors.push(format!("{file}: {e}")),
             Ok(list) => {
+                let from = parts.len();
                 for l in list {
+                    let raw = l.dyes.as_ref().map(|_| l.mesh.clone());
                     let (m, r) = repair::repair(l.mesh);
                     if m.t.is_empty() {
                         errors.push(format!("{file}: nothing solid in it."));
@@ -930,18 +976,44 @@ pub fn load(paths: Vec<PathBuf>, first_color: usize) -> Done {
                     if let Some(s) = r.summary() {
                         notes.push(format!("{}: {s}", l.name));
                     }
-                    parts.push(Part::new(l.name, first_color + parts.len(), m));
+                    notes.extend(l.note.map(|n| format!("{}: {n}", l.name)));
+                    let (m, coat) = match (raw, l.dyes) {
+                        (Some(raw), Some(d)) => color::dressed(&raw, &d, m),
+                        _ => (m, None),
+                    };
+                    parts.push(Part { coat: coat.map(Arc::new), ..Part::new(l.name, first_color + parts.len(), m) });
                 }
+                notes.extend(settled(&mut parts[from..]));
             }
         }
     }
     Done::Loaded { parts, notes, errors }
 }
 
+/// Brings the colors of a file down to as many as really look different, and says so.
+fn settled(parts: &mut [Part]) -> Option<String> {
+    let new = fewer(parts, None);
+    if new.is_empty() {
+        return None;
+    }
+    for (id, _, c) in new {
+        parts.iter_mut().filter(|p| p.id == id).for_each(|p| p.coat = Some(c.clone()));
+    }
+    let n = color::used(parts.iter().filter_map(|p| Some((p.mesh(), p.coat.as_deref()?)))).len();
+    Some(if n == 1 { "The model came with a color. “Color the model” changes it.".into() } else { format!("The model came with {n} colors. “Color the model” changes them.") })
+}
+
+/// New coats for the parts that have one, with so many of the colors their files had.
+pub fn fewer(parts: &[Part], most: Option<usize>) -> Vec<(u64, Arc<Surface>, Arc<Coat>)> {
+    let list: Vec<&Part> = parts.iter().filter(|p| p.coat.is_some()).collect();
+    let on: Vec<(&Surface, &Coat)> = list.iter().map(|p| (&*p.surf, p.coat.as_deref().unwrap())).collect();
+    color::fewer(&on, most).into_iter().zip(&list).map(|(c, p)| (p.id, p.surf.clone(), Arc::new(c))).collect()
+}
+
 pub fn unite(p: &Part) -> Done {
     match solid::unite(p.mesh()) {
         Ok(m) => {
-            let mut q = Part::new(p.name.clone(), p.color, m);
+            let mut q = Part::of(&[p], p.name.clone(), p.color, m);
             q.spread = p.spread;
             q.keys = p.keys.clone();
             q.seams = p.seams.clone();
@@ -992,7 +1064,7 @@ pub fn combine(mut parts: Vec<Part>, beside: &Beside) -> Done {
             (m, format!("Combined {n} parts into one. Their surfaces couldn't be joined, so they stay separate shells inside it."))
         }
     };
-    let mut q = Part::new(shared_name(&parts), parts[0].color, m);
+    let mut q = Part::of(&parts.iter().collect::<Vec<_>>(), shared_name(&parts), parts[0].color, m);
     // It stays where the largest of them stood, unless the others got it into something's way there.
     q.spread = parts[0].spread;
     if q.spread != DVec3::ZERO {
@@ -1037,7 +1109,8 @@ pub fn reopen(parts: Vec<Part>, link: &Link, beside: &Beside) -> Done {
             let mut mask = vec![false; part.mesh().t.len()];
             let s = part.surf.refined(rim, &mut mask).map_or_else(|| part.surf.clone(), Arc::new);
             let mask = (0..s.m.t.len()).map(|t| on(s.m.centroid(t))).collect();
-            Again::Painted(s, mask)
+            let coat = color::matched(&coats(&[&part]), &s.m).map(Arc::new);
+            Again::Painted(s, coat, mask)
         }
     };
     Done::Combined { ids, part, note: "Both parts are together again. Change the cut, then press Cut.".into(), again: Some(again) }
@@ -1052,7 +1125,7 @@ pub fn separate(p: &Part, beside: &Beside) -> Done {
         .into_iter()
         .enumerate()
         .map(|(i, m)| {
-            let mut q = Part::new(format!("{} {}", p.name, i + 1), p.color + i, m);
+            let mut q = Part::of(&[p], format!("{} {}", p.name, i + 1), p.color + i, m);
             q.seams = p.seams.clone();
             q.links = p.links.clone();
             q.places = p.places.clone();
@@ -1072,7 +1145,7 @@ pub fn separate(p: &Part, beside: &Beside) -> Done {
 pub fn flattened(p: &Part, f: &Flat) -> Done {
     let low = |m: &TriMesh| m.v.iter().any(|v| v.z < f.floor);
     let some = |l: &[TriMesh]| l.iter().filter_map(|k| trimmed(k, f.floor)).collect::<Vec<_>>();
-    let mut q = Part::new(p.name.clone(), p.color, f.mesh.clone());
+    let mut q = Part::of(&[p], p.name.clone(), p.color, f.mesh.clone());
     q.spread = p.spread;
     q.surf.came_from(&p.surf);
     q.places = p.places.clone();
@@ -1085,8 +1158,12 @@ pub fn flattened(p: &Part, f: &Flat) -> Done {
             if !cut(s) {
                 return Some(s.clone());
             }
+            // Of a joint that moves, enough has to be left to tell that both sides are there.
+            if s.between.is_some_and(|l| l.iter().any(|p| p.z < f.floor)) {
+                return None;
+            }
             let sheet = s.sheet.as_ref().and_then(|s| trimmed(s, f.floor));
-            Some(Arc::new(Seam { bridge: trimmed(&s.bridge, f.floor)?, keys: some(&s.keys), mends: some(&s.mends), sheet }))
+            Some(Arc::new(Seam { bridge: trimmed(&s.bridge, f.floor)?, keys: some(&s.keys), mends: some(&s.mends), sheet, between: s.between }))
         })
         .collect();
     // A joint that lost something can't be built again from what it was.
@@ -1096,6 +1173,8 @@ pub fn flattened(p: &Part, f: &Flat) -> Done {
 
 pub fn transform(p: &Part, m: DAffine3) -> Done {
     let mut q = Part::new(p.name.clone(), p.color, p.mesh().transformed(&m));
+    // Its triangles stay in the same order.
+    q.coat = p.coat.clone();
     q.spread = m.transform_vector3(p.spread);
     q.pin = p.pin;
     q.places = p.places.iter().map(|k| k.transformed(&m)).collect();
@@ -1128,6 +1207,7 @@ pub enum Format {
 /// Saves next to the target first, so a failed save never harms an existing file.
 pub fn save(parts: Vec<Part>, format: Format, to: PathBuf) -> Done {
     let list: Vec<(String, &TriMesh)> = parts.iter().map(|p| (p.name.clone(), p.mesh())).collect();
+    let colored: Vec<(String, &TriMesh, Option<&Coat>)> = parts.iter().map(|p| (p.name.clone(), p.mesh(), p.coat.as_deref())).collect();
     let write = |to: &PathBuf, f: &dyn Fn(&mut std::fs::File) -> Result<(), String>| -> Result<(), String> {
         let mut tmp = to.clone().into_os_string();
         tmp.push(".part");
@@ -1142,8 +1222,8 @@ pub fn save(parts: Vec<Part>, format: Format, to: PathBuf) -> Done {
         r
     };
     let r = match format {
-        Format::ThreeMf => write(&to, &|f| io::write_3mf_apart(f, &list)),
-        Format::Together => write(&to, &|f| io::write_3mf(f, &list)),
+        Format::ThreeMf => write(&to, &|f| io::write_3mf_colored(f, &colored, true)),
+        Format::Together => write(&to, &|f| io::write_3mf_colored(f, &colored, false)),
         Format::Zip => write(&to, &|f| io::write_zip(f, &list)),
         // One part goes to the named file, several into a folder.
         Format::Stl if list.len() == 1 => write(&to, &|f| {
@@ -1163,8 +1243,11 @@ pub fn save(parts: Vec<Part>, format: Format, to: PathBuf) -> Done {
 pub struct Request {
     pub ticket: u64,
     pub surf: Arc<Surface>,
+    pub coat: Option<Arc<Coat>>,
     pub spec: Spec,
     pub settings: Settings,
+    /// Joints that move as the person put them, and how far to turn them.
+    pub wished: Option<(Vec<Joint>, f64)>,
     /// How far the part stands from its place, and what stands around it.
     pub from: DVec3,
     pub beside: Beside,
@@ -1193,7 +1276,13 @@ impl Previewer {
             };
             let p = guarded(|| {
                 let mut p = plan(&r.surf, &r.spec, &r.settings)?;
+                if let Some((l, by)) = &r.wished {
+                    p.wish(l, *by);
+                }
                 p.lay_out(r.from, &r.beside);
+                if r.coat.is_some() {
+                    p.inks = p.pieces.parts.iter().map(|m| color::matched(&[(&*r.surf, r.coat.as_deref())], m).map_or(vec![], |c| c.now)).collect();
+                }
                 Ok(p)
             });
             let p = p.unwrap_or_else(Err);
@@ -1248,6 +1337,46 @@ mod tests {
         let again = cut(owner, if z > 40.0 { 20.0 } else { 60.0 });
         assert!(again.iter().map(|p| p.keys.len()).sum::<usize>() > n, "old and new keys are all kept");
         assert!(again.iter().all(|p| p.mesh().health().closed() && p.mesh().volume() > 0.0));
+    }
+
+    /// Every side of a box has a color of its own. Parts cut from it keep them, with keys and all,
+    /// turned or not, and the box put together again looks as it did.
+    #[test]
+    fn colors_stay_on_the_parts() {
+        let (red, blue) = (color::ink([200, 30, 30]), color::ink([30, 60, 200]));
+        let m = box_mesh(DVec3::ZERO, DVec3::new(30.0, 30.0, 80.0));
+        let of = |n: DVec3| if n.x.abs() > 0.9 { blue } else if n.z.abs() > 0.9 { color::BARE } else { red };
+        let mut coat = Coat::all(m.t.len(), (color::BARE, color::BARE));
+        for i in [red, blue] {
+            coat.paint((0..m.t.len()).filter(|&t| of(m.normal(t)) == i), i);
+        }
+        let from = Part { coat: Some(Arc::new(coat)), ..Part::new("box".into(), 0, m) };
+        let area = |p: &Part, i: Ink| color::used([(p.mesh(), p.coat.as_deref().expect("a coat"))]).iter().find(|u| u.0 == i).map_or(0.0, |u| u.1);
+        assert!((area(&from, red) - 4800.0).abs() < 1e-6 && (area(&from, blue) - 4800.0).abs() < 1e-6);
+        let right = |p: &Part, turned: bool| {
+            let (m, c, b) = (p.mesh(), p.coat.as_ref().expect("a coat"), p.bounds);
+            assert_eq!(c.now.len(), m.t.len());
+            assert!(m.health().closed() && m.volume() > 0.0);
+            for t in 0..m.t.len() {
+                let (at, n) = (m.centroid(t), m.normal(t));
+                // The outer sides, not what was cut.
+                let out = [n.x.abs() > 0.99 && (at.x - b.min.x).min(b.max.x - at.x) < 1e-6, n.y.abs() > 0.99 && (at.y - b.min.y).min(b.max.y - at.y) < 1e-6];
+                if out[0] || out[1] {
+                    assert_eq!(c.now[t], if out[0] != turned { blue } else { red }, "at {at}");
+                }
+            }
+        };
+        let spec = Spec::Plane { o: DVec3::new(0.0, 0.0, 40.0), n: DVec3::Z, only: vec![] };
+        let plan = plan(&from.surf, &spec, &Settings::default()).unwrap();
+        let parts = finish(&from, &plan, &Beside::default()).0;
+        assert_eq!(parts.len(), 2);
+        parts.iter().for_each(|p| right(p, false));
+        let turn = DAffine3::from_rotation_z(std::f64::consts::FRAC_PI_2);
+        let Done::Replaced { parts: turned, .. } = transform(&parts[0], turn) else { panic!() };
+        right(&turned[0], true);
+        let Done::Combined { part, .. } = combine(parts, &Beside::default()) else { panic!() };
+        right(&part, false);
+        assert!((area(&part, red) - 4800.0).abs() < 1.0 && (area(&part, blue) - 4800.0).abs() < 1.0);
     }
 
     /// A joint found by a click cuts straight through the stub of an arm. The arm comes off at the

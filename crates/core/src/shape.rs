@@ -508,7 +508,8 @@ impl Bench {
                 column(&face.frame, j, o, self.start.step, height, end)
             };
             match joints::kind_of(j, &s) {
-                Kind::None => {}
+                // The app doesn't open those.
+                Kind::None | Kind::Moving => {}
                 Kind::Peg => {
                     let peg = joints::form(j, &s, j.width, 0.02);
                     if j.swapped(&s) {
@@ -742,7 +743,7 @@ impl Bench {
         let face = CutFace { relief: None, ..self.contact.face.clone() };
         let (face, a, b) = pocket::walled(&face, [a, b], &self.whole, walls, left).ok_or(SORRY)?;
         let contact = Contact { face: face.clone(), joints: vec![], settings: s.clone(), id: self.contact.id };
-        let seam = Seam { keys: vec![], sheet: None, bridge: face.fill.clone().ok_or(SORRY)?, mends: self.old.mends.clone() };
+        let seam = Seam { keys: vec![], sheet: None, bridge: face.fill.clone().ok_or(SORRY)?, mends: self.old.mends.clone(), between: None };
         let next = Bench::open(&a, &b, &contact, &seam, others)?;
         let was = Relief { t: t.to_vec(), ..self.start.clone() };
         let t = (0..next.start.t.len()).map(|k| {

@@ -87,6 +87,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             "outline" => Tool::Outline,
             "printer" => Tool::Printer,
             "joint" => Tool::Joint,
+            "color" => Tool::Color,
             "flatten" => Tool::Flatten,
             _ => Tool::Plane,
         }),
@@ -214,6 +215,19 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             a.prefs.kind = n(1) as u8;
             a.refresh_keys();
         }
+        // ball, hinge or turn, then how far it bends.
+        "moving" => {
+            a.prefs.kind = 4;
+            a.prefs.move_style = match w[1] {
+                "hinge" => 1,
+                "turn" => 2,
+                _ => 0,
+            };
+            if w.len() > 2 {
+                *(if w[1] == "hinge" { &mut a.prefs.hinge_bend } else { &mut a.prefs.ball_bend }) = n(2);
+            }
+            a.refresh_keys();
+        }
         "shape" => {
             a.prefs.shape = n(1) as u8;
             a.refresh_keys();
@@ -279,6 +293,13 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             let p = a.view.lerp_inside(eframe::egui::vec2(n(1) as f32, n(2) as f32));
             a.feed.0.push(eframe::egui::Event::PointerMoved(p));
             s.mouse = p;
+        }
+        // Moves the pointer to a planned key, and so many points beside it.
+        "on-key" => {
+            if let Some(p) = a.key_dots(a.view).get(n(1) as usize) {
+                s.mouse = *p + eframe::egui::vec2(n(2) as f32, n(3) as f32);
+                a.feed.0.push(eframe::egui::Event::PointerMoved(s.mouse));
+            }
         }
         "window" => a.ctx.send_viewport_cmd(ViewportCommand::InnerSize(eframe::egui::vec2(n(1) as f32, n(2) as f32))),
         "press" | "release" => a.feed.0.push(eframe::egui::Event::PointerButton {
@@ -348,6 +369,30 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         "move-cut" => a.leave_joint(crate::joint::Next::Recut),
         "joint-done" => a.leave_joint(crate::joint::Next::List),
         "erase" => a.erase = n(1) > 0.0,
+        // The color to paint with, as RRGGBB, then what to give it to.
+        "ink" => {
+            if let Some(i) = w.get(1).and_then(|c| keymaster_core::color::from_hex(c)) {
+                a.prefs.ink = keymaster_core::color::rgb(i);
+            }
+        }
+        "color-whole" => a.color_whole(),
+        "color-selection" => a.color_selection(),
+        "color-cut" => a.cut_off_ink(a.ink()),
+        "color-to" => {
+            let to = w.get(1).and_then(|c| keymaster_core::color::from_hex(c)).unwrap_or(0);
+            a.swap_ink(a.ink(), to);
+        }
+        "fewer-colors" => a.fewer_inks(n(1) as usize),
+        "show-colors" => a.colors = n(1) > 0.0,
+        "colors" => {
+            a.count_inks();
+            let l: Vec<String> = a.inks_used().iter().map(|(i, area)| format!("{} {area:.0} mm2", keymaster_core::color::hex(*i))).collect();
+            s.note(&format!("  {} colors: {}", l.len(), l.join(", ")));
+        }
+        "some-color" => {
+            let bare = a.parts.iter().filter(|p| !p.pin && p.coat.is_none()).count();
+            s.note(&if bare == 0 { "  every part has color".into() } else { format!("  Err({bare} parts without color)") });
+        }
         // The nozzle, for filament.
         "nozzle" => {
             a.prefs.suit(false);

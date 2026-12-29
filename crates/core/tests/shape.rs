@@ -363,6 +363,37 @@ fn keys_can_be_reshaped_by_their_points() {
     }
 }
 
+/// The brush works right up to the wall of a pocket, which has solid all round it.
+#[test]
+fn the_floor_of_a_pocket_can_be_shaped_up_to_its_wall() {
+    for s in materials() {
+        let wall = box_mesh(DVec3::new(-14.0, -14.0, -10.0), DVec3::new(14.0, 14.0, 0.0));
+        let whole = solid::combine(&wall, &[box_mesh(DVec3::new(-6.0, -5.0, -2.0), DVec3::new(6.0, 5.0, 24.0))], &[]).unwrap();
+        let o = open(whole, DVec3::Z * 0.02, DVec3::Z, &s, true);
+        let b = bench(&o);
+        let walls = o.contact.face.sunk.as_ref().expect("no pocket").walls[0].at.clone();
+        for by in [0.3, -0.3] {
+            let mut t = b.start.t.clone();
+            for i in 0..12 {
+                b.dab(&mut t, Brush::Push, DVec2::new(4.6, i as f64 * 0.5 - 3.0), 2.0, by);
+            }
+            // Digging follows the brush up to the wall. Raising stops below the ledge, but nothing
+            // stays flat there.
+            let moved = |x: f64| {
+                let i = (0..b.start.t.len()).min_by(|p, q| b.start.node(*p).distance(DVec2::new(x, 0.0)).total_cmp(&b.start.node(*q).distance(DVec2::new(x, 0.0)))).unwrap();
+                (b.settled(&t)[i] - b.settled(&b.start.t)[i]).abs()
+            };
+            let side = walls.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+            let least = if by > 0.0 { moved(4.6) * 0.4 } else { 0.15 };
+            assert!(moved(side - 0.4) > least && moved(4.6) > 0.5, "{by}: {} of {}", moved(side - 0.4), moved(4.6));
+            let n = b.build(&t, &o.contact.joints, &s).unwrap();
+            right(&o.whole, &n, "up to the wall");
+            let again = Bench::open(&n.parts[0], &n.parts[1], &n.contact, &n.seam, &[]).unwrap();
+            near(again.whole.volume(), o.whole.volume(), 0.2, "opened again");
+        }
+    }
+}
+
 /// The walls of a pocket move, whatever was shaped on its floor and whichever keys stand there.
 #[test]
 fn the_walls_of_a_pocket_can_be_moved() {

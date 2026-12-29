@@ -246,7 +246,9 @@ fn inner(l: &[Vec<DVec2>], by: f64) -> Option<Vec<Vec<DVec2>>> {
     let (w, h) = ((size.x / cell).ceil() as usize + 5, (size.y / cell).ceil() as usize + 5);
     let mut grid = Grid { o: lo - DVec2::splat(cell * 2.0), cell, w, h, g: vec![] };
     grid.g = (0..w * h).into_par_iter().map(|i| cap::clearance(grid.at(i), l)).collect();
-    outlined(&grid, by)
+    // With a real corner where the hole has none, it would run into the other part.
+    let fits = |o: &Vec<Vec<DVec2>>| o.iter().flatten().all(|p| cap::clearance(*p, l) > by * 0.7);
+    outlined(&grid, by, true).filter(fits).or_else(|| outlined(&grid, by, false))
 }
 
 /// The same solid a hair larger all round.
@@ -407,7 +409,8 @@ fn planned(f: &CutFace, goes: (&TriMesh, &Bvh), takes: (&TriMesh, &Bvh), r: &Rec
     let core = largest(&grid, wide)?;
     let g: Vec<f64> = (0..w * h).into_par_iter().map(|i| if grid.g[i] > 0.0 { grid.g[i].min(wide * 2.0 - far(grid.at(i), &core)) } else { grid.g[i] }).collect();
     grid.g = g;
-    let (hole, plug) = (outlined(&grid, 0.0)?, outlined(&grid, r.gap)?);
+    let hole = outlined(&grid, 0.0, true)?;
+    let plug = inner(&hole, r.gap)?;
 
     let (mut near, mut all) = (0.0, 0.0);
     for l in &f.outline {
@@ -525,7 +528,7 @@ fn largest(grid: &Grid, by: f64) -> Option<Vec<DVec2>> {
 }
 
 /// The lines where the grid crosses a value: the outline, then the holes in it.
-fn outlined(grid: &Grid, by: f64) -> Option<Vec<Vec<DVec2>>> {
+fn outlined(grid: &Grid, by: f64, corners: bool) -> Option<Vec<Vec<DVec2>>> {
     let (w, h) = (grid.w, grid.h);
     // Corners of the line lie on sides of the grid, named after their first spot.
     let mut next: HashMap<usize, usize> = HashMap::new();
@@ -558,7 +561,8 @@ fn outlined(grid: &Grid, by: f64) -> Option<Vec<Vec<DVec2>>> {
             l.push(place(at));
             at = n;
         }
-        let l = sharp(&plain(&l), grid.cell);
+        let l = plain(&l);
+        let l = if corners { sharp(&l, grid.cell) } else { l };
         if l.len() > 2 && cap::signed_area(&l).abs() > grid.cell * grid.cell * 4.0 {
             loops.push(l);
         }
