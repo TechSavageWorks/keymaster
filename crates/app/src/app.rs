@@ -37,6 +37,8 @@ pub enum Tool {
     Printer,
     /// Changes the cut between two parts after it was made.
     Joint,
+    /// Trims the bottom flat for the print bed.
+    Flatten,
 }
 
 impl Tool {
@@ -358,6 +360,7 @@ pub struct App {
     pub section: Option<Section>,
     pub thin: crate::thinview::ThinView,
     pub joinery: crate::joint::Joinery,
+    pub flat: crate::flatten::Flattening,
 
     previewer: Previewer,
     ticket: u64,
@@ -453,6 +456,7 @@ impl App {
             section: None,
             thin: Default::default(),
             joinery: Default::default(),
+            flat: Default::default(),
             previewer: Previewer::new(move || wake.request_repaint()),
             ticket: 0,
             answered: 0,
@@ -534,7 +538,7 @@ impl App {
 
     pub fn poll(&mut self) {
         while let Ok(d) = self.jobs.1.try_recv() {
-            if !matches!(d, Done::Update(_) | Done::Parts(..) | Done::Thin(..) | Done::Folds | Done::Missed { .. } | Done::Joints(..) | Done::Shaped(..)) {
+            if !matches!(d, Done::Update(_) | Done::Parts(..) | Done::Thin(..) | Done::Folds | Done::Missed { .. } | Done::Joints(..) | Done::Shaped(..) | Done::Flat(..)) {
                 self.busy = None;
             }
             match d {
@@ -581,6 +585,7 @@ impl App {
                 Done::Joints(stamp, list) => self.joints_found(stamp, list),
                 Done::Opened(r) => self.joint_opened(r),
                 Done::Shaped(t, r) => self.joint_shaped(t, r),
+                Done::Flat(s, a, r) => self.flat_found(&s, a, r),
                 Done::Combined { ids, mut part, note, again } => {
                     self.remember();
                     let id = part.id;
@@ -847,7 +852,13 @@ impl App {
             self.enter_joints();
         }
         let was = self.tool;
+        if was == Tool::Flatten {
+            self.leave_flatten();
+        }
         self.tool = t;
+        if t == Tool::Flatten {
+            self.enter_flatten();
+        }
         self.erase = false;
         self.placing_key = false;
         if !(t.painting() && was.painting()) {
@@ -1564,6 +1575,7 @@ impl App {
             Tool::Part | Tool::Slice | Tool::Paint | Tool::Outline => self.paint.as_ref().is_some_and(|p| p.any() || !p.stops.is_empty()),
             Tool::Plane | Tool::Printer => true,
             Tool::Joint => self.joinery.open.is_some(),
+            Tool::Flatten => self.flat.by > 0.0,
         })
     }
 
@@ -1603,6 +1615,7 @@ impl App {
             }
             Tool::Printer => self.count_grid(),
             Tool::Joint => self.let_go(),
+            Tool::Flatten => self.set_flat(0.0),
         }
     }
 
@@ -1736,6 +1749,7 @@ impl eframe::App for App {
         self.poll();
         self.resync_joint();
         self.find_joints();
+        self.follow_flat();
         crate::script::step(self);
         self.keys_and_drops();
         self.panels(ui);
