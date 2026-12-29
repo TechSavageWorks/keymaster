@@ -154,6 +154,31 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             }
             a.preview();
         }
+        // The button that lets the line be dragged with any tool, and how much of it follows.
+        "drag-seam" => a.tugging = n(1) > 0.0,
+        "follow" => a.prefs.follow = n(1),
+        // Moves the pointer to a spot on the line that can be seen, as a share of the way round.
+        "on-seam" => {
+            if let Some(p) = a.seam_spot(n(1)) {
+                a.feed.0.push(eframe::egui::Event::PointerMoved(p));
+                s.mouse = p;
+            } else {
+                s.note("  Err(no line to drag)");
+            }
+        }
+        // Moves the pointer by so many points.
+        "mouse-by" => {
+            s.mouse += eframe::egui::vec2(n(1) as f32, n(2) as f32);
+            a.feed.0.push(eframe::egui::Event::PointerMoved(s.mouse));
+        }
+        "pulls" => {
+            let t = a.paint.as_ref().map_or("none".into(), |p| p.pulls.iter().map(|p| format!("{:.2} mm, {:.1} follow", p.by, p.reach)).collect::<Vec<_>>().join("; "));
+            s.note(&format!("  pulls: {t}"));
+        }
+        "plug" => {
+            (a.prefs.plug_height, a.prefs.plug_lean, a.prefs.plug_share) = (n(1), n(2), n(3));
+            a.refresh_keys();
+        }
         "sturdy" => {
             a.prefs.sturdy = n(1) > 0.0;
             // Any more than 1 is the depth in hundredths of a millimeter.

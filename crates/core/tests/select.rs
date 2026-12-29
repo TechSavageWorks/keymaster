@@ -512,3 +512,73 @@ fn slivers_do_not_lead_the_seam_astray() {
         }
     }
 }
+
+/// A dragged seam runs through the spot it was dragged to, stays where it was further away and on
+/// the other side of a thin wall, and both parts are solid.
+#[test]
+fn dragging_a_seam_over_a_spike_leaves_no_crumbs() {
+    use keymaster_core::cut::rings;
+    // A post with a spike beside the seam, and the pointer on all kinds of spots of it.
+    let r = |z: f64| if (z - 4.0).abs() < 1.0 { 1.0 } else { 0.0 };
+    let n = 64u32;
+    let rows = 81u32;
+    let at = |i: u32, k: u32| {
+        let (a, z) = (std::f64::consts::TAU * i as f64 / n as f64, k as f64 * 0.5 - 20.0);
+        let spike = r(z) * (1.0 - (z - 4.0).abs()) * (1.0 - (i as f64 - 32.0).abs() / 3.0).max(0.0) * 9.0;
+        DVec3::new(a.cos() * (6.0 + spike), a.sin() * (6.0 + spike), z)
+    };
+    let mut m = TriMesh::default();
+    (0..rows).for_each(|k| (0..n).for_each(|i| m.v.push(at(i, k))));
+    m.v.extend([DVec3::Z * -20.0, DVec3::Z * 20.0]);
+    for i in 0..n {
+        let j = (i + 1) % n;
+        for k in 0..rows - 1 {
+            let (a, b, c, d) = (k * n + i, k * n + j, (k + 1) * n + j, (k + 1) * n + i);
+            m.t.extend([[a, b, c], [a, c, d]]);
+        }
+        m.t.extend([[j, i, rows * n], [(rows - 1) * n + i, (rows - 1) * n + j, rows * n + 1]]);
+    }
+    assert_solid(&m, "post");
+    let coarse = Surface::new(m);
+    let s = Surface::new(coarse.refine(|_, _| 0.6, &mut vec![false; coarse.m.t.len()]).unwrap());
+    let on: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t).z > 0.0).collect();
+    let now = s.seam_moved(&on, 14, 0.0);
+    let away = s.away(&now, 15.0);
+    for out in [0.0, 2.0, 4.0, 6.0, 7.5, 8.8] {
+        for z in [3.0, 4.0, 5.0] {
+            let Some(p) = s.pull_to(&away, DVec3::new(-6.0 - out, 0.0, z), 3.0) else { continue };
+            let mut f = now.clone();
+            s.pull(&mut f, &away, &p);
+            assert_eq!(rings(&s.m, &s.nb, &f).len(), 1, "{out} mm out at {z}");
+        }
+    }
+}
+
+#[test]
+fn a_seam_can_be_dragged() {
+    use keymaster_core::cut::rings;
+    use keymaster_core::select::Shift;
+    let coarse = Surface::new(keymaster_core::mesh::box_mesh(DVec3::new(-20.0, -1.0, -20.0), DVec3::new(20.0, 1.0, 20.0)));
+    let s = Surface::new(coarse.refine(|_, _| 1.0, &mut vec![false; coarse.m.t.len()]).unwrap());
+    let on: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t).z > 0.0).collect();
+    let far = |f: &[f64], p: DVec3| rings(&s.m, &s.nb, f).iter().flat_map(|r| &r.p).map(|q| q.distance(p)).fold(f64::INFINITY, f64::min);
+    let mut shift = Shift::default();
+    let mut now = s.seam_moved(&on, 14, 0.0);
+    for (x, z, reach) in [(0.0, -4.0, 6.0), (0.0, 3.0, 6.0), (12.0, 7.0, 4.0)] {
+        let to = DVec3::new(x, -1.0, z);
+        let away = s.away(&now, 15.0);
+        let p = s.pull_to(&away, to, reach).unwrap();
+        s.pull(&mut now, &away, &p);
+        shift.pulls.push(p);
+        assert!(far(&now, to) < 0.3, "{to}: the line is {:.2} away", far(&now, to));
+        let whole = s.seam_moved(&on, 14, &shift);
+        assert!(far(&whole, to) < 0.3, "{to}: the cut is {:.2} away", far(&whole, to));
+        assert_eq!(rings(&s.m, &s.nb, &whole).len(), 1, "still one seam");
+        let (p, _) = cut_painted(&s, &whole).unwrap();
+        assert_eq!(p.parts.len(), 2);
+        p.parts.iter().for_each(|m| assert_solid(m, "dragged"));
+        near(p.parts.iter().map(|m| m.volume()).sum(), s.m.volume(), 1e-6, "volume");
+    }
+    let end = s.seam_moved(&on, 14, &shift);
+    assert!(far(&end, DVec3::new(-15.0, -1.0, 0.0)) < 0.3 && far(&end, DVec3::new(0.0, 1.0, 0.0)) < 0.3, "the rest stays");
+}

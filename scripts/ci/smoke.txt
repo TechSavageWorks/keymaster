@@ -70,6 +70,15 @@ dab 0 200 118 0 -1 0
 dab 200 -20 118 -1 0 0
 dab -200 -20 118 1 0 0
 preview
+# Take the line with the mouse and drag it.
+drag-seam 1
+on-seam 0.3
+press
+mouse-by 0 12
+wait
+release
+pulls
+undo
 clear
 # Fill, grow, shrink, missed spots, and a box around what is seen.
 brush-kind 2
@@ -114,6 +123,8 @@ wait
 painted
 hold
 clear
+# One key per cut, in its outline.
+shape 6
 tool printer
 bed 100 100 100
 cut
