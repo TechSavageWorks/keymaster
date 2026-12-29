@@ -95,7 +95,8 @@ pub struct Item<'a> {
     pub color: [f32; 4],
     /// Color of painted triangles.
     pub paint: [f32; 4],
-    /// How strongly the whole mesh takes the highlight color, 0 to 1.
+    /// How strongly the whole mesh takes the highlight color, 0 to 1. Below zero, its own color
+    /// without shadows.
     pub glow: f32,
     pub kind: ItemKind,
     /// Color the triangles a part is cut at only up to this plane: its normal, toward the color, and

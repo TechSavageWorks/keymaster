@@ -11,7 +11,7 @@ use keymaster_core::joints::{self, Kind, Settings, Shape};
 use keymaster_core::layout::USUAL;
 use keymaster_core::mesh::{Aabb, TriMesh};
 use keymaster_core::picks::Picks;
-use keymaster_core::select::Surface;
+use keymaster_core::select::{Pull, Shift, Surface};
 use keymaster_core::{fit, joints::Joint};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -37,6 +37,8 @@ pub enum Tool {
     Printer,
     /// Changes the cut between two parts after it was made.
     Joint,
+    /// Trims the bottom flat for the print bed.
+    Flatten,
 }
 
 impl Tool {
@@ -89,6 +91,10 @@ pub struct Prefs {
     pub length: f64,
     pub gap: f64,
     pub taper: f64,
+    /// A key in the shape of the cut: how high, how much its sides lean, and how large, percent.
+    pub plug_height: f64,
+    pub plug_lean: f64,
+    pub plug_share: f64,
     pub wall: f64,
     pub magnet_width: f64,
     pub magnet_height: f64,
@@ -103,6 +109,8 @@ pub struct Prefs {
     /// Box and Lasso also take what is hidden behind.
     pub behind: bool,
     pub smooth: f64,
+    /// How much of the line follows where the seam is dragged, mm to each side.
+    pub follow: f64,
     pub flat: bool,
     /// Lets a part into the other one, in a pocket of its own shape.
     pub sturdy: bool,
@@ -146,6 +154,9 @@ impl Default for Prefs {
             length: k.length_ratio,
             gap: joints::RESIN.gap,
             taper: k.taper,
+            plug_height: k.plug_height,
+            plug_lean: k.plug_lean,
+            plug_share: k.plug_share * 100.0,
             wall: joints::RESIN.wall,
             magnet_width: k.magnet_width,
             magnet_height: k.magnet_height,
@@ -156,6 +167,7 @@ impl Default for Prefs {
             gap_width: 4.0,
             behind: false,
             smooth: 14.0,
+            follow: 6.0,
             flat: false,
             sturdy: true,
             pocket: 0.0,
@@ -179,13 +191,14 @@ impl Default for Prefs {
 
 pub const KINDS: [(Kind, &str); 4] =
     [(Kind::Peg, "Pegs"), (Kind::Dowel, "Dowels"), (Kind::Magnet, "Magnets"), (Kind::None, "None")];
-pub const SHAPES: [(Shape, &str); 6] = [
+pub const SHAPES: [(Shape, &str); 7] = [
     (Shape::Square, "Square"),
     (Shape::Round, "Round"),
     (Shape::Hex, "Hexagon"),
     (Shape::DShape, "D shape"),
     (Shape::Slot, "Slot"),
     (Shape::Cross, "Cross"),
+    (Shape::Cut, "Like the cut"),
 ];
 
 impl Prefs {
@@ -219,6 +232,9 @@ impl Prefs {
             length_ratio: self.length,
             gap: self.gap,
             taper: self.taper,
+            plug_height: self.plug_height,
+            plug_lean: self.plug_lean,
+            plug_share: self.plug_share / 100.0,
             wall: self.wall,
             thinnest: self.material().thinnest,
             recess: if self.sturdy { self.pocket_depth() } else { 0.0 },
@@ -235,9 +251,11 @@ pub struct Paint {
     /// Surface the mask belongs to.
     pub surf: Arc<Surface>,
     pub mask: Vec<bool>,
-    pub undo: Vec<(Arc<Surface>, Vec<bool>)>,
+    pub undo: Vec<(Arc<Surface>, Vec<bool>, Vec<Pull>)>,
     /// How far the seam is moved outward from the edge of the paint, mm.
     pub shift: f64,
+    /// Places where it was dragged by hand.
+    pub pulls: Vec<Pull>,
     /// The part may come off in two, where it would get stuck in one.
     pub two: bool,
     /// Corners clicked with the outline tool.
@@ -262,7 +280,22 @@ pub struct Paint {
 
 impl Paint {
     fn new(s: &Arc<Surface>) -> Paint {
-        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], shift: 0.0, two: false, stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, framed: None, looking: false, missed: Default::default(), marked: false, asked: false }
+        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], shift: 0.0, pulls: vec![], two: false, stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, framed: None, looking: false, missed: Default::default(), marked: false, asked: false }
+    }
+    /// Puts the seam back on the edge of the paint.
+    pub fn unshift(&mut self) {
+        self.shift = 0.0;
+        self.pulls.clear();
+    }
+    pub fn moved(&self) -> bool {
+        self.shift != 0.0 || !self.pulls.is_empty()
+    }
+    /// Where the paint was changed, the seam follows that again.
+    fn let_go(&mut self, changed: impl Iterator<Item = usize>) {
+        if !self.pulls.is_empty() {
+            let m = &self.surf.m;
+            changed.for_each(|t| self.pulls.retain(|p| m.centroid(t).distance(p.at) > p.reach));
+        }
     }
     pub fn any(&self) -> bool {
         self.mask.iter().any(|m| *m)
@@ -358,12 +391,16 @@ pub struct App {
     pub section: Option<Section>,
     pub thin: crate::thinview::ThinView,
     pub joinery: crate::joint::Joinery,
+    pub flat: crate::flatten::Flattening,
 
     previewer: Previewer,
     ticket: u64,
     answered: u64,
     pub ready: Option<Result<Ready, String>>,
     pub placing_key: bool,
+    /// The line can be dragged, whatever the tool.
+    pub tugging: bool,
+    pub tug: Option<crate::tug::Tug>,
     /// Keys were moved by hand, so they stay put while settings change.
     pub keys_by_hand: bool,
 
@@ -453,11 +490,14 @@ impl App {
             section: None,
             thin: Default::default(),
             joinery: Default::default(),
+            flat: Default::default(),
             previewer: Previewer::new(move || wake.request_repaint()),
             ticket: 0,
             answered: 0,
             ready: None,
             placing_key: false,
+            tugging: false,
+            tug: None,
             keys_by_hand: false,
             jobs: std::sync::mpsc::channel(),
             busy: None,
@@ -534,7 +574,7 @@ impl App {
 
     pub fn poll(&mut self) {
         while let Ok(d) = self.jobs.1.try_recv() {
-            if !matches!(d, Done::Update(_) | Done::Parts(..) | Done::Thin(..) | Done::Folds | Done::Missed { .. } | Done::Joints(..) | Done::Shaped(..)) {
+            if !matches!(d, Done::Update(_) | Done::Parts(..) | Done::Thin(..) | Done::Folds | Done::Missed { .. } | Done::Joints(..) | Done::Shaped(..) | Done::Flat(..)) {
                 self.busy = None;
             }
             match d {
@@ -581,6 +621,7 @@ impl App {
                 Done::Joints(stamp, list) => self.joints_found(stamp, list),
                 Done::Opened(r) => self.joint_opened(r),
                 Done::Shaped(t, r) => self.joint_shaped(t, r),
+                Done::Flat(s, a, r) => self.flat_found(&s, a, r),
                 Done::Combined { ids, mut part, note, again } => {
                     self.remember();
                     let id = part.id;
@@ -721,7 +762,7 @@ impl App {
             return;
         }
         if self.tool.painting() || self.tool.picking() {
-            if let Some((s, mask)) = self.paint.as_mut().and_then(|p| p.undo.pop()) {
+            if let Some((s, mask, pulls)) = self.paint.as_mut().and_then(|p| p.undo.pop()) {
                 if self.tool.picking() {
                     self.natural.choice = None;
                     self.plane = None;
@@ -733,6 +774,7 @@ impl App {
                 p.line.clear();
                 p.surf = s.clone();
                 p.mask = mask;
+                p.pulls = pulls;
                 self.replace_surface(s);
                 self.repaint_mask();
                 self.look_over(false);
@@ -777,6 +819,8 @@ impl App {
         self.only.clear();
         self.ready = None;
         self.placing_key = false;
+        self.tugging = false;
+        self.tug = None;
         self.scale = 100.0;
         self.plane = None;
         self.trim_gpu();
@@ -847,9 +891,17 @@ impl App {
             self.enter_joints();
         }
         let was = self.tool;
+        if was == Tool::Flatten {
+            self.leave_flatten();
+        }
         self.tool = t;
+        if t == Tool::Flatten {
+            self.enter_flatten();
+        }
         self.erase = false;
         self.placing_key = false;
+        self.tugging = false;
+        self.tug = None;
         if !(t.painting() && was.painting()) {
             self.ready = None;
         }
@@ -894,7 +946,7 @@ impl App {
                 mask: Arc::new(p.mask.clone()),
                 smooth: self.prefs.smooth as usize,
                 flat: self.prefs.flat,
-                shift: p.shift,
+                shift: Shift { by: p.shift, pulls: p.pulls.clone() },
             }),
             _ => None,
         };
@@ -1145,6 +1197,7 @@ impl App {
         // Large figures want sturdier keys: about a twentieth of the longest side.
         let s = bounds(&self.parts).size().max_element();
         self.prefs.largest = (s * 0.05).clamp(4.0, 16.0).round();
+        self.prefs.follow = (s * 0.06).clamp(1.0, 40.0);
         self.prefs.brush_size = (s * 0.03).clamp(0.5, 20.0);
     }
 
@@ -1193,7 +1246,7 @@ impl App {
     pub fn begin_paint(&mut self) {
         self.folds.done.clear();
         if let Some(p) = self.paint_on() {
-            let s = (p.surf.clone(), p.mask.clone());
+            let s = (p.surf.clone(), p.mask.clone(), p.pulls.clone());
             p.undo.push(s);
             p.grown = 0;
             if p.undo.len() > 30 {
@@ -1212,7 +1265,7 @@ impl App {
         self.trim_gpu();
     }
 
-    fn refine(&mut self, longest: impl Fn(&TriMesh, usize) -> f64) -> bool {
+    pub fn refine(&mut self, longest: impl Fn(&TriMesh, usize) -> f64) -> bool {
         let Some(p) = self.paint_on() else { return false };
         let Some(s) = p.surf.clone().refined(longest, &mut p.mask) else { return false };
         let s = Arc::new(s);
@@ -1300,6 +1353,7 @@ impl App {
     fn dab_on(&mut self, tris: Vec<usize>, erase: bool) {
         let Some(p) = self.paint.as_mut().filter(|_| !tris.is_empty()) else { return };
         tris.iter().for_each(|&t| p.mask[t] = !erase);
+        p.let_go(tris.iter().copied());
         p.changes += 1;
         if tris.len() > 20_000 {
             self.repaint_mask();
@@ -1313,7 +1367,12 @@ impl App {
         if let Some(p) = &mut self.paint {
             p.mask.iter_mut().for_each(|m| *m = f(*m));
             // On swapped sides the same place is the other way.
-            p.shift = if !p.any() { 0.0 } else if f(false) { -p.shift } else { p.shift };
+            if !p.any() {
+                p.unshift();
+            } else if f(false) {
+                p.shift = -p.shift;
+                p.pulls.iter_mut().for_each(|p| p.by = -p.by);
+            }
             p.stops.clear();
             p.line.clear();
         }
@@ -1375,7 +1434,7 @@ impl App {
             self.begin_paint();
             if let Some(p) = &mut self.paint {
                 p.mask.fill(false);
-                p.shift = 0.0;
+                p.unshift();
             }
             self.look_over(false);
             self.repaint_mask();
@@ -1387,7 +1446,7 @@ impl App {
         self.begin_paint();
         let Some(p) = self.paint.as_mut().filter(|p| p.mask.len() == mask.len()) else { return };
         p.mask = mask;
-        p.shift = 0.0;
+        p.unshift();
         self.look_over(false);
         self.repaint_mask();
         self.preview();
@@ -1472,9 +1531,17 @@ impl App {
         self.begin_paint();
         if let Some(p) = &mut self.paint {
             p.grown = grown;
-            p.mask = mask;
-            if let Some(s) = finer {
+            let was = std::mem::replace(&mut p.mask, mask);
+            if let Some(s) = &finer {
                 p.surf = s.clone();
+            }
+            if !p.pulls.is_empty() {
+                let near = |t: &usize| p.pulls.iter().any(|q| p.surf.m.centroid(*t).distance(q.at) < q.reach);
+                let was = |t: usize| if finer.is_none() { was[t] } else { on.tree.nearest(&on.m, p.surf.m.centroid(t)).is_some_and(|h| was[h.tri]) };
+                let new: Vec<usize> = (0..p.mask.len()).filter(near).filter(|&t| was(t) != p.mask[t]).collect();
+                p.let_go(new.into_iter());
+            }
+            if let Some(s) = finer {
                 self.replace_surface(s);
             }
         }
@@ -1559,11 +1626,12 @@ impl App {
 
     /// Whether there is anything to clear.
     pub fn can_clear(&self) -> bool {
-        self.busy.is_none() && !self.parts.is_empty() && (self.placing_key || !self.also.is_empty() || match self.tool {
+        self.busy.is_none() && !self.parts.is_empty() && (self.placing_key || self.tugging || !self.also.is_empty() || match self.tool {
             Tool::Part | Tool::Slice if self.plane.is_some() => true,
             Tool::Part | Tool::Slice | Tool::Paint | Tool::Outline => self.paint.as_ref().is_some_and(|p| p.any() || !p.stops.is_empty()),
             Tool::Plane | Tool::Printer => true,
             Tool::Joint => self.joinery.open.is_some(),
+            Tool::Flatten => self.flat.by > 0.0,
         })
     }
 
@@ -1573,7 +1641,7 @@ impl App {
         if !self.can_clear() {
             return;
         }
-        if std::mem::take(&mut self.placing_key) {
+        if std::mem::take(&mut self.placing_key) || std::mem::take(&mut self.tugging) {
             return;
         }
         if !self.also.is_empty() {
@@ -1603,6 +1671,7 @@ impl App {
             }
             Tool::Printer => self.count_grid(),
             Tool::Joint => self.let_go(),
+            Tool::Flatten => self.set_flat(0.0),
         }
     }
 
@@ -1734,8 +1803,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.dark = ui.visuals().dark_mode;
         self.poll();
+        self.follow_tug();
         self.resync_joint();
         self.find_joints();
+        self.follow_flat();
         crate::script::step(self);
         self.keys_and_drops();
         self.panels(ui);

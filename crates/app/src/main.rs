@@ -3,6 +3,7 @@
 
 mod app;
 mod camera;
+mod flatten;
 mod folds;
 mod joint;
 mod model;
@@ -14,6 +15,7 @@ mod script;
 mod several;
 mod theme;
 mod thinview;
+mod tug;
 mod update;
 mod viewport;
 
