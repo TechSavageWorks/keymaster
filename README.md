@@ -126,7 +126,7 @@ For filament printers that change colors.
 <details>
 <summary>Coloring the model for filament</summary>
 
-<img src="docs/images/color.png" alt="The sample dragon in green, red, cream and gray with the Color the model tool open. A brush gives the chest another color, beside the list of colors on the model">
+<img src="docs/images/color.png" alt="The sample dragon with a green body, red wings and gray rocks, with the Color the model tool open. A brush gives the chest a cream color, beside the list of colors on the model">
 
 </details>
 

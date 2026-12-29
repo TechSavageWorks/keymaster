@@ -271,7 +271,6 @@ impl App {
     pub fn color_settings(&mut self, ui: &mut Ui) {
         self.count_inks();
         let pal = theme::of(ui);
-        hint(ui, "Color the model for filament printing. Nothing is cut here, and what you selected for cutting is kept.");
         let now = self.taking_off();
         let mut off = now;
         let names = [(false, format!("{}  Color", icon::PALETTE)), (true, format!("{}  Take off", icon::ERASER))];
