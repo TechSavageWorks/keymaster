@@ -14,9 +14,12 @@ use std::f64::consts::TAU;
 use std::sync::Arc;
 
 /// Points round the outline.
-const POINTS: usize = 360;
+const POINTS: usize = 240;
 /// Spots of the grid along the longer side of the face.
 const SPOTS: f64 = 80.0;
+/// Steps of a finer grid between two of those, so the outline comes out smooth. What lies between
+/// is read off the spots around.
+const FINER: usize = 3;
 /// Heights tried, as shares of the one asked for.
 const HEIGHTS: [f64; 5] = [1.0, 0.8, 0.6, 0.45, 0.3];
 /// The highest one is taken that is this large, against the largest.
@@ -45,31 +48,42 @@ pub(crate) fn lengths(s: &Settings, width: f64) -> (f64, f64) {
     (most, LEAST.min(most))
 }
 
-/// The outline moved out by this much, or in. It stays seen from the middle all round.
+/// The outline moved out by this much, or in, always seen from the middle. Every point stays in its
+/// direction, so a larger one goes round a smaller one everywhere, and so do solids made of them.
 pub(crate) fn offset(l: &[DVec2], by: f64) -> Vec<DVec2> {
     if by == 0.0 {
         return l.to_vec();
     }
     let n = l.len();
-    let out = |a: DVec2, b: DVec2| -(b - a).perp().normalize_or_zero();
-    let ways: Vec<DVec2> = (0..n)
-        .map(|i| {
-            let (u, v) = (out(l[(i + n - 1) % n], l[i]), out(l[i], l[(i + 1) % n]));
-            (u + v) / (1.0 + u.dot(v)).max(0.5)
-        })
-        .collect();
-    let moved = |by: f64| -> Vec<DVec2> { l.iter().zip(&ways).map(|(p, w)| *p + *w * by).collect() };
-    let whole = moved(by);
-    if seen(&whole) {
-        return whole;
-    }
-    // Too tight a curve somewhere: that part goes straight toward the middle or away from it.
-    l.iter().map(|p| *p + p.normalize_or_zero() * by.max(-p.length() * 0.9)).collect()
-}
-
-/// Whether every point of a line is seen from the middle, going round one way.
-fn seen(l: &[DVec2]) -> bool {
-    (0..l.len()).all(|i| l[i].perp_dot(l[(i + 1) % l.len()]) > 0.0)
+    let r = by.abs();
+    let moved = |p: &DVec2| {
+        let (far, way) = (p.length(), p.normalize_or_zero());
+        // Where the ray is within reach of each side: the last such spot going out, the first in.
+        let mut t = far;
+        for i in 0..n {
+            let (a, b) = (l[i], l[(i + 1) % n]);
+            // What lies behind the middle is no concern of this ray.
+            let mut meet = |x: f64| t = if by > 0.0 { t.max(x) } else if x > 0.0 { t.min(x) } else { t };
+            let (along, off) = (a.dot(way), a.perp_dot(way));
+            if off.abs() < r {
+                let half = (r * r - off * off).sqrt();
+                meet(along + half * by.signum());
+            }
+            let d = (b - a).normalize_or_zero();
+            let slope = d.perp_dot(way);
+            if slope.abs() > 1e-9 {
+                for side in [-r, r] {
+                    let x = (d.perp_dot(a) + side) / slope;
+                    let at = (way * x - a).dot(d);
+                    if at >= 0.0 && at <= a.distance(b) {
+                        meet(x);
+                    }
+                }
+            }
+        }
+        way * t.max(far * 0.1)
+    };
+    l.iter().map(moved).collect()
 }
 
 /// How much narrower the tip is, on each side.
@@ -120,6 +134,23 @@ impl Map {
     }
 }
 
+/// A spot of the finer grid.
+struct Spot {
+    /// How far it is from the edge of the face, less than 0 outside.
+    edge: f64,
+    /// Where the solid ends there.
+    end: f64,
+}
+
+/// Where the solid ends at a spot of the finer grid.
+fn between(map: &Map, spots: &[Option<(f64, f64)>], x: usize, y: usize) -> f64 {
+    let (i, k) = ((x / FINER).min(map.nx - 2), (y / FINER).min(map.ny - 2));
+    let (u, v) = (x as f64 / FINER as f64 - i as f64, y as f64 / FINER as f64 - k as f64);
+    let around = [(0, 0, (1.0 - u) * (1.0 - v)), (1, 0, u * (1.0 - v)), (0, 1, (1.0 - u) * v), (1, 1, u * v)];
+    let (sum, all) = around.iter().filter_map(|(a, b, w)| spots[(k + b) * map.nx + i + a].map(|s| (s.1 * w, w))).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+    if all > 0.0 { sum / all } else { f64::NEG_INFINITY }
+}
+
 fn one(room: &Room, face: usize, s: &Settings) -> Option<Joint> {
     use rayon::prelude::*;
     let f = room.face;
@@ -148,8 +179,10 @@ fn one(room: &Room, face: usize, s: &Settings) -> Option<Joint> {
             Some((h, h + deep))
         })
         .collect();
-    let free = map.inside(&spots.iter().map(|x| x.is_some()).collect::<Vec<_>>());
-    let middle = (0..n).max_by(|&a, &b| free[a].total_cmp(&free[b]))?;
+    let fine = Map { lo: map.lo, step: step / FINER as f64, nx: (map.nx - 1) * FINER + 1, ny: (map.ny - 1) * FINER + 1 };
+    let spots: Vec<Spot> = (0..fine.nx * fine.ny).into_par_iter().map(|k| Spot { edge: cap::clearance(fine.at(k), &f.outline), end: between(&map, &spots, k % fine.nx, k / fine.nx) }).collect();
+    let map = fine;
+    let middle = (0..spots.len()).max_by(|&a, &b| spots[a].edge.total_cmp(&spots[b].edge))?;
     let mut made: Vec<(f64, Joint)> = Vec::new();
     for by in HEIGHTS {
         let high = s.plug_height * by;
@@ -168,10 +201,10 @@ fn one(room: &Room, face: usize, s: &Settings) -> Option<Joint> {
         if share < FILLS {
             continue;
         }
-        let l = one_way(l, s);
         // The grid is a little coarse, so the last bit is found by trying.
-        let fits = (0..14).find_map(|i| {
-            let by = s.plug_share.clamp(0.1, 1.0) * 0.965f64.powi(i);
+        let first = s.plug_share.clamp(0.1, 1.0);
+        let fits = |l: &[DVec2], from: i32| (from..14).find_map(|i| {
+            let by = first * 0.965f64.powi(i);
             let width = l.iter().map(|p| p.length()).fold(f64::INFINITY, f64::min) * 2.0 * by;
             if width < s.smallest {
                 return None;
@@ -179,9 +212,20 @@ fn one(room: &Room, face: usize, s: &Settings) -> Option<Joint> {
             let own = Arc::new(l.iter().map(|p| *p * by / width).collect::<Vec<_>>());
             let j = Joint { plug: Some(own), ..Joint::new(face, at, 0.0, width) };
             let length = room.check(s, &j, &[]).ok()?;
-            (length >= lengths(s, width).0.min(high) * 0.9).then_some(Joint { length: length.min(high), ..j })
+            (length >= lengths(s, width).0.min(high) * 0.9).then_some((i, Joint { length: length.min(high), ..j }))
         });
-        if let Some(j) = fits {
+        let mut l = one_way(l, first, s);
+        let mut found = fits(&l, 0);
+        // A smaller one of the same shape may go in turned after all.
+        if let Some((i, _)) = found.as_ref().filter(|f| f.0 > 0) {
+            let i = *i;
+            let less = one_way(l.clone(), first * 0.965f64.powi(i), s);
+            if less != l {
+                l = less;
+                found = fits(&l, i);
+            }
+        }
+        if let Some((_, j)) = found {
             made.push((area(&l), j));
         }
     }
@@ -191,10 +235,11 @@ fn one(room: &Room, face: usize, s: &Settings) -> Option<Joint> {
 
 /// The shape of the room for a hole that ends at this height, the middle to see it from, and how
 /// much of the room it fills.
-fn shaped(map: &Map, spots: &[Option<(f64, f64)>], end: f64, s: &Settings) -> Option<(f64, DVec2, Vec<DVec2>)> {
-    let on: Vec<bool> = spots.iter().map(|x| x.is_some_and(|x| x.1 >= end)).collect();
+fn shaped(map: &Map, spots: &[Spot], end: f64, s: &Settings) -> Option<(f64, DVec2, Vec<DVec2>)> {
+    // The edge of the face is known exactly, only shallow spots have to be measured.
+    let on: Vec<bool> = spots.iter().map(|x| x.edge <= 0.0 || x.end >= end).collect();
     let keep = s.wall + s.gap;
-    let deep: Vec<f64> = map.inside(&on).into_iter().map(|d| d - keep).collect();
+    let deep: Vec<f64> = map.inside(&on).into_iter().zip(spots).map(|(d, x)| d.min(x.edge) - keep).collect();
     let k = (0..deep.len()).max_by(|&a, &b| deep[a].total_cmp(&deep[b]))?;
     if deep[k] <= 0.0 {
         return None;
@@ -216,8 +261,8 @@ fn shaped(map: &Map, spots: &[Option<(f64, f64)>], end: f64, s: &Settings) -> Op
             .map(|i| {
                 let way = DVec2::from_angle(TAU * i as f64 / POINTS as f64);
                 let mut t = 0.0;
-                while map.read(&room, at + way * (t + map.step * 0.25)) > 0.0 {
-                    t += map.step * 0.25;
+                while map.read(&room, at + way * (t + map.step * 0.5)) > 0.0 {
+                    t += map.step * 0.5;
                 }
                 t
             })
@@ -231,7 +276,7 @@ fn shaped(map: &Map, spots: &[Option<(f64, f64)>], end: f64, s: &Settings) -> Op
             let i = i % POINTS;
             r[i] = r[i].min(next(r[(i + POINTS - 1) % POINTS])).min(next(r[(i + 1) % POINTS]));
         }
-        for _ in 0..3 {
+        for _ in 0..8 {
             r = (0..POINTS).map(|i| (r[(i + POINTS - 1) % POINTS] + 2.0 * r[i] + r[(i + 1) % POINTS]) / 4.0).collect();
         }
         r
@@ -242,7 +287,7 @@ fn shaped(map: &Map, spots: &[Option<(f64, f64)>], end: f64, s: &Settings) -> Op
         return None;
     }
     let l: Vec<DVec2> = r.iter().enumerate().map(|(i, r)| DVec2::from_angle(TAU * i as f64 / POINTS as f64) * *r).collect();
-    Some((round_area(&r) / all, at, plain(&l)))
+    Some((round_area(&r) / all, at, l))
 }
 
 /// The line without the points it doesn't need.
@@ -271,18 +316,18 @@ fn area(l: &[DVec2]) -> f64 {
 }
 
 /// Takes a corner off a shape that would also go in another way round.
-fn one_way(l: Vec<DVec2>, s: &Settings) -> Vec<DVec2> {
-    if !fits_turned(&l, s) {
+fn one_way(l: Vec<DVec2>, share: f64, s: &Settings) -> Vec<DVec2> {
+    if !fits_turned(&l, share, s) {
         return l;
     }
-    for keep in [0.8, 0.7, 0.6] {
+    for keep in [0.8, 0.7, 0.6, 0.5, 0.4] {
         let less = (0..16)
             .map(|k| {
                 let way = DVec2::from_angle(TAU * k as f64 / 16.0);
                 let far = l.iter().map(|p| p.dot(way)).fold(0.0, f64::max) * keep;
                 l.iter().map(|p| if p.dot(way) > far { *p * (far / p.dot(way)) } else { *p }).collect::<Vec<_>>()
             })
-            .filter(|l| !fits_turned(l, s))
+            .filter(|l| !fits_turned(l, share, s))
             .max_by(|a, b| area(a).total_cmp(&area(b)));
         if let Some(l) = less {
             return l;
@@ -292,13 +337,13 @@ fn one_way(l: Vec<DVec2>, s: &Settings) -> Vec<DVec2> {
 }
 
 /// Whether the key would also go into its hole turned by more than a little.
-fn fits_turned(l: &[DVec2], s: &Settings) -> bool {
-    let share = s.plug_share.clamp(0.1, 1.0);
-    let l: Vec<DVec2> = l.iter().map(|p| *p * share).collect();
+fn fits_turned(l: &[DVec2], share: f64, s: &Settings) -> bool {
+    let own: Vec<DVec2> = l.iter().map(|p| *p * share).collect();
+    let l = plain(&own);
     let n = l.len();
     let whole = cap::signed_area(&l);
     let c = (0..n).map(|i| (l[i] + l[(i + 1) % n]) * l[i].perp_dot(l[(i + 1) % n])).sum::<DVec2>() / (6.0 * whole);
-    let hole = [offset(&l, s.gap + LOOSE)];
+    let hole = [plain(&offset(&own, s.gap + LOOSE))];
     (4..=68).any(|k| {
         let turn = DVec2::from_angle(TAU * k as f64 / 72.0);
         l.iter().all(|p| cap::clearance(c + turn.rotate(*p - c), &hole) >= 0.0)

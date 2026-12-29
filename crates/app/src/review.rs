@@ -7,7 +7,7 @@
 //! Everything is measured on the finished parts, keys included, with code of its own, so that it
 //! doesn't repeat what the cut believed while it was planned.
 
-use crate::model::{self, Beside, Fit, Part, Plan, Spec};
+use crate::model::{self, Beside, Dragged, Fit, Part, Plan, Spec};
 use keymaster_core::bvh::Bvh;
 use keymaster_core::cap;
 use keymaster_core::fit;
@@ -548,7 +548,30 @@ fn cases(s: &Arc<Surface>, kinds: &[&str], most: usize) -> Vec<Case> {
             out.push(Case { tool: "blob", what: format!("{i} r {r:.1}"), spec: Spec::Painted { mask: Arc::new(mask), smooth: 14, flat: i % 2 == 1, shift: Shift::default() } });
         }
     }
+    if std::env::var("PULL").is_ok() {
+        out.iter_mut().for_each(|c| pulled(s, c));
+    }
     out
+}
+
+/// The same cut with its seam dragged at two places, once to each side.
+fn pulled(s: &Arc<Surface>, c: &mut Case) {
+    let Spec::Painted { mask, smooth, flat, shift } = &mut c.spec else { return };
+    let size = s.m.bounds().size().length();
+    let reach = size * 0.05;
+    *flat = false;
+    for (k, side) in [(0.2, true), (0.7, false)] {
+        let seam = Dragged::new(s, mask, *smooth, shift, 0.4, size * 0.3);
+        let Some(ring) = seam.rings().into_iter().max_by_key(|r| r.len()) else { return };
+        let from = ring[(ring.len() as f64 * k) as usize];
+        // A painted or bare triangle about as far away as a person would drag.
+        let off = |t: &usize| (s.m.centroid(*t).distance(from) - reach * 0.6).abs();
+        let to = (0..s.m.t.len()).filter(|&t| mask[t] == side).min_by(|a, b| off(a).total_cmp(&off(b)));
+        if let Some((pull, _)) = to.and_then(|t| seam.to(s.m.centroid(t), reach)) {
+            c.what += &format!(" pull {:.1}", pull.by);
+            shift.pulls.push(pull);
+        }
+    }
 }
 
 pub(crate) fn settings(i: usize) -> (Settings, String) {
@@ -655,6 +678,7 @@ pub fn run(args: &[String]) {
                 }
                 let (mut k, set) = settings(count);
                 if std::env::var("RECESS").as_deref() == Ok("0") { k.recess = 0.0 }
+                if std::env::var("SHAPE").as_deref() == Ok("cut") { k.shape = Shape::Cut }
                 if std::env::var("KEYS").as_deref() == Ok("0") { k.kind = Kind::None }
                 if std::env::var("SLIDE").as_deref() == Ok("0") { k.slide = false }
                 let t = Instant::now();

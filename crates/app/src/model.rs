@@ -476,6 +476,10 @@ impl Dragged {
         Dragged { on, field, far }
     }
 
+    pub fn rings(&self) -> Vec<Vec<DVec3>> {
+        cut::rings(&self.on.m, &self.on.nb, &self.field).into_iter().map(|r| r.p).collect()
+    }
+
     /// The seam once it runs through this spot, and the pull that takes it there.
     pub fn to(&self, at: DVec3, reach: f64) -> Option<(Pull, Vec<Vec<DVec3>>)> {
         let pull = self.on.pull_to(&self.far, at, reach)?;
