@@ -3,6 +3,7 @@
 
 mod app;
 mod camera;
+mod edge;
 mod flatten;
 mod folds;
 mod ink;

@@ -5,7 +5,7 @@ use crate::app::{App, Taken, Tool};
 use crate::model::{guarded, Dragged};
 use crate::theme;
 use crate::viewport::{tag, Drag};
-use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
+use eframe::egui::{Color32, Context, Painter, Pos2, Rect, Shape, Stroke};
 use keymaster_core::glam::DVec3;
 use keymaster_core::select::{Pull, Shift};
 use keymaster_core::TriMesh;
@@ -18,9 +18,9 @@ const NEAR: f32 = 9.0;
 const APART: f32 = 46.0;
 
 /// Where the seam should go, and how far the line follows.
-type Wish = (DVec3, f64);
+pub type Wish = (DVec3, f64);
 /// The answer to one of those.
-type Moved = (Wish, Option<(Pull, Vec<Vec<DVec3>>)>);
+pub type Moved = (Wish, Option<(Pull, Vec<Vec<DVec3>>)>);
 
 #[derive(Default)]
 struct Slot {
@@ -28,9 +28,50 @@ struct Slot {
     closed: bool,
 }
 
-struct Worker {
+/// Works out where the line goes, always for the latest wish only.
+pub struct Worker {
     slot: Arc<(Mutex<Slot>, Condvar)>,
-    results: Receiver<Moved>,
+    pub results: Receiver<Moved>,
+}
+
+impl Worker {
+    /// `make` gets ready in the background first, and gives what answers.
+    pub fn new<F: Fn(Wish) -> Option<(Pull, Vec<Vec<DVec3>>)>>(ctx: Context, make: impl FnOnce() -> F + Send + 'static) -> Worker {
+        let slot: Arc<(Mutex<Slot>, Condvar)> = Default::default();
+        let (tx, results): (Sender<Moved>, _) = std::sync::mpsc::channel();
+        let own = slot.clone();
+        std::thread::spawn(move || {
+            let answer = guarded(make).ok();
+            loop {
+                let wish = {
+                    let Ok(mut s) = own.0.lock() else { return };
+                    loop {
+                        if s.closed {
+                            return;
+                        }
+                        if let Some(w) = s.wish.take() {
+                            break w;
+                        }
+                        let Ok(next) = own.1.wait(s) else { return };
+                        s = next;
+                    }
+                };
+                let to = answer.as_ref().and_then(|f| guarded(|| f(wish)).ok().flatten());
+                if tx.send((wish, to)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        });
+        Worker { slot, results }
+    }
+
+    pub fn ask(&self, w: Wish) {
+        if let Ok(mut s) = self.slot.0.lock() {
+            s.wish = Some(w);
+        }
+        self.slot.1.notify_one();
+    }
 }
 
 impl Drop for Worker {
@@ -184,10 +225,7 @@ impl App {
         let Some(w) = &t.worker else { return };
         if t.asked != Some(to) {
             t.asked = Some(to);
-            if let Ok(mut s) = w.slot.0.lock() {
-                s.wish = Some((to, reach));
-            }
-            w.slot.1.notify_one();
+            w.ask((to, reach));
         }
         while let Ok(m) = w.results.try_recv() {
             // Off the end of what can be reached the line stays where it was.
@@ -233,36 +271,13 @@ impl App {
         let Some(p) = &self.paint else { return };
         let (surf, mask, shift) = (p.surf.clone(), p.mask.clone(), Shift { by: p.shift, pulls: p.pulls.clone() });
         let (smooth, thinnest, wide) = (self.prefs.smooth as usize, self.prefs.material().thinnest, size * 0.3);
-        let slot: Arc<(Mutex<Slot>, Condvar)> = Default::default();
-        let (tx, results): (Sender<Moved>, _) = std::sync::mpsc::channel();
-        let (own, ctx) = (slot.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let seam = guarded(|| Dragged::new(&surf, &mask, smooth, &shift, thinnest, wide)).ok();
-            loop {
-                let wish = {
-                    let Ok(mut s) = own.0.lock() else { return };
-                    loop {
-                        if s.closed {
-                            return;
-                        }
-                        if let Some(w) = s.wish.take() {
-                            break w;
-                        }
-                        let Ok(next) = own.1.wait(s) else { return };
-                        s = next;
-                    }
-                };
-                let to = seam.as_ref().and_then(|s| guarded(|| s.to(wish.0, wish.1)).ok().flatten());
-                // It can't go further than the distances were measured.
-                let to = to.filter(|(p, _)| p.by.abs() < wide * 0.95);
-                if tx.send((wish, to)).is_err() {
-                    return;
-                }
-                ctx.request_repaint();
-            }
+        let worker = Worker::new(self.ctx.clone(), move || {
+            let seam = Dragged::new(&surf, &mask, smooth, &shift, thinnest, wide);
+            // It can't go further than the distances were measured.
+            move |w: Wish| seam.to(w.0, w.1).filter(|(p, _)| p.by.abs() < wide * 0.95)
         });
         if let Some(t) = &mut self.tug {
-            t.worker = Some(Worker { slot, results });
+            t.worker = Some(worker);
         }
     }
 

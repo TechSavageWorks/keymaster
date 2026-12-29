@@ -6,7 +6,7 @@ use keymaster_core::chips;
 use keymaster_core::color::{self, Coat, Ink};
 use keymaster_core::cut::{self, Pieces};
 use keymaster_core::flatten::{trimmed, Flat};
-use keymaster_core::glam::{DAffine3, DVec3};
+use keymaster_core::glam::{DAffine3, DVec2, DVec3};
 use keymaster_core::inlay::inlay;
 use keymaster_core::hinge::{self, Style};
 use keymaster_core::joints::{self, Joint, Kind, Settings};
@@ -114,6 +114,26 @@ impl Link {
         let ring = self.rings.iter().min_by(|a, b| near(a).total_cmp(&near(b)));
         ring.is_none_or(|r| r.iter().all(|p| f.height(*p).abs() < 0.01)).then_some((f.o, f.n))
     }
+
+    /// The lines it was cut along, or for one of several cuts in a row the outline of its face.
+    pub fn line(&self) -> Vec<Vec<DVec3>> {
+        if self.rings.is_empty() { self.contact.face.seam() } else { self.rings.to_vec() }
+    }
+
+    fn reach(&self) -> (DVec2, DVec2) {
+        self.contact.face.outline[0].iter().fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(a, b), p| (a.min(*p), b.max(*p)))
+    }
+
+    /// The longer side of its face.
+    pub fn size(&self) -> f64 {
+        let (lo, hi) = self.reach();
+        (hi - lo).max_element()
+    }
+
+    pub fn middle(&self) -> DVec3 {
+        let (lo, hi) = self.reach();
+        self.contact.face.frame.at((lo + hi) / 2.0, 0.0)
+    }
 }
 
 pub fn bounds<'a>(parts: impl IntoIterator<Item = &'a Part>) -> Aabb {
@@ -180,6 +200,8 @@ pub enum Spec {
         /// Where the seam is moved to.
         shift: Shift,
     },
+    /// Along a line that is known already, where this is zero.
+    Line(Arc<Vec<f64>>),
 }
 
 const PATCH: &str = "Only a flat patch is painted. Paint the sides too, or take the whole part.";
@@ -535,7 +557,7 @@ fn ground(s: &Arc<Surface>, own: &[bool], smooth: usize) -> (Arc<Surface>, Vec<b
 }
 
 /// The plan, the field it cuts along and the triangles it runs over.
-fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool) -> Result<(Plan, Vec<f64>, Vec<usize>), String> {
+pub fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool) -> Result<(Plan, Vec<f64>, Vec<usize>), String> {
     // A plane through one spot of a seam.
     let through = |r: &cut::Ring, o: DVec3, n: DVec3| (cut::plane_field(&s.m, o, n), Some((o, n, vec![r.p[0]])));
     let run = |field: Vec<f64>, only: Option<(DVec3, DVec3, Vec<DVec3>)>, flat: bool| {
@@ -560,6 +582,11 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
     let along = |f: Vec<f64>| {
         cut::cut_painted(s, &f).map(|(p, r)| {
             stray.set(seams(&cut::rings(&s.m, &s.nb, &f)).len() > seams(&r).len());
+            if let (Spec::Line(_), true) = (spec, k.slide) {
+                let c = slide::loosened(s, &f, p, r);
+                fit.set(if c.stuck.is_empty() { Fit::Slides } else { Fit::Stuck });
+                return (c.pieces, c.rings, f);
+            }
             let Spec::Painted { mask, smooth, shift, .. } = spec else { return (p, r, f) };
             if sink || !k.slide || peeled(&p, k.thinnest).is_some() {
                 return (p, r, f);
@@ -606,6 +633,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
             }
         }
         Spec::Plane { o, n, only } | Spec::Joint { o, n, only, .. } => run(cut::plane_field(&s.m, *o, *n), Some((*o, *n, only.clone())), true),
+        Spec::Line(f) => along(f.to_vec()),
         Spec::Painted { mask, smooth, flat, shift } => {
             let f = s.seam_moved(mask, *smooth, shift);
             let rings = cut::rings(&s.m, &s.nb, &f);
@@ -649,14 +677,15 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
     if pieces.parts.iter().any(|p| p.volume() < total * 1e-7) {
         return Err(if matches!(spec, Spec::Plane { .. }) { TIP } else { PATCH }.into());
     }
-    let peel = if let Spec::Painted { .. } = spec { peeled(&pieces, k.thinnest) } else { None };
+    let free = matches!(spec, Spec::Painted { .. } | Spec::Line(_));
+    let peel = if free { peeled(&pieces, k.thinnest) } else { None };
     let mut fit = fit.get();
     // The walls beside what stays run along its surface, which is no layer left on its own.
     let whole: Vec<cut::CutFace> = pieces.faces.iter().filter(|f| f.keys || fit != Fit::BitStays).cloned().collect();
     let layer = keymaster_core::thin::layer(&s.m, &s.tree, &whole, k.thinnest);
     if peel.is_none() {
         seat(&mut pieces);
-        if k.slide && matches!(spec, Spec::Painted { .. }) {
+        if k.slide && free {
             slide::aligned(&mut pieces);
         }
         if k.recess > 0.0 && sunk.is_none() {
@@ -679,7 +708,7 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
                 }
             }
         }
-        if k.slide && matches!(spec, Spec::Painted { .. }) && matches!(fit, Fit::Slides | Fit::Stuck) {
+        if k.slide && free && matches!(fit, Fit::Slides | Fit::Stuck) {
             fit = if slides(&pieces) { Fit::Slides } else { Fit::Stuck };
         }
     }
@@ -954,6 +983,9 @@ pub enum Done {
     Opened(Result<Box<crate::joint::Open>, String>),
     /// Both parts after a change to it.
     Shaped(crate::joint::Ticket, Result<Box<crate::joint::Pair>, String>),
+    /// What it takes to move the outer edge of the open joint, then both parts with it moved.
+    Edge(u64, Result<Arc<crate::edge::Edge>, String>),
+    Edged(u64, Result<Box<crate::edge::Moved>, String>),
     /// A part with its bottom trimmed: from which surface, what was asked for, and the outcome.
     Flat(Arc<Surface>, (usize, f64, f64), Result<Box<Flat>, String>),
     /// Slivers to close in the paint as it was at this count of changes, then spots that look missed.
@@ -1042,7 +1074,12 @@ fn shared_name(parts: &[Part]) -> String {
 }
 
 /// Makes one part of several, with the color of the largest.
-pub fn combine(mut parts: Vec<Part>, beside: &Beside) -> Done {
+pub fn combine(parts: Vec<Part>, beside: &Beside) -> Done {
+    combined(parts, beside, None)
+}
+
+/// The same where their one solid is known already.
+pub fn combined(mut parts: Vec<Part>, beside: &Beside, solid: Option<TriMesh>) -> Done {
     let ids: Vec<u64> = parts.iter().map(|p| p.id).collect();
     parts.sort_by(|a, b| b.mesh().volume().total_cmp(&a.mesh().volume()));
     let mut seams: Vec<Arc<Seam>> = Vec::new();
@@ -1053,14 +1090,14 @@ pub fn combine(mut parts: Vec<Part>, beside: &Beside) -> Done {
     }
     let meshes: Vec<&TriMesh> = parts.iter().map(|p| p.mesh()).collect();
     let all = bounds(&parts);
-    let solid = solid::rejoin(&meshes, &seams.iter().map(|s| s.as_ref()).collect::<Vec<_>>());
+    let solid = solid.or_else(|| solid::rejoin(&meshes, &seams.iter().map(|s| s.as_ref()).collect::<Vec<_>>()).ok());
     // Overlaps count once in the result, so its reach tells more than its volume.
     let kept = |m: &TriMesh| {
         let b = m.bounds();
         (b.min - all.min).abs().max((b.max - all.max).abs()).max_element() < 0.01
     };
     let n = parts.len();
-    let (m, note) = match solid.ok().filter(kept) {
+    let (m, note) = match solid.filter(kept) {
         Some(m) => (m, format!("Combined {n} parts into one.")),
         // Still one part to cut and export, even where the shapes can't be melted together.
         None => {
@@ -1496,7 +1533,7 @@ mod tests {
         let block = Surface::new(box_mesh(DVec3::ZERO, DVec3::new(40.0, 40.0, 30.0)));
         let s = Arc::new(Surface::new(block.refine(|_, _| 1.0, &mut vec![false; block.m.t.len()]).unwrap()));
         let paint = |f: &dyn Fn(DVec3) -> bool| Spec::Painted { mask: Arc::new((0..s.m.t.len()).map(|t| f(s.m.centroid(t))).collect()), smooth: 1, flat: false, shift: Shift::default() };
-        let near = |c: DVec3, r: f64| (c.truncate() - keymaster_core::glam::DVec2::splat(20.0)).length() < r;
+        let near = |c: DVec3, r: f64| (c.truncate() - DVec2::splat(20.0)).length() < r;
         let k = Settings::default();
         let p = plan(&s, &paint(&|c| c.z > 29.9 && near(c, 12.0)), &k).unwrap();
         assert!(p.peel.is_none() && p.sunk.is_some_and(|d| d > 2.0), "{:?} {:?}", p.peel, p.sunk);

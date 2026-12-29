@@ -106,6 +106,11 @@ impl Form {
         [0, 1].map(|k| l.iter().map(|l| l[k].clone()).collect())
     }
 
+    /// The same seen in another plane, `along` being its own direction there.
+    pub fn placed(&self, along: DVec2, to: impl Fn(DVec2) -> DVec2) -> Form {
+        Form { walls: self.walls.iter().map(|b| b.map(&to)).collect(), along, ..self.clone() }
+    }
+
     /// Half of its size where that is least.
     fn half(&self) -> f64 {
         let (a, b) = self.size();
@@ -226,6 +231,11 @@ impl Sunk {
         let low = self.off + self.form.deep;
         let hole = |by: f64| pit(f, self.plane, self.into, &[(-far, grown(&rim, by)), (self.off, grown(&rim, by)), (low, grown(&floor, by)), (far, grown(&floor, by))]).map(|p| p.0);
         if half == Half::Hole { hole(by) } else { shrunk(&hole(0.0)?, f, self.plane, self.into, self.form.gap - by) }
+    }
+
+    /// The edge of the whole cut round it.
+    pub(crate) fn seam(&self, f: &Frame) -> Vec<Vec<DVec3>> {
+        self.seam.iter().map(|l| l.iter().map(|p| f.at(*p, self.ledge(*p))).collect()).collect()
     }
 
     /// Height of the ledge round the hole over the frame.

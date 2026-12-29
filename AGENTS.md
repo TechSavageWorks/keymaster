@@ -9,7 +9,7 @@ Read [DEVELOPMENT_HANDOFF.md](DEVELOPMENT_HANDOFF.md) next, then [docs/REPOSITOR
 ## Layout
 
 - `crates/core` (`keymaster-core`): all geometry, no interface. `mesh` (triangles, welding, health), `bvh` (rays, inside tests), `cut` (splitting along a field), `cap` (filling cut faces), `recess` (letting a part in where its edge would be thin), `pocket` (the same on flat joints, with a floor of one depth), `inlay` (making a solid part of a painted surface), `seat` (making overlapping blocks fit), `joints` (placing, checking and building keys), `chips` (spikes and flecks a cut leaves), `slide` (whether parts can be pulled apart, and cutting them so they can), `shape` (changing a cut face and its keys after the cut), `grips` (points to drag), `laid` (both faces laid open), `flatten` (trimming the bottom), `rails` (small keys for narrow contacts), `hinge` (joints that move, [rule 4](docs/agents/rules/001-010.md#rule-4)), `plug` (one key in the cut's own outline), `select` (limbs, painting, outlines), `areas` (dividing the surface where it folds), `gaps` (spots missed while painting), `layout` (where parts stand when the view is spread), `parts` (finding arms, heads and tails by themselves), `picks` (what a click with Part takes: joints and areas in one list), `shells` (which closed shells touch), `repair`, `solid` (booleans through `manifold-rust`, closing cuts again), `thin` (walls too thin to print), `fit` (printers), `io` (STL, OBJ, 3MF, ZIP), `gltf` (GLB), `color` (one color a triangle).
-- `crates/app` (`Keymaster.exe`): egui on wgpu, Direct3D 12 on Windows. `app` (state and actions), `panels` (everything around the 3D view), `viewport` (3D view, handles, mouse), `render` and `scene.wgsl`, `model` (background jobs), `natural` (the Part tool), `folds` (Fill), `tug` (dragging the seam), `several` (cutting off areas that don't touch, each planned by itself), `thinview` (Thin spots), `joint` (Edit a joint), `flatten` (Flatten bottom), `ink` (Color), `theme`, `update`, `script`.
+- `crates/app` (`Keymaster.exe`): egui on wgpu, Direct3D 12 on Windows. `app` (state and actions), `panels` (everything around the 3D view), `viewport` (3D view, handles, mouse), `render` and `scene.wgsl`, `model` (background jobs), `natural` (the Part tool), `folds` (Fill), `tug` (dragging the seam), `several` (cutting off areas that don't touch, each planned by itself), `thinview` (Thin spots), `joint` and `edge` (Edit a joint), `flatten` (Flatten bottom), `ink` (Color), `theme`, `update`, `script`.
 - `scripts/make_icon.py` draws the icon; `logo` in `panels.rs` draws the same mark. `scripts/third_party.py` writes `docs/THIRD_PARTY.md`; run it when `Cargo.lock` changes.
 - `index.html` and `CNAME`: the download page at keymaster.techsavage3d.com, served by GitHub Pages from the root of `main`.
 
@@ -77,7 +77,7 @@ A joint can be changed by hand after the cut, and the other part follows (owner'
 
 The part being worked on never moves on screen when something is cut off (owner's rule, 2026-12-27). `layout::Layout` moves the smaller pieces clear of it and of each other, and what stood somewhere before stays there. `Part::spread` is only for the view, never for export.
 
-New parts get the old ones' colors with `Part::of`; coloring isn't selecting: see [rule 5](docs/agents/rules/001-010.md#rule-5).
+New parts get the old colors with `Part::of`; coloring isn't selecting: see [rule 5](docs/agents/rules/001-010.md#rule-5).
 
 `thin::thin` marks walls, not every thin place: detail low on something solid and tips are left out, or the red says nothing. Each wall has an `Across`, the two sides it was measured between, which the view must show.
 
@@ -87,7 +87,7 @@ New parts get the old ones' colors with `Part::of`; coloring isn't selecting: se
 - The Cut button and the line above it are always visible, and that line always says what will happen or why it can't.
 - Show what a click will do before it is done, and show it when a held key changes that (owner's rule, 2026-12-26). `tag` at the pointer says it in words, stripes on the model show it.
 - `viewport::explain` explains a painted cut: an arrow for the way off, red rings where it gets stuck, keys in violet, a legend.
-- One look for updates: `update_card` in `panels.rs` draws the notice and the settings card.
+- One look for updates: `update_card` in `panels.rs` draws notice and settings card.
 - When the interface changes, retake the affected screenshots in `docs/images/` in the same pull request, with the sample dragon.
 
 ## Versions and releases
