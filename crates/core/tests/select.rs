@@ -512,3 +512,34 @@ fn slivers_do_not_lead_the_seam_astray() {
         }
     }
 }
+
+/// A dragged seam runs through the spot it was dragged to, stays where it was further away and on
+/// the other side of a thin wall, and both parts are solid.
+#[test]
+fn a_seam_can_be_dragged() {
+    use keymaster_core::cut::rings;
+    use keymaster_core::select::Shift;
+    let coarse = Surface::new(keymaster_core::mesh::box_mesh(DVec3::new(-20.0, -1.0, -20.0), DVec3::new(20.0, 1.0, 20.0)));
+    let s = Surface::new(coarse.refine(|_, _| 1.0, &mut vec![false; coarse.m.t.len()]).unwrap());
+    let on: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t).z > 0.0).collect();
+    let far = |f: &[f64], p: DVec3| rings(&s.m, &s.nb, f).iter().flat_map(|r| &r.p).map(|q| q.distance(p)).fold(f64::INFINITY, f64::min);
+    let mut shift = Shift::default();
+    let mut now = s.seam_moved(&on, 14, 0.0);
+    for (x, z, reach) in [(0.0, -4.0, 6.0), (0.0, 3.0, 6.0), (12.0, 7.0, 4.0)] {
+        let to = DVec3::new(x, -1.0, z);
+        let away = s.away(&now, 15.0);
+        let p = s.pull_to(&away, to, reach).unwrap();
+        s.pull(&mut now, &away, &p);
+        shift.pulls.push(p);
+        assert!(far(&now, to) < 0.3, "{to}: the line is {:.2} away", far(&now, to));
+        let whole = s.seam_moved(&on, 14, &shift);
+        assert!(far(&whole, to) < 0.3, "{to}: the cut is {:.2} away", far(&whole, to));
+        assert_eq!(rings(&s.m, &s.nb, &whole).len(), 1, "still one seam");
+        let (p, _) = cut_painted(&s, &whole).unwrap();
+        assert_eq!(p.parts.len(), 2);
+        p.parts.iter().for_each(|m| assert_solid(m, "dragged"));
+        near(p.parts.iter().map(|m| m.volume()).sum(), s.m.volume(), 1e-6, "volume");
+    }
+    let end = s.seam_moved(&on, 14, &shift);
+    assert!(far(&end, DVec3::new(-15.0, -1.0, 0.0)) < 0.3 && far(&end, DVec3::new(0.0, 1.0, 0.0)) < 0.3, "the rest stays");
+}

@@ -16,7 +16,7 @@ use keymaster_core::joints::{Kind, Settings, Shape, FILAMENT, RESIN};
 use keymaster_core::mesh::TriMesh;
 use keymaster_core::parts::Natural;
 use keymaster_core::picks::Picks;
-use keymaster_core::select::Surface;
+use keymaster_core::select::{Shift, Surface};
 use keymaster_core::slide;
 use keymaster_core::thin;
 use rayon::prelude::*;
@@ -513,7 +513,7 @@ fn cases(s: &Arc<Surface>, kinds: &[&str], most: usize) -> Vec<Case> {
                     tris[j].iter().for_each(|&t| mask[t as usize] = true);
                     Spec::Joint { o: k.at(), n: k.n, only: k.spots.clone(), mask: Arc::new(mask), smooth: 14 }
                 }
-                None => Spec::Painted { mask: Arc::new(picks.triangles(s, i)), smooth: 14, flat: false, shift: 0.0 },
+                None => Spec::Painted { mask: Arc::new(picks.triangles(s, i)), smooth: 14, flat: false, shift: Shift::default() },
             };
             out.push(Case { tool: "part", what: format!("{i} {}", if all[i].neck.is_some() { "joint" } else { "area" }), spec });
         }
@@ -533,7 +533,7 @@ fn cases(s: &Arc<Surface>, kinds: &[&str], most: usize) -> Vec<Case> {
             for i in 0..m {
                 let a = order[i * order.len() / m] as u32;
                 let mask: Vec<bool> = of.iter().map(|x| *x == a).collect();
-                out.push(Case { tool: "area", what: format!("level {li} area {a}"), spec: Spec::Painted { mask: Arc::new(mask), smooth: if li == 0 { 1 } else { 14 }, flat: false, shift: 0.0 } });
+                out.push(Case { tool: "area", what: format!("level {li} area {a}"), spec: Spec::Painted { mask: Arc::new(mask), smooth: if li == 0 { 1 } else { 14 }, flat: false, shift: Shift::default() } });
             }
         }
     }
@@ -545,7 +545,7 @@ fn cases(s: &Arc<Surface>, kinds: &[&str], most: usize) -> Vec<Case> {
             let c = s.m.centroid(t);
             let r = size * [0.06, 0.1, 0.16][i % 3];
             let mask: Vec<bool> = (0..s.m.t.len()).map(|u| s.m.centroid(u).distance(c) < r).collect();
-            out.push(Case { tool: "blob", what: format!("{i} r {r:.1}"), spec: Spec::Painted { mask: Arc::new(mask), smooth: 14, flat: i % 2 == 1, shift: 0.0 } });
+            out.push(Case { tool: "blob", what: format!("{i} r {r:.1}"), spec: Spec::Painted { mask: Arc::new(mask), smooth: 14, flat: i % 2 == 1, shift: Shift::default() } });
         }
     }
     out

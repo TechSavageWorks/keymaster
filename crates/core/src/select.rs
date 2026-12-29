@@ -583,9 +583,12 @@ impl Surface {
         self.seam_moved(painted, rounds, 0.0)
     }
 
-    /// The same with the seam moved over the surface by so many millimeters, outward or, below
-    /// zero, into the area.
-    pub fn seam_moved(&self, painted: &[bool], rounds: usize, by: f64) -> Vec<f64> {
+    /// The same with the seam moved over the surface.
+    pub fn seam_moved(&self, painted: &[bool], rounds: usize, shift: impl Into<Shift>) -> Vec<f64> {
+        let shift: Shift = shift.into();
+        let by = shift.by;
+        // Past the place it is moved to.
+        let wide = by.abs() * 1.5;
         /// Furthest smoothing moves the seam at the usual setting, against the size of the model.
         const ASTRAY: f64 = 0.004;
         let m = &self.m;
@@ -626,7 +629,7 @@ impl Surface {
         for round in 0.. {
             let end = band.len();
             // Far enough to smooth the seam, and past the place it is moved to.
-            let within = band[from..].iter().any(|v| near.get(v).is_some_and(|n| n.0 < by.abs() * 1.5));
+            let within = band[from..].iter().any(|v| near.get(v).is_some_and(|n| n.0 < wide));
             if from == end || round >= felt && !within {
                 break;
             }
@@ -761,7 +764,118 @@ impl Surface {
             all.iter().for_each(|&v| f[v as usize] += by);
         }
         self.drop_crumbs(&mut f, &all);
+        for p in &shift.pulls {
+            let far = self.away(&f, p.reach);
+            self.pull(&mut f, &far, p);
+        }
         f
+    }
+
+    /// How far each vertex is from the seam of a field, negative outside, up to `wide`. It goes from
+    /// neighbor to neighbor, so a seam on the other side of a thin wall doesn't count.
+    pub fn away(&self, field: &[f64], wide: f64) -> HashMap<u32, f64> {
+        let m = &self.m;
+        let far = |v: u32, (a, b): (DVec3, DVec3)| {
+            let (p, d) = (m.v[v as usize], b - a);
+            p.distance(a + d * ((p - a).dot(d) / d.length_squared().max(1e-300)).clamp(0.0, 1.0))
+        };
+        let mut near: HashMap<u32, (f64, (DVec3, DVec3))> = HashMap::new();
+        let take = |v: u32, l: (DVec3, DVec3), near: &mut HashMap<u32, (f64, (DVec3, DVec3))>| {
+            let d = far(v, l);
+            let better = near.get(&v).is_none_or(|n| d < n.0 - 1e-9);
+            if better {
+                near.insert(v, (d, l));
+            }
+            better
+        };
+        for r in crate::cut::rings(m, &self.nb, field) {
+            for (i, t) in r.crossed().enumerate() {
+                let n = r.p.len();
+                // The stretch in this triangle, whichever of its ends the triangle belongs to.
+                for l in [(r.p[(i + n - 1) % n], r.p[i]), (r.p[i], r.p[(i + 1) % n])] {
+                    m.t[t].iter().for_each(|&v| {
+                        take(v, l, &mut near);
+                    });
+                }
+            }
+        }
+        let mut edge: Vec<u32> = near.keys().copied().collect();
+        edge.sort_unstable();
+        while !edge.is_empty() {
+            let mut next = Vec::new();
+            for v in edge {
+                let (d, l) = near[&v];
+                if d < wide {
+                    next.extend(self.around(v).iter().flat_map(|&t| m.t[t as usize]).filter(|&k| k != v && take(k, l, &mut near)));
+                }
+            }
+            next.sort_unstable();
+            next.dedup();
+            edge = next;
+        }
+        near.into_iter().map(|(v, n)| (v, if field[v as usize] < 0.0 { -n.0 } else { n.0 })).collect()
+    }
+
+    /// Moves the seam of a field where one pull takes it. `far` is how far everything is from it.
+    pub fn pull(&self, field: &mut [f64], far: &HashMap<u32, f64>, p: &Pull) {
+        for (v, by) in self.pulled(p) {
+            let f = &mut field[v as usize];
+            // Real distances, or what was dragged before would come loose from the rest.
+            let d = far.get(&v).copied().unwrap_or(if *f < 0.0 { -p.reach } else { p.reach });
+            *f += (d - *f) * (by * 6.0).min(1.0) + p.by * by;
+        }
+    }
+
+    /// The share of a pull that each vertex it reaches gets. It goes over the surface, so what is
+    /// close by but on the other side of a gap or a thin wall stays where it is.
+    fn pulled(&self, p: &Pull) -> Vec<(u32, f64)> {
+        /// A way along the edges of triangles is up to this much longer than a straight one.
+        const ZIGZAG: f64 = 1.42;
+        let m = &self.m;
+        let Some(hit) = self.tree.nearest(m, p.at) else { return vec![] };
+        let mut far: HashMap<u32, f64> = HashMap::new();
+        let mut todo = std::collections::BinaryHeap::new();
+        let mut reach = |v: u32, d: f64, todo: &mut std::collections::BinaryHeap<_>| {
+            if d < p.reach * ZIGZAG && far.get(&v).is_none_or(|was| d < *was) {
+                far.insert(v, d);
+                todo.push((std::cmp::Reverse(Far(d)), v));
+            }
+            far.get(&v).copied()
+        };
+        m.t[hit.tri].iter().for_each(|&v| {
+            reach(v, m.v[v as usize].distance(p.at), &mut todo);
+        });
+        while let Some((std::cmp::Reverse(Far(d)), v)) = todo.pop() {
+            if reach(v, f64::INFINITY, &mut todo).is_some_and(|best| best < d) {
+                continue;
+            }
+            for &t in self.around(v) {
+                for k in m.t[t as usize] {
+                    reach(k, d + m.v[v as usize].distance(m.v[k as usize]), &mut todo);
+                }
+            }
+        }
+        far.into_iter()
+            .filter_map(|(v, d)| {
+                let x = m.v[v as usize].distance(p.at).max(d / ZIGZAG) / p.reach;
+                (x < 1.0).then(|| (v, (1.0 - x * x).powi(2)))
+            })
+            .collect()
+    }
+
+    /// The pull that takes the seam to a spot on the surface, and at least so much of the line
+    /// beside it along. `None` where the distance isn't known.
+    pub fn pull_to(&self, far: &HashMap<u32, f64>, at: DVec3, reach: f64) -> Option<Pull> {
+        /// Against how far it goes. With less the seam would tear off there.
+        const LEAST: f64 = 2.2;
+        let hit = self.tree.nearest(&self.m, at)?;
+        let [a, b, c] = self.m.tri(hit.tri);
+        let n = (b - a).cross(c - a);
+        let part = |u: DVec3, v: DVec3| (u - hit.p).cross(v - hit.p).dot(n) / n.length_squared().max(1e-300);
+        let [Some(x), Some(y), Some(z)] = self.m.t[hit.tri].map(|v| far.get(&v)) else { return None };
+        let t = [x, y, z];
+        let by = -(t[0] * part(b, c) + t[1] * part(c, a) + t[2] * part(a, b));
+        Some(Pull { at: hit.p, by, reach: reach.max(by.abs() * LEAST) })
     }
 
     /// Smoothing can leave specks of one side in the other, and the paint can miss a triangle. They
@@ -856,6 +970,56 @@ impl Surface {
             m = Some(out);
         }
         m
+    }
+}
+
+/// Where a seam is moved to from the edge of the paint, over the surface.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shift {
+    /// All of it, mm outward or, below zero, into the area.
+    pub by: f64,
+    /// Places where it was dragged further, in the order that was done.
+    pub pulls: Vec<Pull>,
+}
+
+/// One place where a seam was dragged somewhere else.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pull {
+    /// The spot it was dragged to.
+    pub at: DVec3,
+    /// How far it moved there, mm outward.
+    pub by: f64,
+    /// How far from there the line follows, less and less.
+    pub reach: f64,
+}
+
+impl From<f64> for Shift {
+    fn from(by: f64) -> Shift {
+        Shift { by, pulls: vec![] }
+    }
+}
+
+impl From<&Shift> for Shift {
+    fn from(s: &Shift) -> Shift {
+        s.clone()
+    }
+}
+
+/// A distance that can be sorted.
+#[derive(PartialEq)]
+struct Far(f64);
+
+impl Eq for Far {}
+
+impl PartialOrd for Far {
+    fn partial_cmp(&self, o: &Far) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Ord for Far {
+    fn cmp(&self, o: &Far) -> std::cmp::Ordering {
+        self.0.total_cmp(&o.0)
     }
 }
 
