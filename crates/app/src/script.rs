@@ -14,6 +14,9 @@ pub struct Script {
     steps: VecDeque<String>,
     log: Option<std::fs::File>,
     frames: u32,
+    /// Frames to wait between steps.
+    settle: u32,
+    since: std::time::Instant,
     shot: Option<String>,
     taken: Arc<Mutex<Option<Arc<ColorImage>>>>,
     mouse: eframe::egui::Pos2,
@@ -26,6 +29,8 @@ impl Script {
             steps: text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect(),
             log: std::fs::File::create(p.with_extension("log")).ok(),
             frames: 0,
+            settle: 8,
+            since: std::time::Instant::now(),
             shot: None,
             taken: Arc::default(),
             mouse: Default::default(),
@@ -54,14 +59,15 @@ pub fn step(a: &mut App) {
     }
     s.frames += 1;
     // Let work finish and the picture settle between steps.
-    let settled = a.busy.is_none() && !a.finding_parts() && !a.finding_thin() && !a.reading_folds() && !a.checking() && !a.joint_pending() && !a.finding_joints() && !a.flat_pending() && !a.paint.as_ref().is_some_and(|p| p.looking) && s.shot.is_none() && s.frames > 8;
+    let settled = a.busy.is_none() && !a.finding_parts() && !a.finding_thin() && !a.reading_folds() && !a.checking() && !a.joint_pending() && !a.finding_joints() && !a.flat_pending() && !a.paint.as_ref().is_some_and(|p| p.looking) && s.shot.is_none() && s.frames > s.settle;
     if settled {
         s.frames = 0;
         if let Some(l) = s.steps.pop_front() {
             for n in std::mem::take(&mut a.notes) {
                 s.note(&format!("  message: {}", n.text));
             }
-            s.note(&format!("> {l}   [checks so far: {}]", a.checks()));
+            let at = s.since.elapsed().as_secs();
+            s.note(&format!("> {l}   [checks so far: {}, {at} s]", a.checks()));
             run(a, &mut s, &l);
         }
     }
@@ -418,6 +424,8 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             })));
         }
         "wait" => s.frames = 0,
+        // Fewer frames between steps save minutes where there is no graphics card.
+        "settle" => s.settle = n(1).max(3.0) as u32,
         "quit" => {
             a.saved = true;
             a.ctx.send_viewport_cmd(ViewportCommand::Close);

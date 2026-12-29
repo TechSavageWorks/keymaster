@@ -71,7 +71,7 @@ Work out what the person means instead of refusing (owner's rule, 2026-12-28). `
 
 Two parts that got no key get a rail (`rails`), so small parts line up too. An ordinary key wants its wall inside the cut face; `rails::Map` measures the solid itself, column by column, so a slot may use what lies beside the face, and the rail may reach past it only where both parts are closer than `COVER`, or it shows. The slot goes into the part with more room (`Joint::flip`), so ask `Joint::swapped`, never `Settings::swap`, whose peg it is. A change there needs rails slid out of their slots on many models (`tests/rails.rs`).
 
-Seams dragged on the model and keys shaped like the cut: see [rule 2](docs/agents/rules/001-010.md#rule-2).
+Seams dragged on the model and keys shaped like the cut: see [rule 3](docs/agents/rules/001-010.md#rule-3).
 
 A joint can be changed by hand after the cut, and the other part follows (owner's rule, 2026-12-28): see [rule 1](docs/agents/rules/001-010.md#rule-1).
 
