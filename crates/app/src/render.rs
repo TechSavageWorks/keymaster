@@ -353,7 +353,7 @@ impl Renderer {
         let side = sides(&unit, &cross, nb);
         let crease = |a: usize, b: usize| {
             let dot = unit[a].dot(unit[b]);
-            dot < 0.866 || dot < 0.998 && side[a].max(side[b]) > side[a].min(side[b]) * 12.0
+            dot < 0.866 || dot < 0.985 && side[a].max(side[b]) > side[a].min(side[b]) * 12.0
         };
         let mut data = vec![Corner::default(); m.t.len() * 3];
         par_chunks(&mut data, 3, |i, out| {
