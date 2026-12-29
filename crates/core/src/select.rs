@@ -817,13 +817,74 @@ impl Surface {
     }
 
     /// Moves the seam of a field where one pull takes it. `far` is how far everything is from it.
+    /// It stays one line: where the pull reaches over a spike or a finger, no piece of that comes
+    /// off by itself.
     pub fn pull(&self, field: &mut [f64], far: &HashMap<u32, f64>, p: &Pull) {
+        let mut turned: HashMap<u32, f64> = HashMap::new();
         for (v, by) in self.pulled(p) {
             let f = &mut field[v as usize];
+            let was = *f;
             // Real distances, or what was dragged before would come loose from the rest.
             let d = far.get(&v).copied().unwrap_or(if *f < 0.0 { -p.reach } else { p.reach });
             *f += (d - *f) * (by * 6.0).min(1.0) + p.by * by;
+            if (was < 0.0) != (*f < 0.0) {
+                turned.insert(v, was);
+            }
         }
+        // What changed sides without touching that side goes back.
+        for mut lone in self.sides(field, turned.keys().copied(), |v| turned.contains_key(&v)) {
+            for v in lone.drain(..) {
+                field[v as usize] = turned.remove(&v).unwrap_or(0.0);
+            }
+        }
+        // What was cut off from its own side by that goes along.
+        for side in [false, true] {
+            let next = turned.iter().filter(|t| (*t.1 < 0.0) == side).flat_map(|t| self.next_to(*t.0)).filter(|v| (field[*v as usize] < 0.0) == side);
+            let next: HashSet<u32> = next.collect();
+            let near = |v: u32| self.m.v[v as usize].distance(p.at) < p.reach * 2.5;
+            let small = self.sides(field, next.iter().copied(), near);
+            let all: usize = small.iter().map(|l| next.iter().filter(|v| l.contains(v)).count()).sum();
+            // One of them is the side itself, if none goes on beyond.
+            let keep = if all == next.len() { (0..small.len()).max_by_key(|&i| small[i].len()) } else { None };
+            for (_, l) in small.iter().enumerate().filter(|(i, _)| Some(*i) != keep) {
+                l.iter().for_each(|&v| field[v as usize] *= -1.0);
+            }
+        }
+    }
+
+    /// The vertices next to this one.
+    fn next_to(&self, v: u32) -> impl Iterator<Item = u32> + '_ {
+        self.around(v).iter().flat_map(move |&t| self.m.t[t as usize]).filter(move |k| *k != v)
+    }
+
+    /// The connected areas of one side of a field that these vertices are in, without those that
+    /// go on to where `on` says no.
+    fn sides(&self, field: &[f64], from: impl Iterator<Item = u32>, on: impl Fn(u32) -> bool) -> Vec<Vec<u32>> {
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut out = Vec::new();
+        for first in from {
+            if !seen.insert(first) {
+                continue;
+            }
+            let side = field[first as usize] < 0.0;
+            let (mut own, mut i, mut whole) = (vec![first], 0, on(first));
+            while i < own.len() {
+                for k in self.next_to(own[i]) {
+                    if (field[k as usize] < 0.0) == side {
+                        if !on(k) {
+                            whole = false;
+                        } else if seen.insert(k) {
+                            own.push(k);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if whole {
+                out.push(own);
+            }
+        }
+        out
     }
 
     /// The share of a pull that each vertex it reaches gets. It goes over the surface, so what is
