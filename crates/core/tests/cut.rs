@@ -450,9 +450,11 @@ fn specks_are_dropped_and_parts_kept() {
     m.append(&box_mesh(DVec3::splat(40.0), DVec3::new(40.1, 40.1, 43.0)));
     // A flake a little longer than the limit, with next to no volume.
     m.append(&box_mesh(DVec3::splat(50.0), DVec3::new(50.22, 50.05, 50.44)));
+    // A film: both sides on top of each other.
+    m.append(&box_mesh(DVec3::splat(70.0), DVec3::new(75.0, 75.0, 70.000_1)));
     // A small bead that is detail of the model.
     m.append(&box_mesh(DVec3::splat(60.0), DVec3::splat(60.9)));
-    let clean = m.without_specks(0.4).expect("three specks");
+    let clean = m.without_specks(0.4).expect("four specks and a film");
     assert_eq!(clean.shells(&clean.neighbors()).1, 3, "the cube, the thin pin and the bead stay");
     near(clean.volume(), 8000.0 + 0.03 + 0.729, 1e-6, "volume");
     assert!(box_mesh(DVec3::ZERO, DVec3::splat(0.1)).without_specks(0.4).is_none(), "never all of it");

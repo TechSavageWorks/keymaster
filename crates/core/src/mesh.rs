@@ -300,8 +300,8 @@ impl TriMesh {
     }
 
     /// The mesh without loose shells smaller than `least` every way, or a few times that with next
-    /// to no volume: specks, flakes and bubbles that no printer makes, which a cut or a boolean
-    /// can leave behind. `None` where there are none.
+    /// to no volume, or without any thickness: specks, flakes, films and bubbles that no printer
+    /// makes, which a cut or a boolean can leave behind. `None` where there are none.
     pub fn without_specks(&self, least: f64) -> Option<TriMesh> {
         let (of, n) = self.shells(&self.neighbors());
         if n < 2 {
@@ -309,13 +309,18 @@ impl TriMesh {
         }
         let mut size = vec![Aabb::EMPTY; n];
         let mut volume = vec![0.0; n];
+        let mut area = vec![0.0; n];
         for (t, s) in of.iter().enumerate() {
+            area[*s as usize] += self.cross(t).length() / 2.0;
             let [a, b, c] = self.tri(t);
             [a, b, c].into_iter().for_each(|p| size[*s as usize].add(p));
             volume[*s as usize] += a.dot(b.cross(c)) / 6.0;
         }
-        let flake = |i: usize| size[i].size().max_element() < 4.0 * least && volume[i].abs() < 0.5 * least.powi(3);
-        let speck: Vec<bool> = (0..n).map(|i| size[i].size().max_element() < least || flake(i)).collect();
+        let little = |i: usize| volume[i].abs() < 0.5 * least.powi(3);
+        let flake = |i: usize| size[i].size().max_element() < 4.0 * least && little(i);
+        // Two sides on top of each other, however large.
+        let film = |i: usize| little(i) && volume[i].abs() < area[i] * least * 0.005;
+        let speck: Vec<bool> = (0..n).map(|i| size[i].size().max_element() < least || flake(i) || film(i)).collect();
         // Never all of it.
         if !speck.contains(&true) || speck.iter().all(|s| *s) {
             return None;
