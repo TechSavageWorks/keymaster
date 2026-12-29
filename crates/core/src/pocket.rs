@@ -41,6 +41,12 @@ const CELL: f64 = 0.15;
 const SPOTS: f64 = 5000.0;
 /// Radius of the curves the pocket makes round what is in its way.
 const SMOOTH: f64 = 2.5;
+/// The most of a face that is given up for a straight side, and how much a side of the seam counts
+/// for more than any other direction.
+const GIVES: f64 = 0.15;
+const ALONG: f64 = 0.8;
+/// So little of a face that a side is always moved in for it.
+const SLIGHT: f64 = 0.08;
 /// Directions looked in for what is beside a spot.
 const AROUND: usize = 12;
 /// Corners that lie this close to a straight line are left out.
@@ -103,6 +109,17 @@ impl Sunk {
     /// 1 where the first part goes into the second, else -1.
     pub(crate) fn ways(&self) -> f64 {
         self.into
+    }
+
+    /// All that lies over an outline that is `by` larger, to keep what is changed inside the walls.
+    pub(crate) fn over(&self, f: &Frame, l: &[Vec<DVec2>], by: f64) -> Option<TriMesh> {
+        let far = l[0].iter().map(|p| p.distance(l[0][0])).fold(self.deep, f64::max) * 4.0;
+        block(f, self.plane, self.into, &grown(l, by), -far, far).map(|b| b.0)
+    }
+
+    /// The outline of the hole, as lines.
+    pub(crate) fn hole(&self) -> Vec<Vec<DVec2>> {
+        self.walls.iter().map(|l| l.at.clone()).collect()
     }
 
     /// Height of the ledge round the hole over the frame.
@@ -370,6 +387,8 @@ fn planned(f: &CutFace, goes: (&TriMesh, &Bvh), takes: (&TriMesh, &Bvh), r: &Rec
     // A ray may graze an edge, so a single spot says nothing.
     let sure = |i: usize| shut[i] && [i - 1, i + 1, i - w, i + w, i - w - 1, i - w + 1, i + w - 1, i + w + 1].iter().filter(|&&k| shut[k]).count() > 1;
     let blocked: Vec<DVec2> = on.iter().filter(|&&i| sure(i)).map(|&i| grid.at(i)).collect();
+    let (sides, blocked) = straight(&on.iter().map(|&i| grid.at(i)).collect::<Vec<_>>(), blocked, &f.outline, cell);
+    let beyond = |p: DVec2| sides.iter().map(|(n, c)| c - p.dot(*n)).fold(f64::INFINITY, f64::min);
     let far = |p: DVec2, l: &[DVec2]| l.iter().map(|q| q.distance_squared(p)).fold(f64::INFINITY, f64::min).sqrt();
     // Round what is in the way the line runs smoothly, or its spots would show in it.
     let clear: Vec<f64> = (0..w * h).into_par_iter().map(|i| if edge[i] > -SMOOTH { far(grid.at(i), &blocked) } else { 0.0 }).collect();
@@ -378,7 +397,8 @@ fn planned(f: &CutFace, goes: (&TriMesh, &Bvh), takes: (&TriMesh, &Bvh), r: &Rec
         .into_par_iter()
         .map(|i| {
             let round = if clear[i] > SMOOTH + cell { clear[i] - cell } else { SMOOTH - far(grid.at(i), &open) };
-            if edge[i] > 0.0 { round.min(edge[i] - INSET) } else { edge[i] - INSET }
+            let edge = (edge[i] - INSET).min(beyond(grid.at(i)));
+            if edge > -INSET { round.min(edge) } else { edge }
         })
         .collect();
 
@@ -538,7 +558,7 @@ fn outlined(grid: &Grid, by: f64) -> Option<Vec<Vec<DVec2>>> {
             l.push(place(at));
             at = n;
         }
-        let l = plain(&l);
+        let l = sharp(&plain(&l), grid.cell);
         if l.len() > 2 && cap::signed_area(&l).abs() > grid.cell * grid.cell * 4.0 {
             loops.push(l);
         }
@@ -555,6 +575,69 @@ fn outlined(grid: &Grid, by: f64) -> Option<Vec<Vec<DVec2>>> {
         out.push(l);
     }
     Some(out)
+}
+
+/// Straight sides that keep the pocket clear of what is in its way, each a direction and how far
+/// along it the pocket may go, and what is left that takes too much for one. A straight side looks
+/// meant, where a bite round a few spots looks like damage.
+fn straight(on: &[DVec2], blocked: Vec<DVec2>, seam: &[Vec<DVec2>], cell: f64) -> (Vec<(DVec2, f64)>, Vec<DVec2>) {
+    let key = |p: DVec2| ((p.x / cell).round() as i64, (p.y / cell).round() as i64);
+    let place: HashMap<(i64, i64), usize> = blocked.iter().enumerate().map(|(i, p)| (key(*p), i)).collect();
+    let (label, n) = crate::mesh::flood(blocked.len(), |i, next| {
+        let (x, y) = key(blocked[i]);
+        (-2..=2).flat_map(|a| (-2..=2).map(move |b| (x + a, y + b))).filter_map(|k| place.get(&k).copied()).for_each(next);
+    });
+    let mut bites: Vec<Vec<DVec2>> = vec![vec![]; n];
+    blocked.iter().zip(&label).for_each(|(p, l)| bites[*l as usize].push(*p));
+    // The largest first: what it takes may hold others.
+    bites.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    let along = seam[0].iter().zip(seam[0].iter().cycle().skip(1)).filter(|(a, b)| a.distance(**b) > cell * 8.0);
+    let ways: Vec<(DVec2, f64)> = along.map(|(a, b)| (-(*b - *a).perp().normalize(), ALONG)).chain((0..72).map(|k| (DVec2::from_angle(k as f64 * std::f64::consts::TAU / 72.0), 1.0))).collect();
+    let (mut sides, mut left): (Vec<(DVec2, f64)>, Vec<DVec2>) = (vec![], vec![]);
+    let gone = |p: DVec2, sides: &[(DVec2, f64)]| sides.iter().any(|(n, c)| p.dot(*n) > *c);
+    for b in bites {
+        let b: Vec<DVec2> = b.into_iter().filter(|p| !gone(*p, &sides)).collect();
+        if b.is_empty() {
+            continue;
+        }
+        let there: Vec<DVec2> = on.iter().copied().filter(|p| !gone(*p, &sides)).collect();
+        let best = ways.par_iter().map(|&(n, by)| {
+            let c = b.iter().map(|p| p.dot(n)).fold(f64::INFINITY, f64::min) - cell;
+            let size = there.iter().filter(|p| p.dot(n) > c).count();
+            // Moving a whole side in a little looks best of all.
+            let by = if by < 1.0 && (size as f64) < on.len() as f64 * SLIGHT { by * 0.1 } else { by };
+            (size as f64 * by, size, (n, c))
+        });
+        match best.min_by(|a, b| a.0.total_cmp(&b.0)) {
+            Some((_, size, side)) if (size as f64) < on.len() as f64 * GIVES => sides.push(side),
+            _ => left.extend(b),
+        }
+    }
+    (sides, left)
+}
+
+/// The line with real corners where the grid cut them off.
+fn sharp(l: &[DVec2], cell: f64) -> Vec<DVec2> {
+    let n = l.len();
+    let long = |i: usize| l[i % n].distance(l[(i + 1) % n]) > cell * 3.0;
+    let Some(first) = (0..n).find(|&i| long(i)) else { return l.to_vec() };
+    let mut out = Vec::new();
+    let mut i = first;
+    while i < first + n {
+        // Side `i` is long; the next long one is `j`, with only short ones between.
+        let j = (i + 1..=first + n).find(|&j| long(j)).unwrap();
+        let (a, b, c, d) = (l[i % n], l[(i + 1) % n], l[j % n], l[(j + 1) % n]);
+        let (u, v) = (b - a, d - c);
+        let turn = u.normalize().perp_dot(v.normalize());
+        let meet = b + u * ((c - b).perp_dot(v) / u.perp_dot(v));
+        if j > i + 1 && turn.abs() > 0.2 && (i + 1..=j).all(|k| l[k % n].distance(meet) < cell * 2.0) {
+            out.push(meet);
+        } else {
+            out.extend((i + 1..=j).map(|k| l[k % n]));
+        }
+        i = j;
+    }
+    out
 }
 
 /// A closed line without the corners it doesn't need.

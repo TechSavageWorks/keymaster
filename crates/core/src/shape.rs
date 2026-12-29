@@ -317,6 +317,11 @@ pub struct Bench {
     pub free: Vec<bool>,
     /// Lowest and highest each spot can go, so no wall gets too thin.
     range: Vec<(f64, f64)>,
+    /// Spots past the wall of a pocket. They go along with what is shaped up to it, and
+    /// everything that is built is cut off at the wall.
+    past: Vec<bool>,
+    /// How far each spot is inside the seam, or inside the wall of a pocket.
+    rim: Vec<f64>,
 }
 
 /// What a change made of both parts.
@@ -347,12 +352,22 @@ impl Bench {
         let n = start.t.len();
         let skin_tree = Bvh::new(&face.skin);
         let (low, high) = face.skin.v.iter().map(|p| f.height(*p)).fold((0.0f64, 0.0f64), |a, h| (a.0.min(h), a.1.max(h)));
-        let on: Vec<bool> = (0..n).into_par_iter().map(|k| cap::clearance(start.node(k), &face.outline) > 0.0).collect();
+        // Measured from the seam itself rather than from the grid, which would leave steps along it.
+        let rim: Vec<f64> = (0..n).into_par_iter().map(|k| cap::clearance(start.node(k), &face.outline)).collect();
+        let on: Vec<bool> = rim.iter().map(|r| *r > 0.0).collect();
+        // The end of a part in a pocket has solid all round it, so it can be shaped right up to
+        // the wall, and the brush reaches a little further to do that evenly.
+        let sunk = face.sunk.as_deref();
+        let brink = |k: usize| sunk.is_some() && !on[k] && rim[k] > -(s.gap + 2.0 * start.step);
+        let past: Vec<bool> = (0..n).map(|k| sunk.is_some() && !on[k] && !brink(k)).collect();
         let mut cap: Vec<f64> = (0..n)
             .into_par_iter()
             .map(|k| {
                 if face.flat {
                     return 0.0;
+                }
+                if sunk.is_some() && rim[k] < 0.05 {
+                    return f64::NAN;
                 }
                 let o = f.at(start.node(k), low - 1.0);
                 skin_tree.ray(&face.skin, o, f.n, 0.0, high - low + 2.0).map_or(f64::NAN, |h| h.t + low - 1.0)
@@ -373,7 +388,7 @@ impl Bench {
             (0..n)
                 .into_par_iter()
                 .map(|k| {
-                    if under(k) {
+                    if under(k) || sunk.is_some() && rim[k] < 0.05 {
                         return f64::NAN;
                     }
                     let near = cap[k] + if i == 0 { start.t[k] } else { after[k] };
@@ -406,7 +421,7 @@ impl Bench {
             let to = |k2: usize| (cap[k] - cap[k2]).abs() > WALL * start.step;
             x > 0 && to(k - 1) || x + 1 < start.nx && to(k + 1) || y > 0 && to(k - start.nx) || y + 1 < start.ny && to(k + start.nx)
         };
-        let good: Vec<bool> = (0..n).into_par_iter().map(|k| on[k] && !steep(k) && (under(k) || off.iter().all(|o| !o[k].is_nan()))).collect();
+        let good: Vec<bool> = (0..n).into_par_iter().map(|k| brink(k) || on[k] && !steep(k) && (under(k) || sunk.is_some() && rim[k] < 0.05 || off.iter().all(|o| !o[k].is_nan()))).collect();
         for o in &mut off {
             // Traces of earlier changes must not add up.
             o.iter_mut().filter(|o| o.abs() < 2.0 * CLEAR).for_each(|o| *o = 0.0);
@@ -415,12 +430,10 @@ impl Bench {
         let ends = [0, 1].map(|i| (0..n).map(|k| cap[k] + off[i][k] + if i == 0 { start.t[k] } else { after[k] }).collect::<Vec<f64>>());
         // The second part keeps the gap from what is shaped, so the last bit before a wall stays.
         let clear = s.gap + 1.5 * start.step;
-        // Measured from the seam itself rather than from the grid, which would leave steps along it.
-        let rim: Vec<f64> = (0..n).into_par_iter().map(|k| cap::clearance(start.node(k), &face.outline)).collect();
         let walls = start.away(|k| !good[k] && rim[k] > clear);
         // `need` stays between what is shaped and the outside.
         let need = s.thinnest + s.gap;
-        let inner: Vec<f64> = (0..n).map(|k| if good[k] { (rim[k] - clear.max(need)).min(walls[k] - clear) } else { 0.0 }).collect();
+        let inner: Vec<f64> = (0..n).map(|k| if !good[k] { 0.0 } else if sunk.is_some() { walls[k] - clear } else { (rim[k] - clear.max(need)).min(walls[k] - clear) }).collect();
         let free: Vec<bool> = inner.iter().map(|d| *d > 0.0).collect();
 
         // How far each spot can go.
@@ -445,15 +458,36 @@ impl Bench {
                 };
                 // It rises gently from the edge, where it stays as it was cut.
                 let edge = inner[k] * RISE * inner[k] / (inner[k] + 4.0 * start.step);
-                ((start.t[k] - way(-1.0)).max(-edge).min(start.t[k]), (start.t[k] + way(1.0)).min(edge).max(start.t[k]))
+                // At the wall of a pocket it stays well below the ledge.
+                let (mut down, mut up) = (edge, edge);
+                if let Some(s) = sunk {
+                    let deep = (cap[k] - s.ledge(start.node(k))) * s.ways();
+                    let most = deep.max(0.0) * 0.7 + RISE * (rim[k] - need).max(0.0);
+                    if s.ways() > 0.0 { down = down.min(most) } else { up = up.min(most) }
+                }
+                ((start.t[k] - way(-1.0)).max(-down).min(start.t[k]), (start.t[k] + way(1.0)).min(up).max(start.t[k]))
             })
             .collect();
         // Room that ends all at once would leave a step in what is shaped up to it.
         let (mut low, mut high): (Vec<f64>, Vec<f64>) = range.into_iter().map(|r| (-r.0, r.1)).unzip();
-        rayon::join(|| start.eased(&mut low), || start.eased(&mut high));
+        for l in [&mut low, &mut high] {
+            if past.contains(&true) {
+                (0..n).filter(|k| past[*k]).for_each(|k| l[k] = f64::NAN);
+                diffuse(&start, l);
+            }
+        }
+        let calm = |l: &mut Vec<f64>| {
+            start.eased(l);
+            // Where two limits meet at a slant the grid leaves saw teeth, and what is pushed all
+            // the way would show them.
+            let mut s = start.squeezed(l, 2.0 * start.step, true);
+            (0..6).for_each(|_| s = start.softer(&s));
+            l.iter_mut().zip(s).for_each(|(l, s)| *l = l.min(s));
+        };
+        rayon::join(|| calm(&mut low), || calm(&mut high));
         let range = (0..n).map(|k| ((-low[k]).min(start.t[k]), high[k].max(start.t[k]))).collect();
 
-        let mut bench = Bench { bare: [a.clone(), b.clone()], whole, tree, contact: contact.clone(), old: seam.clone(), start, cap, ends, on, free, range };
+        let mut bench = Bench { bare: [a.clone(), b.clone()], whole, tree, contact: contact.clone(), old: seam.clone(), start, cap, ends, on, free, range, past, rim };
         bench.undress()?;
         Ok(bench)
     }
@@ -578,8 +612,12 @@ impl Bench {
         if !t.iter().any(|t| t.abs() > SAME) && !g.shaped() {
             return vec![0.0; t.len()];
         }
-        let bound = |t: &mut [f64]| t.iter_mut().zip(&self.range).for_each(|(t, r)| *t = t.clamp(r.0, r.1));
         let mut t = t.to_vec();
+        if self.past.contains(&true) {
+            t.iter_mut().zip(&self.past).filter(|(_, p)| **p).for_each(|(t, _)| *t = f64::NAN);
+            diffuse(g, &mut t);
+        }
+        let bound = |t: &mut [f64]| t.iter_mut().zip(&self.range).for_each(|(t, r)| *t = t.clamp(r.0, r.1));
         bound(&mut t);
         // Ridges on one part are thin walls there, narrow grooves are thin walls on the other.
         let r = self.contact.settings.thinnest / 2.0;
@@ -589,7 +627,7 @@ impl Bench {
         let mut up: Vec<f64> = t.iter().map(|t| t.max(0.0)).collect();
         let mut down: Vec<f64> = t.iter().map(|t| (-t).max(0.0)).collect();
         rayon::join(|| g.eased(&mut up), || g.eased(&mut down));
-        let only = |k: usize, h: f64| if self.free[k] { h } else { g.t[k] };
+        let only = |k: usize, h: f64| if self.free[k] || self.past[k] { h } else { g.t[k] };
         let mut t: Vec<f64> = (0..t.len()).map(|k| only(k, up[k] - down[k])).collect();
         // Steps of the grid would show as feathers along the edge.
         for _ in 0..3 {
@@ -613,6 +651,14 @@ impl Bench {
         let next = Relief { t, ..g.clone() };
         let now = next.spread(s.gap);
         let to = [0, 1].map(|i| self.level(i, &next.t, s.gap));
+        // In a pocket all of it ends at the walls: what goes on the part a hair inside its own
+        // side, and the rest where the other part is solid or where there is the gap.
+        let hole = face.sunk.as_ref().map(|s| s.hole());
+        let clip = |m: Option<TriMesh>, l: Option<&[Vec<DVec2>]>, by: f64| -> Result<Option<TriMesh>, String> {
+            let (Some(m), Some(l), Some(s)) = (m.as_ref(), l, face.sunk.as_ref()) else { return Ok(m) };
+            let over = s.over(f, l, by).ok_or("The wall of the pocket could not be followed.")?;
+            Ok(Some(solid::common(m, &over)?).filter(|m| !m.t.is_empty()))
+        };
         let sides: Vec<Result<TriMesh, String>> = (0..2)
             .into_par_iter()
             .map(|i| {
@@ -628,6 +674,10 @@ impl Bench {
                 let down = |k: usize| (if to[k] < from[k] - SAME { to[k] } else if changed(k) { to[k] + OFF } else { from[k] + OFF }, from[k].max(to[k]) + PAST);
                 let down = prism(f, g, &lowered, &(0..now.len()).map(down).collect::<Vec<_>>());
                 let (add, cut) = if i == 0 { (up, down) } else { (down, up) };
+                let goes = face.sunk.as_ref().is_some_and(|s| (s.ways() > 0.0) == (i == 0));
+                let line = if goes { Some(&face.outline[..]) } else { hole.as_deref() };
+                let (more, less) = if goes { (-OFF, (s.gap / 2.0).max(0.01)) } else { (0.02, OFF) };
+                let (add, cut) = (clip(add, line, more)?, clip(cut, line, less)?);
                 let some = |m: Option<TriMesh>| m.into_iter().collect::<Vec<_>>();
                 let (add, cut) = (some(add), some(cut));
                 if add.is_empty() && cut.is_empty() {
@@ -643,8 +693,15 @@ impl Bench {
         joints::check_all(&self.whole, &self.tree, std::slice::from_ref(&face), &mut joints, s);
         let shaped = grown(g, |k| next.t[k].abs() > SAME || now[k].abs() > SAME || g.touched[k] || (to[0][k] - self.ends[0][k]).abs() > SAME);
         // Between both parts, a hair into each, wherever they aren't as they were cut.
-        let room: Vec<(f64, f64)> = (0..now.len()).map(|k| (to[0][k] - 1.5 * CLEAR, to[1][k] + 1.5 * CLEAR)).collect();
-        let sheet = prism(f, g, &shaped, &room);
+        // Along the wall of a pocket that has to reach from the old floor to the new one.
+        let wall = |k: usize| face.sunk.is_some() && self.rim[k] < s.gap + 2.0 * g.step;
+        let room = |k: usize| {
+            let (a, b) = (to[0][k], to[1][k]);
+            let (a, b) = if wall(k) { (a.min(self.cap[k]), b.max(self.cap[k] + s.gap)) } else { (a, b) };
+            (a - 1.5 * CLEAR, b + 1.5 * CLEAR)
+        };
+        let sheet = prism(f, g, &shaped, &(0..now.len()).map(room).collect::<Vec<_>>());
+        let sheet = clip(sheet, hole.as_deref(), 0.02)?;
 
         let pieces = Pieces { parts: vec![a, b], positive: vec![false, true], faces: vec![face.clone()], ..Pieces::default() };
         let mut built = joints::build(&pieces, &joints, s);
