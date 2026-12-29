@@ -624,7 +624,7 @@ impl App {
 
     pub fn poll(&mut self) {
         while let Ok(d) = self.jobs.1.try_recv() {
-            if !matches!(d, Done::Update(_) | Done::Parts(..) | Done::Thin(..) | Done::Folds | Done::Missed { .. } | Done::Joints(..) | Done::Shaped(..) | Done::Flat(..)) {
+            if !matches!(d, Done::Update(_) | Done::Parts(..) | Done::Thin(..) | Done::Folds | Done::Missed { .. } | Done::Joints(..) | Done::Shaped(..) | Done::Flat(..) | Done::Edge(..)) {
                 self.busy = None;
             }
             match d {
@@ -676,6 +676,8 @@ impl App {
                 Done::Joints(stamp, list) => self.joints_found(stamp, list),
                 Done::Opened(r) => self.joint_opened(r),
                 Done::Shaped(t, r) => self.joint_shaped(t, r),
+                Done::Edge(epoch, r) => self.edge_ready(epoch, r),
+                Done::Edged(epoch, r) => self.edge_moved(epoch, r),
                 Done::Flat(s, a, r) => self.flat_found(&s, a, r),
                 Done::Combined { ids, mut part, note, again } => {
                     self.remember();
@@ -1929,6 +1931,7 @@ impl eframe::App for App {
         self.dark = ui.visuals().dark_mode;
         self.poll();
         self.follow_tug();
+        self.follow_edge();
         self.resync_joint();
         self.find_joints();
         self.follow_flat();

@@ -273,3 +273,20 @@ fn gaps_between_blocks_do_not_trap_resin() {
     filled(&u, "the merged block");
     assert!((u.volume() - 54000.0).abs() < 1.0, "{}", u.volume());
 }
+
+/// Many tools go through a model a few at a time. Those that touch each other must still count one
+/// after another, and none may count twice.
+#[test]
+fn tools_beside_and_in_each_other_all_count() {
+    let block = |x: f64, w: f64, z: (f64, f64)| box_mesh(DVec3::new(x, 2.0, z.0), DVec3::new(x + w, 4.0, z.1));
+    let base = box_mesh(DVec3::ZERO, DVec3::new(40.0, 6.0, 10.0));
+    // Two clear of each other, one across both, one more by itself.
+    let tools = [block(2.0, 2.0, (8.0, 12.0)), block(8.0, 2.0, (8.0, 12.0)), block(3.0, 6.0, (9.0, 11.0)), block(20.0, 4.0, (8.0, 12.0))];
+    let more = solid::combine(&base, &tools, &[]).unwrap();
+    let less = solid::combine(&base, &[], &tools).unwrap();
+    assert_solid(&more, "with all of them");
+    assert_solid(&less, "without them");
+    // Above the top: 2x2x2 twice, 4x2x1 between them, 4x2x2.
+    near(more.volume(), 2400.0 + 8.0 + 8.0 + 8.0 + 16.0, 1e-6, "with all of them");
+    near(less.volume(), 2400.0 - 8.0 - 8.0 - 8.0 - 16.0, 1e-6, "without them");
+}

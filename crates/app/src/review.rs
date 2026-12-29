@@ -3,6 +3,7 @@
 //! and a picture of both sides of each cut to `<folder>/<model>/`. CASES picks the kinds of cut
 //! (plane, part, area, blob, slice, printer), MOST how many of each, PICTURES=0 leaves pictures out.
 //! EDIT=1 also changes every joint by hand afterwards, twice, and measures the parts again.
+//! EDIT=edge only moves the outer edges.
 //!
 //! Everything is measured on the finished parts, keys included, with code of its own, so that it
 //! doesn't repeat what the cut believed while it was planned.
@@ -725,7 +726,7 @@ pub fn run(args: &[String]) {
                         picture(s, &plan, &parts, &dir.join(format!("{}-{}.png", c.tool, c.what.replace(' ', "_"))));
                     }
                     let edited = std::env::var("EDIT").is_ok().then(|| {
-                        let (parts, words) = crate::joint::tried(parts, count);
+                        let (parts, words) = crate::joint::tried(parts, count, true);
                         let mut seen = measure(s, &plan, &parts, words);
                         if pictures {
                             picture(s, &plan, &parts, &dir.join(format!("{}-{}-edited.png", c.tool, c.what.replace(' ', "_"))));

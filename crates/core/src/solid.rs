@@ -86,14 +86,30 @@ pub fn combine(base: &TriMesh, add: &[TriMesh], cut: &[TriMesh]) -> Result<TriMe
     combine_all(base, add, cut)
 }
 
+/// The same solids in as few meshes as it takes, so that a large model is worked through less often.
+/// Only what is clear of each other shares one, and what isn't keeps its order.
+fn apart(list: &[TriMesh]) -> Vec<TriMesh> {
+    let mut all: Vec<(TriMesh, Vec<Aabb>)> = Vec::new();
+    for m in list {
+        let b = m.bounds().grown(0.01);
+        let at = all.iter().rposition(|(_, l)| l.iter().any(|o| o.overlaps(&b))).map_or(0, |i| i + 1);
+        if at == all.len() {
+            all.push(Default::default());
+        }
+        all[at].0.append(m);
+        all[at].1.push(b);
+    }
+    all.into_iter().map(|a| a.0).collect()
+}
+
 fn combine_all(base: &TriMesh, add: &[TriMesh], cut: &[TriMesh]) -> Result<TriMesh, String> {
     if add.is_empty() && cut.is_empty() {
         return Ok(base.clone());
     }
     let mut m = to_kernel(base)?;
     for (list, op) in [(add, OpType::Add), (cut, OpType::Subtract)] {
-        for s in list {
-            m = m.boolean_with_engine(&to_kernel(s)?, op, BooleanEngine::Auto);
+        for s in apart(list) {
+            m = m.boolean_with_engine(&to_kernel(&s)?, op, BooleanEngine::Auto);
             if m.status() != Error::NoError {
                 return Err(format!("A joint could not be built ({}).", m.status().to_str()));
             }
@@ -276,6 +292,14 @@ pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
     } else {
         Err("These parts could not be made into one solid.".into())
     }
+}
+
+/// The same solid without the needles that putting parts together leaves along their old seams.
+/// The surface moves by `by` at most. `None` where that changes nothing.
+pub fn plainer(m: &TriMesh, by: f64) -> Option<TriMesh> {
+    let r = from_kernel(&to_kernel(m).ok()?.as_original().simplify(by));
+    let near = |a: f64, b: f64| (a - b).abs() <= b.abs() * 1e-3 + 1e-9;
+    (r.t.len() < m.t.len() && r.health().closed() && near(r.volume(), m.volume())).then_some(r)
 }
 
 /// Merges overlapping shells into one solid with a single outer surface.

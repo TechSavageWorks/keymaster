@@ -61,6 +61,15 @@ pub struct CutFace {
 }
 
 impl CutFace {
+    /// Where the face meets the outside of both parts, also when they meet in a pocket.
+    pub fn seam(&self) -> Vec<Vec<DVec3>> {
+        let on = |p: &DVec2| self.frame.at(*p, self.height(*p));
+        match &self.sunk {
+            Some(s) => s.seam(&self.frame),
+            None => self.outline.iter().map(|l| l.iter().map(on).collect()).collect(),
+        }
+    }
+
     /// Height of the cut face over its frame at a point.
     pub fn height(&self, p: DVec2) -> f64 {
         self.cap_height(p) + self.relief.as_ref().map_or(0.0, |r| r.at(p))

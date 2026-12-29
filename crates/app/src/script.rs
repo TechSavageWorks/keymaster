@@ -350,6 +350,16 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         }
         // A point of the chosen key or of the pocket, on a side, `near` at its foot or rim or `far` at
         // its tip or floor, and how many pixels beside it.
+        // A dot on the outer edge of the cut: side, which one, and how far beside it.
+        "on-edge" => {
+            if let Some(p) = a.edge_spot(n(1) as usize, n(2)) {
+                let p = p + eframe::egui::vec2(n(3) as f32, n(4) as f32);
+                a.feed.0.push(eframe::egui::Event::PointerMoved(p));
+                s.mouse = p;
+            } else {
+                s.note("  no such spot");
+            }
+        }
         "on-point" => {
             if let Some(p) = a.joint_point(n(1) as usize, w.get(2) == Some(&"far"), n(3) as usize) {
                 let p = p + eframe::egui::vec2(n(4) as f32, n(5) as f32);

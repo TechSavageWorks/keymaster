@@ -3,6 +3,7 @@
 
 use crate::app::{App, Tool, SHAPES};
 use crate::camera::Camera;
+use crate::edge::{self as rim, Moved, Rim};
 use crate::model::{self, Beside, Done, Link, Part};
 use crate::render::{rgba, Act, GpuMesh, Item, ItemKind, Line, View};
 use crate::theme::{self, bold, hint, number, primary, row, segmented, slider, PARTS};
@@ -10,6 +11,7 @@ use crate::viewport::{tag, Drag};
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
 use keymaster_core::cap;
+use keymaster_core::cap::Frame;
 use keymaster_core::cut::CutFace;
 use keymaster_core::glam::{DVec2, DVec3};
 use keymaster_core::grips::{Edge, Hold};
@@ -18,7 +20,7 @@ use keymaster_core::laid::{Look, Shown};
 use keymaster_core::mesh::TriMesh;
 use keymaster_core::pocket::{Form, Limits, SHALLOW};
 use keymaster_core::select::Surface;
-use keymaster_core::shape::{Bench, Brush};
+use keymaster_core::shape::{Bench, Brush, Relief};
 use keymaster_core::solid::Seam;
 use std::sync::Arc;
 
@@ -95,6 +97,8 @@ pub struct Pair {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
     Face,
+    /// The line where the cut meets the outside.
+    Edge,
     Pocket,
     Keys,
 }
@@ -122,7 +126,7 @@ pub struct Open {
     pub parts: [u64; 2],
     id: u64,
     bench: Arc<Bench>,
-    look: Look,
+    pub look: Look,
     t: Vec<f64>,
     pub joints: Vec<Joint>,
     settings: Settings,
@@ -154,6 +158,7 @@ pub struct Open {
     next: Option<Next>,
     pub mode: Mode,
     pub picked: Option<usize>,
+    pub edge: Rim,
     meshes: Option<Meshes>,
 }
 
@@ -186,14 +191,16 @@ pub struct Joinery {
     /// Joint in the list under the pointer.
     over: Option<usize>,
     before: Option<Camera>,
-    epoch: u64,
+    /// The joint to go on with once it is found again, as after undo.
+    back: Option<(DVec3, Mode)>,
+    pub epoch: u64,
 }
 
 const MOVING: &str = "Changing the pocket in both parts";
 const NOTHING_HERE: &str = "The keys here were made too close to something else.";
 
 /// The joints between parts that can be opened.
-fn find(parts: &[Part]) -> Vec<Spot> {
+pub fn find(parts: &[Part]) -> Vec<Spot> {
     let mut out: Vec<Spot> = Vec::new();
     let mut seen: Vec<u64> = Vec::new();
     for l in parts.iter().rev().flat_map(|p| p.links.iter().rev()) {
@@ -288,9 +295,83 @@ fn open(a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<B
         next: None,
         mode: Mode::Face,
         picked: None,
+        edge: Rim::new(link.size()),
         meshes: None,
         bench,
     }))
+}
+
+/// What was done to a joint by hand, to do it again on a cut that is a little different.
+pub struct Kept {
+    pub id: u64,
+    /// Middle of the face.
+    pub middle: DVec3,
+    frame: Frame,
+    shape: Option<Relief>,
+    /// The pocket, and whether it is another one than was cut.
+    form: Option<(Form, bool)>,
+}
+
+impl Kept {
+    pub fn shaped(&self) -> bool {
+        self.shape.is_some()
+    }
+
+    /// The same without what was shaped with the brush.
+    pub fn plain(&self) -> Kept {
+        Kept { shape: None, form: self.form.clone(), ..*self }
+    }
+}
+
+/// Opens the joint of two parts that were cut again, with what was done to the one before.
+/// Says whether the pocket could stay as it was.
+pub fn carried(k: &Kept, a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<(Box<Open>, [Part; 2], bool), String> {
+    let mut o = open(a.clone(), b.clone(), link.clone(), right, epoch)?;
+    let f = o.look.frame;
+    let mut same = true;
+    let mut any = false;
+    if let (Some((was, true)), Some(now)) = (&k.form, o.form.clone()) {
+        let along = f.to_2d(f.o + k.frame.at(was.along, 0.0) - k.frame.at(DVec2::ZERO, 0.0)) - f.to_2d(f.o);
+        let there = was.placed(along.normalize_or(DVec2::X), |p| f.to_2d(k.frame.at(p, k.frame.height(f.o))));
+        let fits = |l: &Form| o.limits.as_ref().is_some_and(|m| m.allow(l).is_ok());
+        if fits(&there) {
+            o.form = Some(there);
+        } else if let Some(l) = o.limits.as_ref().and_then(|m| m.eased(&there)) {
+            o.form = Some(l);
+        } else {
+            same = false;
+            o.deepen(was.deep);
+            let f = o.form.clone().unwrap_or(now);
+            o.reform(|k| Form { corner: was.corner * k, gap: f.gap + (was.gap - f.gap) * k, ..f.leaning(was.lean() * k) });
+        }
+        any = o.pocket_changed();
+    }
+    if let Some(r) = &k.shape {
+        let up = f.n.dot(k.frame.n);
+        for i in (0..o.t.len()).filter(|i| o.bench.free[*i]) {
+            let p = k.frame.to_2d(f.at(o.bench.start.node(i), o.bench.cap[i]));
+            o.t[i] = r.at(p) * up;
+        }
+        o.t = o.bench.settled(&o.t);
+        any = true;
+    }
+    if !any {
+        return Ok((o, [a, b], same));
+    }
+    let p = build(o.change(), &link, [&a, &b])?;
+    let made = Arc::new(p.made);
+    o.go_to(made.clone());
+    o.made = vec![made];
+    Ok((o, p.parts, same))
+}
+
+/// The joint nearest to a spot, opened.
+#[cfg(test)]
+pub fn opened(parts: &[Part], near: DVec3) -> Box<Open> {
+    let l = find(parts).into_iter().min_by(|a, b| a.at.distance(near).total_cmp(&b.at.distance(near))).unwrap();
+    assert!(l.why.is_none(), "{:?}", l.why);
+    let [a, b] = l.parts.map(|id| parts.iter().find(|p| p.id == id).unwrap().clone());
+    open(a, b, l.link.clone(), DVec3::X, 1).unwrap()
 }
 
 /// A change to a joint, to be worked out.
@@ -348,7 +429,7 @@ fn build(mut c: Change, old: &Link, [a, b]: [&Part; 2]) -> Result<Box<Pair>, Str
 /// Changes every joint of finished parts as a person might: strokes that raise, carve and smooth,
 /// then a key that is moved, turned and reshaped, then the pocket. Twice, with the joint closed in between. For
 /// `--review` and tests. Says what couldn't be done.
-pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
+pub fn tried(mut parts: Vec<Part>, seed: usize, edges: bool) -> (Vec<Part>, Vec<String>) {
     let mut said = Vec::new();
     let mut k = seed as f64 * 0.37;
     let mut dice = || {
@@ -376,7 +457,9 @@ pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
             }
             let free: Vec<usize> = (0..o.t.len()).filter(|k| o.bench.free[*k]).collect();
             let size = o.look.size;
-            for i in 0..6 {
+            // EDIT=edge moves only the outer edges.
+            let only = std::env::var("EDIT").is_ok_and(|e| e == "edge");
+            for i in 0..if only { 0 } else { 6 } {
                 if free.is_empty() {
                     said.push("nothing to shape".into());
                     break;
@@ -395,7 +478,7 @@ pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
             }
             o.reshape();
             let keep = o.joints.iter().filter(|j| j.problem.is_none()).count();
-            if !o.joints.is_empty() {
+            if !o.joints.is_empty() && !only {
                 let at = o.joints[0].at + DVec2::from_angle(dice() * 6.3) * size * 0.1;
                 o.move_key(0, at);
                 o.joints[0].angle += 0.3;
@@ -404,12 +487,12 @@ pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
             }
             // Two points of a key, then the pocket's numbers and two of its points.
             let mut pulled = (0, 0);
-            if let Some(j) = o.joints.first_mut().filter(|j| j.rail == 0.0) {
+            if let Some(j) = o.joints.first_mut().filter(|j| j.rail == 0.0 && !only) {
                 (j.lean, j.corner) = (Some(dice() * 20.0), dice() * j.width * 0.3);
                 o.wished = o.joints.clone();
                 o.reshape();
             }
-            if let Some(f) = o.form.clone() {
+            if let Some(f) = o.form.clone().filter(|_| !only) {
                 let (long, wide) = f.size();
                 let (deep, lean, corner) = (f.deep * (0.6 + 2.0 * dice()), dice() * 30.0, dice() * 0.3 * wide);
                 let by = (0.8 + 0.3 * dice(), 0.8 + 0.3 * dice());
@@ -421,7 +504,7 @@ pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
                 let f = o.form.as_ref().unwrap();
                 said.push(format!("pocket {:.2} deep, {:.0} degrees, {:.2} round, {:.1} by {:.1} of {long:.1} by {wide:.1}", f.deep, f.lean(), f.corner, f.size().0, f.size().1));
             }
-            for i in 0..4 {
+            for i in 0..if only { 0 } else { 4 } {
                 let k = (dice() * 97.0) as usize;
                 let way = DVec2::from_angle(dice() * 6.3) * size * (0.03 + 0.12 * dice());
                 let (edge, alone) = (if dice() < 0.5 { Edge::Base } else { Edge::Top }, dice() < 0.3);
@@ -445,14 +528,47 @@ pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
             }
             said.push(format!("pulled {} on the key, {} on the walls{}", pulled.0, pulled.1, if o.form.is_none() { ", no walls" } else { "" }));
             let t = std::time::Instant::now();
-            match build(o.change(), &s.link, [&a, &b]) {
+            match (!only).then(|| build(o.change(), &s.link, [&a, &b])).transpose() {
                 Err(e) => said.push(format!("NOT BUILT {e}")),
-                Ok(p) => {
+                Ok(None) => {}
+                Ok(Some(p)) => {
                     let high = p.made.t.iter().fold((0.0f64, 0.0f64), |r, t| (r.0.min(*t), r.1.max(*t)));
                     let kept = p.made.joints.iter().filter(|j| j.problem.is_none()).count();
                     said.push(format!("{round}: shaped {:.2} to {:.2}, keys {} then {keep} then {kept}, opened {opened:.1}s built {:.1}s", high.0, high.1, s.link.contact.joints.len(), t.elapsed().as_secs_f64()));
                     let [a, b] = p.parts;
                     (parts[at[0]], parts[at[1]]) = (a, b);
+                }
+            }
+            // Then the outer edge, from any spot of it.
+            if !edges {
+                continue;
+            }
+            let list = find(&parts);
+            let Some(s) = list.iter().filter(|x| x.why.is_none() && x.parts == s.parts).min_by(|x, y| x.at.distance(s.at).total_cmp(&y.at.distance(s.at))) else { continue };
+            let [a, b] = at.map(|i| parts[i].clone());
+            let Ok(o) = open(a.clone(), b.clone(), s.link.clone(), DVec3::X, 1) else { continue };
+            let (t, reach) = (std::time::Instant::now(), size * (0.1 + 0.4 * dice()));
+            let e = match rim::Edge::new(o.bench.whole.clone(), &a, &b, o.id, reach) {
+                Ok(e) => e,
+                Err(e) => {
+                    said.push(format!("NO EDGE {e}"));
+                    continue;
+                }
+            };
+            let ready = t.elapsed().as_secs_f64();
+            let l = &e.lines[(dice() * 97.0) as usize % e.lines.len()];
+            let (p, by) = (l[(dice() * 9973.0) as usize % l.len()], (dice() - 0.5) * size * 0.4);
+            let Some((pull, _)) = e.across(p, by).and_then(|q| e.to(q, reach)) else {
+                said.push(format!("edge can't follow {by:.1}"));
+                continue;
+            };
+            let t = std::time::Instant::now();
+            match rim::moved(&e, &pull, [&a, &b], &o.kept(), &Beside::new(&parts, &s.parts), DVec3::X, 1) {
+                Err(e) => said.push(format!("edge {by:.1} mm: {e}")),
+                Ok(m) => {
+                    let lap = keymaster_core::solid::common(m.parts[0].mesh(), m.parts[1].mesh()).map_or(0.0, |c| c.volume());
+                    said.push(format!("edge {by:.1} mm along {reach:.1} of {size:.1}, ready {ready:.1}s moved {:.1}s, in each other {lap:.4}, pocket {} then {}, {}", t.elapsed().as_secs_f64(), o.sinks(), m.open.sinks(), m.note.as_deref().unwrap_or_default()));
+                    m.settle(&mut parts);
                 }
             }
         }
@@ -491,8 +607,39 @@ impl Open {
         self.form != form(&self.bench.contact.face)
     }
 
+    /// The seam of this joint, as one of its parts has it.
+    pub fn now_seam(&self, parts: &[Part]) -> Option<Arc<Seam>> {
+        parts.iter().filter(|p| self.parts.contains(&p.id)).flat_map(|p| &p.links).find(|l| l.contact.id == self.id).map(|l| l.seam.clone())
+    }
+
+    /// What is still being worked out for it no longer counts.
+    pub fn renew(&mut self, epoch: u64) {
+        self.epoch = epoch;
+    }
+
+    /// Both parts as one, among what else is known of the joint.
+    pub fn solid(&self) -> Arc<Bench> {
+        self.bench.clone()
+    }
+
+    pub fn sinks(&self) -> bool {
+        self.form.is_some()
+    }
+
+    /// What was done to it so far.
+    pub fn kept(&self) -> Kept {
+        let face = &self.bench.contact.face;
+        let form = self.form.clone().zip(face.sunk.as_ref()).map(|(f, s)| (f.clone(), f != s.first));
+        let shape = self.t.iter().any(|t| t.abs() > 0.01).then(|| {
+            let mut r = self.bench.start.clone();
+            r.t.clone_from(&self.t);
+            r
+        });
+        Kept { id: self.id, middle: self.look.mid, frame: face.frame, shape, form }
+    }
+
     /// Another depth. Where a wall would get too thin for it, that wall moves in.
-    fn deepen(&mut self, deep: f64) {
+    pub fn deepen(&mut self, deep: f64) {
         let (Some(limits), Some(f)) = (self.limits.clone(), self.form.clone()) else { return };
         let to = f.as_deep(deep);
         if limits.allow(&to).is_err() {
@@ -636,7 +783,7 @@ impl Open {
     }
 
     /// Whether a part hides a spot from the viewer.
-    fn hidden(&self, eye: DVec3, p: DVec3) -> bool {
+    pub fn hidden(&self, eye: DVec3, p: DVec3) -> bool {
         let away = eye.distance(p);
         let slack = (self.look.size * 0.006).max(0.12);
         self.struck(eye, (p - eye) / away).is_some_and(|h| h.2 < away - slack)
@@ -662,7 +809,7 @@ impl Open {
         self.joints = joints::fitted(&self.bench.whole, &self.bench.tree, std::slice::from_ref(&self.face), &self.wished, &self.settings);
     }
 
-    fn enter(&mut self, m: Mode) {
+    pub fn enter(&mut self, m: Mode) {
         self.mode = m;
         // With only one key its points are there right away.
         if m == Mode::Keys && self.joints.len() == 1 {
@@ -765,7 +912,7 @@ impl Dot {
 impl App {
     /// Whether a change to a joint isn't in the parts yet.
     pub fn joint_pending(&self) -> bool {
-        self.joinery.open.as_ref().is_some_and(|o| o.pending())
+        self.joinery.open.as_ref().is_some_and(|o| o.pending() || o.edge.pending())
     }
 
     pub fn finding_joints(&self) -> bool {
@@ -804,6 +951,12 @@ impl App {
         j.stamp = stamp;
         j.list = list;
         let ways: Vec<usize> = (0..j.list.len()).filter(|&i| j.list[i].why.is_none()).collect();
+        let last = j.back.filter(|_| self.tool == Tool::Joint);
+        if let Some(i) = last.and_then(|b| ways.iter().copied().min_by(|x, y| self.joinery.list[*x].at.distance(b.0).total_cmp(&self.joinery.list[*y].at.distance(b.0)))) {
+            return self.open_joint(i);
+        }
+        let j = &mut self.joinery;
+        j.back = None;
         if std::mem::take(&mut j.alone) && ways.len() == 1 && self.tool == Tool::Joint && self.stamp() == self.joinery.stamp {
             self.open_joint(ways[0]);
         }
@@ -830,9 +983,19 @@ impl App {
 
     pub fn joint_opened(&mut self, r: Result<Box<Open>, String>) {
         match r {
-            Err(e) => self.say(e, true),
-            Ok(o) => {
+            Err(e) => {
+                self.joinery.back = None;
+                self.say(e, true);
+            }
+            Ok(mut o) => {
+                let back = self.joinery.back.take();
                 if self.tool != Tool::Joint || !o.parts.iter().zip(&o.now.surfs).all(|(id, s)| self.parts.iter().any(|p| p.id == *id && Arc::ptr_eq(&p.surf, s))) {
+                    return;
+                }
+                if let Some((_, m)) = back {
+                    o.enter(m);
+                    self.pivot = None;
+                    self.joinery.open = Some(o);
                     return;
                 }
                 self.joinery.before.get_or_insert(self.cam);
@@ -977,6 +1140,32 @@ impl App {
         }
     }
 
+    /// Both parts with their edge somewhere else.
+    pub fn edge_moved(&mut self, epoch: u64, r: Result<Box<Moved>, String>) {
+        if self.joinery.epoch != epoch {
+            return;
+        }
+        let Some(o) = self.joinery.open.as_mut() else { return };
+        let m = match r {
+            Err(e) => {
+                o.edge.let_go();
+                return self.say(e, true);
+            }
+            Ok(m) => *m,
+        };
+        self.remember();
+        m.settle(&mut self.parts);
+        self.saved = false;
+        (self.paint, self.ready) = (None, None);
+        let mut open = m.open;
+        open.edge.reach = self.joinery.open.as_ref().map_or(open.edge.reach, |o| o.edge.reach);
+        open.edge.whole = Some(m.whole);
+        open.enter(Mode::Edge);
+        self.joinery.open = Some(open);
+        self.prepare_edge();
+        self.say(m.note.unwrap_or_else(|| "The edge moved, and both parts fit again.".into()), false);
+    }
+
     /// Loose dowels follow the holes they are for.
     fn renew_dowels(&mut self, from: u64, id: u64, pins: Vec<TriMesh>) {
         let had = self.parts.iter().any(|p| p.pin && p.of == id);
@@ -1005,7 +1194,13 @@ impl App {
         let same = |m: &&Arc<Made>| a.as_ref().is_some_and(|a| Arc::ptr_eq(a, &m.surfs[0])) && b.as_ref().is_some_and(|b| Arc::ptr_eq(b, &m.surfs[1]));
         match o.made.iter().find(same).cloned() {
             Some(m) => o.go_to(m),
-            None => self.close_joint(),
+            None => {
+                // Its edge was somewhere else then, so it opens anew.
+                let (back, cam, before) = ((o.look.mid, o.mode), self.cam, self.joinery.before);
+                self.close_joint();
+                self.cam = cam;
+                (self.joinery.back, self.joinery.before) = (Some(back), before);
+            }
         }
     }
 
@@ -1032,6 +1227,7 @@ impl App {
         if let Some(o) = &mut self.joinery.open {
             o.enter(match name {
                 "keys" => Mode::Keys,
+                "edge" => return self.enter_edge(),
                 "pocket" if o.form.is_some() => Mode::Pocket,
                 _ => Mode::Face,
             });
@@ -1318,7 +1514,11 @@ impl App {
             let first = ui.input(|i| i.pointer.primary_down()) && !mods.alt && idle;
             let handle = self.joint_handles(rect).into_iter().find(|h| h.4.distance(origin) < 11.0);
             let point = self.point_at(rect, origin);
-            self.drag = if let Some(d) = point.filter(|_| first) {
+            let line = self.edge_under(rect, origin);
+            self.drag = if let Some((side, p)) = line.filter(|_| first) {
+                self.start_edge(rect, side, p);
+                Drag::JointEdge(side)
+            } else if let Some(d) = point.filter(|_| first) {
                 Drag::JointPoint(d.grip, d.side)
             } else if let Some((turn, i, side, ..)) = handle.filter(|_| first) {
                 if turn { Drag::JointTurn(i, side) } else { Drag::JointWide(i, side) }
@@ -1360,6 +1560,8 @@ impl App {
                 None => self.cam.orbit(delta),
             },
             Drag::Pan => self.cam.pan(delta, rect),
+            // Once it is let go there is no press to measure from.
+            Drag::JointEdge(_) if ui.input(|i| i.pointer.any_down()) => self.drag_edge(pos - origin),
             Drag::Shape { side } => {
                 // A quick stroke takes many touches, and one that rests goes on slowly.
                 let c = self.joinery.open.as_ref().map_or(DVec3::ZERO, |o| o.look.middle(side));
@@ -1429,6 +1631,7 @@ impl App {
                     self.joint_changed();
                 }
                 Drag::JointKey(..) | Drag::JointTurn(..) | Drag::JointWide(..) => self.joint_changed(),
+                Drag::JointEdge(_) => self.release_edge(),
                 Drag::JointPoint(..) => {
                     if self.joinery.open.as_mut().is_some_and(|o| o.held.take().is_some() && (o.keys_moved() || o.pocket_changed())) {
                         self.joint_changed();
@@ -1470,10 +1673,11 @@ impl App {
         }
         if resp.hovered() {
             let icon = match self.drag {
-                Drag::Orbit | Drag::Pan | Drag::JointKey(..) | Drag::JointTurn(..) | Drag::JointWide(..) | Drag::JointPoint(..) => Some(CursorIcon::Grabbing),
+                Drag::Orbit | Drag::Pan | Drag::JointKey(..) | Drag::JointTurn(..) | Drag::JointWide(..) | Drag::JointPoint(..) | Drag::JointEdge(_) => Some(CursorIcon::Grabbing),
+                Drag::None if self.edge_under(rect, pos).is_some() => Some(CursorIcon::Grab),
                 Drag::None if self.point_at(rect, pos).is_some() => Some(CursorIcon::Move),
                 Drag::None if self.key_at(rect, pos).is_some() => Some(CursorIcon::Grab),
-                _ if under.is_some() => Some(CursorIcon::Crosshair),
+                _ if under.is_some() && mode != Mode::Edge => Some(CursorIcon::Crosshair),
                 _ => None,
             };
             if let Some(c) = icon {
@@ -1579,6 +1783,11 @@ impl App {
                 round(&l.iter().map(|p| o.look.frame.at(*p, s.floor(*p, f.deep))).collect::<Vec<_>>(), col, 2.4);
             }
         }
+        if o.mode == Mode::Edge {
+            for (l, lively) in o.edge.shown() {
+                round(l, if lively { pal.accent } else { pal.accent.gamma_multiply(0.45) }, if lively { 3.2 } else { 1.6 });
+            }
+        }
         let ppp = ui.ctx().pixels_per_point();
         let b = o.look.bounds();
         let view = View {
@@ -1680,6 +1889,9 @@ impl App {
         let Some(h) = self.hover.filter(|h| rect.contains(*h) && self.busy.is_none() && !matches!(self.drag, Drag::Orbit | Drag::Pan)) else { return };
         let (a, d) = self.cam.ray(rect, h);
         let under = o.hit(a, d);
+        if o.mode == Mode::Edge {
+            return self.edge_marks(paint, rect, h, &pal);
+        }
         if o.mode == Mode::Face {
             let Some((side, at)) = under else { return };
             let hand = self.hand();
@@ -1707,7 +1919,7 @@ impl App {
                 }
             }
             if !o.bench.start.around(at, self.prefs.hand_size).any(|(k, _)| o.bench.free[k]) {
-                return tag(paint, h, "The edge stays as it was cut", pal.muted, pal);
+                return tag(paint, h, "The rim stays as it was cut. Edge moves it", pal.muted, pal);
             }
             let other = &names[1 - side];
             let words = match hand {
@@ -1819,11 +2031,16 @@ impl App {
         }
         let o = self.joinery.open.as_ref().unwrap();
         let mut mode = o.mode;
-        let all: &[(Mode, &str)] = if o.form.is_some() { &[(Mode::Face, "Cut"), (Mode::Pocket, "Pocket"), (Mode::Keys, "Keys")] } else { &[(Mode::Face, "Shape the cut"), (Mode::Keys, "Keys")] };
+        let all: &[(Mode, &str)] = if o.form.is_some() { &[(Mode::Face, "Cut"), (Mode::Edge, "Edge"), (Mode::Pocket, "Pocket"), (Mode::Keys, "Keys")] } else { &[(Mode::Face, "Cut"), (Mode::Edge, "Edge"), (Mode::Keys, "Keys")] };
         if segmented(ui, "joint-mode", &mut mode, all) {
-            self.joinery.open.as_mut().unwrap().enter(mode);
+            if mode == Mode::Edge {
+                self.enter_edge();
+            } else {
+                self.joinery.open.as_mut().unwrap().enter(mode);
+            }
         }
         match mode {
+            Mode::Edge => self.edge_tools(ui),
             Mode::Face => self.face_tools(ui),
             Mode::Pocket => self.pocket_tools(ui),
             Mode::Keys => self.key_tools(ui),
@@ -2159,7 +2376,7 @@ mod tests {
             assert_eq!(list.len(), 2);
             assert!(list.iter().all(|s| s.why.is_none()));
             let was: Vec<f64> = parts.iter().map(|p| p.mesh().volume()).collect();
-            let (parts, said) = tried(parts, 3);
+            let (parts, said) = tried(parts, 3, false);
             assert!(!said.iter().any(|l| l.starts_with("NOT")), "{kind:?} {said:?}");
             sound(&parts);
             assert!(parts.iter().zip(&was).any(|(p, v)| (p.mesh().volume() - v).abs() > 1.0), "{kind:?} nothing changed");
@@ -2184,7 +2401,7 @@ mod tests {
         let turn = DAffine3::from_rotation_x(1.0) * DAffine3::from_translation(DVec3::Y * 9.0);
         let both: Vec<Part> = parts.iter().map(|p| moved(p, turn)).collect();
         assert!(find(&both)[0].why.is_none());
-        let (both, said) = tried(both, 1);
+        let (both, said) = tried(both, 1, false);
         assert!(!said.iter().any(|l| l.starts_with("NOT")), "{said:?}");
         sound(&both);
         // Straight through the joint.
@@ -2199,7 +2416,7 @@ mod tests {
     #[test]
     fn a_cut_can_be_set_up_again() {
         let parts = cut(&whole(), DVec3::Z * 5.0, DVec3::Z, &Settings::default());
-        let (parts, _) = tried(parts, 2);
+        let (parts, _) = tried(parts, 2, false);
         let link = find(&parts)[0].link.clone();
         let Done::Combined { part, again: Some(Again::Flat(o, n, only)), .. } = reopen(parts, &link, &Beside::default()) else { panic!() };
         assert!((part.mesh().volume() - 72000.0).abs() < 3.0);
