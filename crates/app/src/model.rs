@@ -775,7 +775,12 @@ fn cleaned(plan: &Plan) -> Pieces {
 /// Turns finished meshes into parts named after the one they came from.
 pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<String>) {
     let pieces = cleaned(plan);
-    let b = joints::build(&pieces, &plan.joints, &plan.settings);
+    let mut keys = plan.joints.clone();
+    joints::rooted(&pieces, &mut keys, &plan.settings);
+    let mut b = joints::build(&pieces, &keys, &plan.settings);
+    if keys.iter().any(|j| j.problem == Some(joints::LOOSE)) {
+        b.warnings.push("A key was left out: its part is too thin there to hold it.".into());
+    }
     let n = b.parts.len();
     let new: Vec<Arc<Seam>> = b.seams.into_iter().map(Arc::new).collect();
     let mut seams = from.seams.clone();
@@ -789,13 +794,13 @@ pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<Stri
         .enumerate()
         .map(|(i, f)| {
             let made = |j: &&Joint| j.face == i && j.problem.is_none();
-            let own: Vec<Joint> = plan.joints.iter().filter(|j| b.keyed && j.face == i).cloned().collect();
-            let keys = own.iter().filter(made).map(|j| Arc::new(joints::preview(f, j, &plan.settings))).collect();
-            (f.a, f.b, Arc::new(Link { contact: Contact::new(f, own, &plan.settings), seam: new[i].clone(), keys, rings: rings.clone() }))
+            let own: Vec<Joint> = keys.iter().filter(|j| b.keyed && j.face == i).cloned().collect();
+            let shapes = own.iter().filter(made).map(|j| Arc::new(joints::preview(f, j, &plan.settings))).collect();
+            (f.a, f.b, Arc::new(Link { contact: Contact::new(f, own, &plan.settings), seam: new[i].clone(), keys: shapes, rings: rings.clone() }))
         })
         .collect();
     if matches!(plan.settings.kind, Kind::Dowel | Kind::Moving) {
-        dowel_of.extend(plan.joints.iter().filter(|j| j.problem.is_none() && j.rail == 0.0).map(|j| links[j.face].2.contact.id));
+        dowel_of.extend(keys.iter().filter(|j| j.problem.is_none() && j.rail == 0.0).map(|j| links[j.face].2.contact.id));
     }
     let mut places = from.places.clone();
     places.extend(plan.pieces.faces.iter().map(Place::of_cut));

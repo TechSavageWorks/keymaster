@@ -71,6 +71,45 @@ impl CutFace {
         if self.flat {
             return 0.0;
         }
+        self.found(p).unwrap_or_else(|| self.nearest(p))
+    }
+
+    /// The same, or `None` where the cap doesn't lie over the point, whatever its outline says.
+    pub fn covered(&self, p: DVec2) -> Option<f64> {
+        if self.flat { Some(0.0) } else { self.found(p).map(|h| h + self.relief.as_ref().map_or(0.0, |r| r.at(p))) }
+    }
+
+    /// Looks along another direction at the same face, as keys do that have to go in that way.
+    pub fn turn(&mut self, n: DVec3) {
+        let was = self.frame;
+        let frame = Frame::new(was.o, n);
+        // The outline has to come from where the rim really is. A point of it on the old plane is
+        // off by as much as the face is high there.
+        let mut rim: HashMap<(u32, u32), i32> = HashMap::new();
+        for t in &self.skin.t {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                *rim.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        let mut on: Vec<u32> = rim.into_iter().filter(|e| e.1 == 1).flat_map(|e| [e.0 .0, e.0 .1]).collect();
+        on.sort_unstable();
+        on.dedup();
+        let rim: Vec<(DVec2, DVec3)> = on.into_iter().map(|i| self.skin.v[i as usize]).map(|p| (was.to_2d(p), p)).collect();
+        let place = |q: DVec2| {
+            let near = rim.iter().min_by(|a, b| a.0.distance_squared(q).total_cmp(&b.0.distance_squared(q)));
+            match near {
+                Some((at, p)) if at.distance(q) < 1e-6 => *p,
+                _ => was.at(q, self.height(q)),
+            }
+        };
+        self.outline = self.outline.iter().map(|l| l.iter().map(|q| frame.to_2d(place(*q))).collect()).collect();
+        self.frame = frame;
+        // Seen at an angle even a level face has its heights.
+        self.flat = false;
+    }
+
+    fn found(&self, p: DVec2) -> Option<f64> {
         for i in 0..self.skin.t.len() {
             let t = self.skin.tri(i);
             let [a, b, c] = t.map(|q| self.frame.to_2d(q));
@@ -82,10 +121,27 @@ impl CutFace {
             let w2 = (b - a).perp_dot(p - a) / d;
             if w1 >= -1e-9 && w2 >= -1e-9 && w1 + w2 <= 1.0 + 1e-9 {
                 let h = t.map(|q| self.frame.height(q));
-                return h[0] + (h[1] - h[0]) * w1 + (h[2] - h[0]) * w2;
+                return Some(h[0] + (h[1] - h[0]) * w1 + (h[2] - h[0]) * w2);
             }
         }
-        0.0
+        None
+    }
+
+    /// Height of the closest spot of the cap, for points a hair beside it.
+    fn nearest(&self, p: DVec2) -> f64 {
+        let mut best = (f64::INFINITY, 0.0);
+        for t in &self.skin.t {
+            for k in 0..3 {
+                let [a, b] = [t[k], t[(k + 1) % 3]].map(|i| self.skin.v[i as usize]);
+                let (q, d) = (self.frame.to_2d(a), self.frame.to_2d(b) - self.frame.to_2d(a));
+                let by = ((p - q).dot(d) / d.length_squared().max(1e-18)).clamp(0.0, 1.0);
+                let far = (q + d * by).distance_squared(p);
+                if far < best.0 {
+                    best = (far, self.frame.height(a.lerp(b, by)));
+                }
+            }
+        }
+        best.1
     }
 }
 
