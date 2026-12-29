@@ -7,6 +7,7 @@ pub mod chips;
 pub mod cut;
 pub mod fit;
 pub mod gaps;
+pub mod hinge;
 pub mod inlay;
 pub mod io;
 pub mod joints;

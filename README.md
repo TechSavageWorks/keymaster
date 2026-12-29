@@ -28,7 +28,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
   <tr>
     <td width="33%" valign="top"><h3>👆 Click a part</h3>Point at an arm, a head or a tail to see what comes off, then click to cut all of it.</td>
     <td width="33%" valign="top"><h3>🖌️ Paint or outline</h3>Touch a helmet or a boot to select all of it, or draw your own seam, curved or flat.</td>
-    <td width="33%" valign="top"><h3>🔑 Keys that fit</h3>Pegs, dowels and magnet pockets, placed and sized for each cut face.</td>
+    <td width="33%" valign="top"><h3>🔑 Keys that fit</h3>Pegs, dowels, magnet pockets and joints that move, placed and sized for each cut face.</td>
   </tr>
   <tr>
     <td valign="top"><h3>🖨️ Fit your printer</h3>Cut a big model into blocks for your build volume, with keys on every face.</td>
@@ -66,6 +66,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 
 - **For resin or filament:** one press sets the gap, the walls and the smallest key that prints well. For filament, set your nozzle size too.
 - **Three kinds:** pegs that are part of one side, loose dowels for both sides, or round pockets for magnets.
+- **Joints that move:** choose **Moving** and an arm, leg or head can be posed after printing. **Ball** bends every way, **Hinge** bends one way or both on a loose pin, **Turns only** keeps the look of the cut. Set how far it bends: two violet lines show what is cut away for that, and the line above **Cut** says how far it really gets before the parts meet.
 - **Six shapes:** square, round, hexagon, D-shape, slot and cross. All but round also stop parts from turning.
 - **Sized to fit:** each key gets shorter, then smaller, until it fits with a sturdy wall around it.
 - **Small keys for small parts:** a pipe, a horn or a badge that only touches in a narrow strip gets a small rail and a matching slot. The two ends differ, so it goes on only one way round.
@@ -110,6 +111,13 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 <summary>Painting an area to cut off</summary>
 
 <img src="docs/images/paint.png" alt="The sample dragon's snout painted blue with Fill. A white outline at the jaw shows what a click would paint, a green arrow shows which way the snout slides off, beside the Paint and Erase switch and the Area size, Grow and Shrink controls">
+
+</details>
+
+<details>
+<summary>A neck that moves, with a loose ball inside</summary>
+
+<img src="docs/images/moving.png" alt="The sample dragon's neck seen through: a violet ball on its square foot sits across the cut, two violet lines round the neck show what is cut away, and a label says Cut away between the lines, so it can bend">
 
 </details>
 
@@ -180,6 +188,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Combine parts:** hold Ctrl and click the other parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
 - **Move a seam:** after picking a part that is cut along its folds, or painting one, drag **Move seam**. To the right the part grows, to the left it shrinks.
 - **Shape a finished joint:** press **Edit a joint** and click its number. With **Shape the cut**, brush on either face; hold Shift to switch between **Raise** and **Carve**, and use **Restore brush** or **Restore all** to go back. With **Move the keys**, drag a key, turn or widen it by its handles, click an empty spot to add one, and right-click one to remove it. Every change is in both parts right away, so just press **Done**. The outer edge of the cut stays where it is; **Move the whole cut** is for that.
+- **Make a limb that moves:** pick the part, choose **Moving** under **Keys**, then **Ball**, **Hinge** or **Turns only**, and set how far it **Bends**. After printing, glue the foot of the loose ball into one part and snap the ball into the other; for a hinge, push the pin through and glue only its ends. If a pose doesn't hold, lower **Play** under **More joint settings** and print the ball again.
 - **Sink parts into a pocket:** leave **Sink into a pocket** ticked under **Keys**, and set how deep beside it. The usual depth is 1.2 mm, less on small parts. A cut through the middle of a limb has nothing around it to sink into and stays plain. Untick it for plain faces everywhere.
 - **Cut off something that wraps around:** leave **Slides on and off** ticked under **Cut face**. The part stays in one piece and an arrow shows the way off. The line above **Cut** says when a small bit stays on the model for that, and when the part would still get stuck. **Cut it in two pieces instead** looks for a split into two that slide on one after the other. Untick it to cut one piece whatever happens.
 - **Select something Part doesn't offer:** choose **Paint**, then **Fill**, and point at it. Raise or lower **Area size** until the right area shows, then click. What is striped gets painted. Drag to add more, and hold Shift to take some away.

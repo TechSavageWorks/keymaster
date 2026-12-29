@@ -195,7 +195,7 @@ impl Map {
             spots
                 .par_iter()
                 .flat_map_iter(|at| (0..if *l > 1.0 { 12 } else { 1 }).map(move |k| (at, PI * k as f64 / 12.0)))
-                .map(|(at, angle)| Joint { face: size.face, at: *at, angle, width, rail: width * l, flip: self.flip, length: size.deep, long: None, problem: None })
+                .map(|(at, angle)| Joint { face: size.face, at: *at, angle, width, rail: width * l, flip: self.flip, length: size.deep, long: None, mover: None, problem: None })
                 // The middle is the quickest to look up.
                 .filter(|j| self.read(&size.floor, j.at) >= half + size.wall)
                 .filter_map(|j| Some((score(&j)?, j)))

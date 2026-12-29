@@ -656,6 +656,11 @@ pub fn run(args: &[String]) {
                 let (mut k, set) = settings(count);
                 if std::env::var("RECESS").as_deref() == Ok("0") { k.recess = 0.0 }
                 if std::env::var("KEYS").as_deref() == Ok("0") { k.kind = Kind::None }
+                if let Ok(style) = std::env::var("MOVING") {
+                    use keymaster_core::hinge::Style;
+                    (k.kind, k.recess) = (Kind::Moving, 0.0);
+                    (k.moving.style, k.moving.bend) = match style.as_str() { "hinge" => (Style::Hinge, 60.0), "turn" => (Style::Turn, 0.0), _ => (Style::Ball, 25.0) };
+                }
                 if std::env::var("SLIDE").as_deref() == Ok("0") { k.slide = false }
                 let t = Instant::now();
                 let done = model::guarded(|| {
