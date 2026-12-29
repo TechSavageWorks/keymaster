@@ -10,6 +10,7 @@ pub mod fit;
 pub mod flatten;
 pub mod gaps;
 mod gltf;
+pub mod hinge;
 pub mod inlay;
 pub mod io;
 pub mod joints;
