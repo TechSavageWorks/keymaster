@@ -10,7 +10,9 @@ use keymaster_core::select::Surface;
 use keymaster_core::slide::{cut, divided, eased, ways, Cut, Pair, Seam};
 use keymaster_core::TriMesh;
 
-const SEAM: Seam = Seam { rounds: 1, shift: 0.0 };
+fn usual() -> Seam {
+    Seam { rounds: 1, shift: 0.0.into() }
+}
 
 fn fine(m: TriMesh, long: f64) -> Surface {
     let s = Surface::new(m);
@@ -97,7 +99,7 @@ fn what_hooks_round_the_rest_comes_off_in_two() {
     assert!(ways(&plain).iter().any(|w| !w.2.free()), "in one part it can't come off");
     let one = cut(&s, &field).unwrap();
     assert_eq!(one.stuck.len(), 1, "with no other face either");
-    let two = divided(&s, &on, &one, SEAM, true).expect("two parts that come off");
+    let two = divided(&s, &on, &one, &usual(), true).expect("two parts that come off");
     assert_eq!(two.pieces.parts.len(), 3);
     assert_eq!(two.pieces.positive, [true, true, false]);
     assert!(two.less.is_none());
@@ -117,7 +119,7 @@ fn a_small_hook_stays_behind() {
     });
     let one = cut(&s, &s.seam_moved(&on, 1, 0.0)).unwrap();
     assert_eq!(one.stuck.len(), 1);
-    let got = divided(&s, &on, &one, SEAM, true).expect("a cut that comes off");
+    let got = divided(&s, &on, &one, &usual(), true).expect("a cut that comes off");
     let less = got.less.clone().expect("less than what was painted");
     assert!(less.iter().zip(&on).all(|(l, o)| *o || !*l));
     check(&s, got);
