@@ -3,6 +3,7 @@
 use crate::bvh::Bvh;
 use crate::cap::{self, Frame};
 use crate::cut::{CutFace, Pieces};
+use crate::hinge::{self, Mover, Moving};
 use crate::mesh::TriMesh;
 use crate::plug;
 use crate::rails;
@@ -20,6 +21,8 @@ pub enum Kind {
     Peg,
     Dowel,
     Magnet,
+    /// The parts can move after printing, see `hinge`.
+    Moving,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,6 +74,7 @@ pub struct Settings {
     pub magnet_height: f64,
     /// Put pegs on the other piece.
     pub swap: bool,
+    pub moving: Moving,
 }
 
 impl Default for Settings {
@@ -96,6 +100,7 @@ impl Default for Settings {
             magnet_width: 6.0,
             magnet_height: 2.0,
             swap: false,
+            moving: Moving::default(),
         }
     }
 }
@@ -147,6 +152,8 @@ pub struct Joint {
     pub length: f64,
     /// The length asked for by hand. It gets shorter where there is no room.
     pub long: Option<f64>,
+    /// All about a joint that moves.
+    pub mover: Option<Arc<Mover>>,
     /// Why it can't be built here, in plain words.
     pub problem: Option<&'static str>,
 }
@@ -227,13 +234,13 @@ pub fn hole_of(j: &Joint, s: &Settings) -> Vec<DVec2> {
 
 /// A rail is always part of the piece: it is too small to be loose, or a magnet.
 pub fn kind_of(j: &Joint, s: &Settings) -> Kind {
-    if j.rail > 0.0 && s.kind != Kind::None { Kind::Peg } else { s.kind }
+    if j.rail > 0.0 && !matches!(s.kind, Kind::None | Kind::Moving) { Kind::Peg } else { s.kind }
 }
 
 impl Joint {
     /// An ordinary key, not checked yet.
     pub(crate) fn new(face: usize, at: DVec2, angle: f64, width: f64) -> Joint {
-        Joint { face, at, angle, width, rail: 0.0, plug: None, flip: false, length: 0.0, long: None, problem: None }
+        Joint { face, at, angle, width, rail: 0.0, plug: None, flip: false, length: 0.0, long: None, mover: None, problem: None }
     }
 
     /// Whether the peg of this key belongs to the second part of its face.
@@ -256,7 +263,7 @@ fn reach(shape: Shape, width: f64) -> f64 {
 }
 
 /// Solid through a stack of (height, outline) rings, lowest first.
-fn loft(f: &Frame, at: DVec2, angle: f64, rings: &[(f64, Vec<DVec2>)]) -> TriMesh {
+pub(crate) fn loft(f: &Frame, at: DVec2, angle: f64, rings: &[(f64, Vec<DVec2>)]) -> TriMesh {
     let n = rings[0].1.len() as u32;
     let turn = DVec2::from_angle(angle);
     let mut m = TriMesh::default();
@@ -406,6 +413,9 @@ const ALONG: f64 = 0.996;
 pub fn place(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], s: &Settings) -> Vec<Joint> {
     if s.kind == Kind::None {
         return Vec::new();
+    }
+    if s.kind == Kind::Moving {
+        return hinge::place(skin, tree, faces, s);
     }
     let tol = tolerance(&skin.bounds());
     let mut all: Vec<Joint> = faces
@@ -583,7 +593,7 @@ fn place_on(room: &Room, face: usize, s: &Settings) -> Vec<Joint> {
 }
 
 /// Direction the outline is longest in.
-fn principal(l: &[DVec2]) -> DVec2 {
+pub(crate) fn principal(l: &[DVec2]) -> DVec2 {
     let c = l.iter().sum::<DVec2>() / l.len() as f64;
     let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
     for i in 0..l.len() {
@@ -628,6 +638,9 @@ impl Measured {
 }
 
 fn check_with(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint], s: &Settings, room: &mut Measured) {
+    if s.kind == Kind::Moving {
+        return hinge::check(skin, tree, faces, joints, s);
+    }
     let spots: Vec<(usize, DVec2, f64)> =
         joints.iter().map(|j| (j.face, j.at, room_of(j, s))).collect();
     let tol = tolerance(&skin.bounds());
@@ -669,7 +682,7 @@ pub fn fitted(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], wished: &[Joint], s
     let mut out = wished.to_vec();
     check_all(skin, tree, faces, &mut out, s);
     for i in 0..out.len() {
-        if out[i].problem.is_none() || out[i].rail > 0.0 || s.kind == Kind::Magnet {
+        if out[i].problem.is_none() || out[i].rail > 0.0 || matches!(s.kind, Kind::Magnet | Kind::Moving) {
             continue;
         }
         let was = out[i].clone();
@@ -700,6 +713,11 @@ pub fn drag(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &mut [Joint],
 
 /// The same keys with other settings, each where it was put by hand.
 pub fn again(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &[Joint], s: &Settings) -> Vec<Joint> {
+    if s.kind == Kind::Moving {
+        let mut out = joints.to_vec();
+        hinge::check(skin, tree, faces, &mut out, s);
+        return out;
+    }
     let mut out: Vec<Joint> = Vec::new();
     for old in joints {
         if old.rail > 0.0 {
@@ -722,6 +740,9 @@ pub fn again(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &[Joint], s:
 
 /// A key at a hand-picked spot, as large as fits there.
 pub fn at_spot(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], face: usize, at: DVec2, others: &[Joint], s: &Settings) -> Joint {
+    if s.kind == Kind::Moving {
+        return hinge::at_spot(skin, tree, faces, face, at, others, s);
+    }
     let room = Room { skin, tree, face: &faces[face], tol: tolerance(&skin.bounds()), others: beside(faces, face) };
     let near: Vec<_> = others
         .iter()
@@ -829,6 +850,7 @@ pub fn footprint(face: &CutFace, j: &Joint, s: &Settings) -> Vec<DVec3> {
 pub fn preview(face: &CutFace, j: &Joint, s: &Settings) -> TriMesh {
     match kind_of(j, s) {
         Kind::None => TriMesh::default(),
+        Kind::Moving => j.mover.as_ref().map_or_else(TriMesh::default, |m| m.preview()),
         Kind::Peg => body(face, j, s, !j.swapped(s), 0.0, 0.0, taper_of(j, s)),
         _ => {
             let mut m = body(face, j, s, true, 0.0, 0.0, 0.0);
@@ -856,12 +878,15 @@ pub fn build(p: &Pieces, joints: &[Joint], s: &Settings) -> Built {
     let mut sub: Vec<Vec<TriMesh>> = vec![vec![]; n];
     let mut pins = Vec::new();
     let mut seams: Vec<Seam> =
-        p.faces.par_iter().map(|f| Seam { keys: vec![], mends: vec![], sheet: None, bridge: f.fill.clone().unwrap_or_else(|| solid::bridge(&f.skin, f.frame.n)) }).collect();
+        p.faces.par_iter().map(|f| Seam { keys: vec![], mends: vec![], sheet: None, between: None, bridge: f.fill.clone().unwrap_or_else(|| solid::bridge(&f.skin, f.frame.n)) }).collect();
     p.mends.iter().for_each(|(f, fill)| seams[*f].mends.push(fill.clone()));
+    if s.kind == Kind::Moving {
+        return hinge::build(p, joints, s, seams);
+    }
     for j in joints.iter().filter(|j| j.problem.is_none()) {
         let f = &p.faces[j.face];
         match kind_of(j, s) {
-            Kind::None => {}
+            Kind::None | Kind::Moving => {}
             Kind::Peg => {
                 let up = !j.swapped(s);
                 seams[j.face].keys.push(body(f, j, s, up, 0.6, s.gap + 0.05, taper_of(j, s)));

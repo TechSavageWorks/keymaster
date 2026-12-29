@@ -170,8 +170,16 @@ pub fn segmented_in<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, o
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     ui.painter().rect_filled(rect, 8.0, p.bg);
     let w = rect.width() / options.len() as f32;
+    // All the same width, unless a name would touch the edge: then each gets the same room beside it.
+    let bold = FontId::new(13.0, FontFamily::Name("bold".into()));
+    let names: Vec<f32> = options.iter().map(|o| ui.painter().layout_no_wrap(o.1.into(), bold.clone(), p.text).size().x).collect();
+    let beside = (rect.width() - names.iter().sum::<f32>()) / options.len() as f32;
+    let tight = options.len() > 4 && names.iter().any(|n| *n + 18.0 > w);
+    let mut left = rect.min.x;
     for (i, (v, label)) in options.iter().enumerate() {
-        let r = Rect::from_min_size(rect.min + vec2(w * i as f32, 0.0), vec2(w, rect.height())).shrink(3.0);
+        let w = if tight { names[i] + beside } else { w };
+        let r = Rect::from_min_size(pos2(left, rect.min.y), vec2(w, rect.height())).shrink(3.0);
+        left += w;
         let resp = ui.interact(r, ui.scope_id().with((id, i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let on = *value == *v;
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *label));

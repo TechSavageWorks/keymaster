@@ -301,6 +301,14 @@ impl App {
                     act: Act::Still,
                 });
             }
+            // What is cut away so that a joint can bend lies between these two lines.
+            for (j, m) in r.plan.joints.iter().filter(|j| j.problem.is_none()).filter_map(|j| Some((j, j.mover.as_ref()?))) {
+                let (a, b) = keymaster_core::hinge::sides(&r.plan.pieces.faces[j.face], j, &r.plan.settings);
+                for (l, part) in m.rims().iter().zip([a, b]) {
+                    let off = home + if split { self.piece_offset(r, part) } else { DVec3::ZERO };
+                    seams.extend((0..l.len()).map(|i| Line::new(off + l[i], off + l[(i + 1) % l.len()], pal.key, 2.6)));
+                }
+            }
             if self.tug_line().is_none() && (!split || !self.pulled()) {
                 for ring in &r.plan.rings {
                     for i in 0..ring.len() {
@@ -463,6 +471,7 @@ impl App {
             }
         }
         self.explain(paint, rect, pal);
+        self.explain_joint(paint, rect, pal);
         self.flat_legend(paint, rect, pal);
         for (i, p) in self.key_dots(rect).into_iter().enumerate() {
             let hot = self.drag == Drag::Key(i) || self.hover.is_some_and(|h| h.distance(p) < 10.0);
@@ -521,6 +530,29 @@ impl App {
                 paint.circle(p, if hot { 8.0 } else { 5.0 }, if i == 0 { pal.accent } else { pal.text }, Stroke::new(2.0, pal.bg));
             }
         }
+    }
+
+    /// Says beside a joint that moves what the two lines round it mean.
+    fn explain_joint(&self, paint: &Painter, rect: Rect, pal: &theme::Palette) {
+        let (Some(Ok(r)), Some(p)) = (&self.ready, self.current()) else { return };
+        if !matches!(self.drag, Drag::None | Drag::Orbit | Drag::Pan) || self.pulled() || !Arc::ptr_eq(&p.surf, &r.plan.surf) {
+            return;
+        }
+        let rims: Vec<Vec<DVec3>> = r.plan.joints.iter().filter(|j| j.problem.is_none()).filter_map(|j| j.mover.as_ref()).flat_map(|m| m.rims()).collect();
+        let home = self.part_offset(p);
+        let dots = rims.iter().take(2).flatten().filter_map(|q| self.cam.project(rect, home + *q));
+        let dots: Vec<Pos2> = dots.collect();
+        let end = |by: f32| dots.iter().copied().max_by(|a, b| (a.x * by).total_cmp(&(b.x * by)));
+        let (Some(left), Some(right)) = (end(-1.0), end(1.0)) else { return };
+        let g = paint.layout_no_wrap("Cut away between the lines, so it can bend".into(), FontId::proportional(12.5), pal.text);
+        let size = g.size() + vec2(14.0, 8.0);
+        // Beside the joint, on the other side where the view ends, and never over it.
+        let at = if right.x + 20.0 + size.x < rect.right() - 6.0 { right } else { left };
+        let from = if at == right { at.x + 20.0 } else { at.x - 20.0 - size.x };
+        let b = Rect::from_min_size(pos2(from.max(rect.left() + 6.0), at.y - size.y / 2.0), size);
+        paint.line_segment([at, pos2(if at == right { b.left() } else { b.right() }, b.center().y)], Stroke::new(1.5, pal.key));
+        paint.rect(b, 6.0, pal.panel.gamma_multiply(0.92), Stroke::new(1.0, pal.line), StrokeKind::Inside);
+        paint.galley(b.min + vec2(7.0, 4.0), g, pal.text);
     }
 
     /// Says on the model what the planned cut does: which way the part comes off and where it would
@@ -912,6 +944,8 @@ impl App {
                     self.preview();
                 }
                 Drag::Slide { .. } | Drag::Tilt { .. } => self.preview(),
+                // How far a joint bends at its new spot is worked out in the background.
+                Drag::Key(_) if self.prefs.moving().is_some() => self.wish(0.0),
                 Drag::Frame { erase, .. } => {
                     let line = std::mem::take(&mut self.frame);
                     self.paint_frame(rect, line, erase);

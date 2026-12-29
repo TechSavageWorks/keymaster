@@ -131,12 +131,15 @@ pub struct Seam {
     pub mends: Vec<TriMesh>,
     /// What fills the room between two faces that were shaped by hand, see `shape`.
     pub sheet: Option<TriMesh>,
+    /// For a joint that moves: a spot in each of both parts. The mends then hold all that was there
+    /// before, and go back in where both spots are solid.
+    pub between: Option<[DVec3; 2]>,
 }
 
 impl Seam {
     pub fn transformed(&self, m: &DAffine3) -> Seam {
         let all = |l: &[TriMesh]| l.iter().map(|k| k.transformed(m)).collect();
-        Seam { keys: all(&self.keys), bridge: self.bridge.transformed(m), mends: all(&self.mends), sheet: self.sheet.as_ref().map(|s| s.transformed(m)) }
+        Seam { keys: all(&self.keys), bridge: self.bridge.transformed(m), mends: all(&self.mends), sheet: self.sheet.as_ref().map(|s| s.transformed(m)), between: self.between.map(|l| l.map(|p| m.transform_point3(p))) }
     }
 }
 
@@ -237,7 +240,7 @@ pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
         };
         let mut got: Vec<TriMesh> = Vec::new();
         let mut mends: Vec<TriMesh> = Vec::new();
-        for s in seams {
+        for s in seams.iter().filter(|s| s.between.is_none()) {
             let sheet: Vec<&TriMesh> = s.sheet.iter().collect();
             match stage {
                 0 => got.extend(s.keys.iter().filter(|k| fits(k, &[&sheet[..], &[&s.bridge]].concat())).cloned()),
@@ -256,6 +259,10 @@ pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
         key_trees.extend(got.iter().map(Bvh::new));
         fill.extend(got);
         fill.extend(mends);
+    }
+    let solid = |p: DVec3| parts.iter().zip(&trees).any(|(m, t)| t.winding(m, p) > 0);
+    for s in seams.iter().filter(|s| s.between.is_some_and(|l| l.into_iter().all(solid))) {
+        fill.extend(s.mends.iter().cloned().chain([s.bridge.clone()]));
     }
     // They go in before the parts meet. Joining the parts first would leave a film between
     // the two cut faces, and booleans on a film go wrong.

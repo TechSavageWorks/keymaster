@@ -163,7 +163,9 @@ fn find(parts: &[Part]) -> Vec<Spot> {
         let more = |k: usize, not: [usize; 2]| (0..has.len()).filter(|i| !not.contains(i)).any(|i| all[k][i] > 0.04);
         let split = more(0, [i, j]) || more(1, [i, j]);
         let ((a, l), (b, k)) = (has[i], has[j]);
-        let why = if !l.contact.agrees(&k.contact) {
+        let why = if l.contact.settings.kind == Kind::Moving {
+            Some("A joint that moves can't be shaped by hand. Combine both parts to change it, then cut again.")
+        } else if !l.contact.agrees(&k.contact) {
             Some("One of these was turned or resized by itself. Undo that to change the joint.")
         } else if split {
             Some("A later cut runs through this joint. Combine those parts first.")

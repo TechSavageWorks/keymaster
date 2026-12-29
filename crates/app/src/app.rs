@@ -7,6 +7,7 @@ use crate::update;
 use eframe::egui::{self, Context, Pos2, ViewportCommand};
 use keymaster_core::bvh::closest_on_tri;
 use keymaster_core::glam::{DAffine3, DVec2, DVec3};
+use keymaster_core::hinge::{Moving, Style};
 use keymaster_core::joints::{self, Kind, Settings, Shape};
 use keymaster_core::layout::USUAL;
 use keymaster_core::mesh::{Aabb, TriMesh};
@@ -98,6 +99,15 @@ pub struct Prefs {
     pub wall: f64,
     pub magnet_width: f64,
     pub magnet_height: f64,
+    /// Joints that move: 0 a ball, 1 a hinge, 2 only turning. How far each of the first two bends.
+    pub move_style: u8,
+    pub ball_bend: f64,
+    pub hinge_bend: f64,
+    pub both_ways: bool,
+    pub play: f64,
+    /// Width of the ball and the pin, 0 for what fits.
+    pub ball: f64,
+    pub pin: f64,
     pub brush: BrushKind,
     pub brush_size: f64,
     /// Fill starts from everything this close to the pointer.
@@ -160,6 +170,13 @@ impl Default for Prefs {
             wall: joints::RESIN.wall,
             magnet_width: k.magnet_width,
             magnet_height: k.magnet_height,
+            move_style: 0,
+            ball_bend: 25.0,
+            hinge_bend: 60.0,
+            both_ways: false,
+            play: k.moving.play,
+            ball: 0.0,
+            pin: 0.0,
             brush: BrushKind::Surface,
             brush_size: 6.0,
             fill_size: 1.0,
@@ -189,8 +206,10 @@ impl Default for Prefs {
     }
 }
 
-pub const KINDS: [(Kind, &str); 4] =
-    [(Kind::Peg, "Pegs"), (Kind::Dowel, "Dowels"), (Kind::Magnet, "Magnets"), (Kind::None, "None")];
+/// Settings remember a kind by its place here, so new ones go last.
+pub const KINDS: [(Kind, &str); 5] =
+    [(Kind::Peg, "Pegs"), (Kind::Dowel, "Dowels"), (Kind::Magnet, "Magnets"), (Kind::None, "None"), (Kind::Moving, "Moving")];
+pub const STYLES: [(Style, &str); 3] = [(Style::Ball, "Ball"), (Style::Hinge, "Hinge"), (Style::Turn, "Turns only")];
 pub const SHAPES: [(Shape, &str); 7] = [
     (Shape::Square, "Square"),
     (Shape::Round, "Round"),
@@ -221,7 +240,19 @@ impl Prefs {
         self.resin = resin;
         (self.gap, self.wall) = (self.material().gap, self.material().wall);
     }
+    /// How the parts are to move, if that is what the person wants.
+    pub fn moving(&self) -> Option<Moving> {
+        let style = STYLES[self.move_style as usize % STYLES.len()].0;
+        let (bend, size) = match style {
+            Style::Ball => (self.ball_bend, self.ball),
+            Style::Hinge => (self.hinge_bend, self.pin),
+            Style::Turn => (0.0, self.ball),
+        };
+        let moving = Moving { style, bend, both: self.both_ways, play: self.play, size: (size > 0.0).then_some(size), lying: !self.resin };
+        (KINDS[self.kind as usize % KINDS.len()].0 == Kind::Moving).then_some(moving)
+    }
     pub fn settings(&self, swap: bool) -> Settings {
+        let moving = self.moving();
         Settings {
             kind: KINDS[self.kind as usize % KINDS.len()].0,
             shape: SHAPES[self.shape as usize % SHAPES.len()].0,
@@ -237,12 +268,14 @@ impl Prefs {
             plug_share: self.plug_share / 100.0,
             wall: self.wall,
             thinnest: self.material().thinnest,
-            recess: if self.sturdy { self.pocket_depth() } else { 0.0 },
+            // What is let into the other part can't move.
+            recess: if self.sturdy && moving.is_none() { self.pocket_depth() } else { 0.0 },
             slide: self.slide,
             two: false,
             magnet_width: self.magnet_width,
             magnet_height: self.magnet_height,
             swap,
+            moving: moving.unwrap_or_default(),
         }
     }
 }
@@ -403,6 +436,8 @@ pub struct App {
     pub tug: Option<crate::tug::Tug>,
     /// Keys were moved by hand, so they stay put while settings change.
     pub keys_by_hand: bool,
+    /// Joints that move, as the person put them, for the next preview, and how far to turn them.
+    pub wished: Option<(Vec<Joint>, f64)>,
 
     jobs: (Sender<Done>, Receiver<Done>),
     pub busy: Option<&'static str>,
@@ -499,6 +534,7 @@ impl App {
             tugging: false,
             tug: None,
             keys_by_hand: false,
+            wished: None,
             jobs: std::sync::mpsc::channel(),
             busy: None,
             notes: vec![],
@@ -606,10 +642,15 @@ impl App {
                         let colors = self.piece_colors(&self.parts[at], own.len(), main);
                         parts.iter_mut().filter(|p| !p.pin).zip(colors).for_each(|(p, c)| p.color = c);
                         let n = parts.iter().filter(|p| !p.pin).count();
+                        let loose = parts.len() - n;
                         self.parts.splice(at..=at, parts);
                         if was_cut {
                             self.spread = self.spread.max(USUAL);
-                            self.say(if what.is_empty() { format!("Cut into {n} parts.") } else { what.into() }, false);
+                            self.say(if what.is_empty() { match loose {
+                                0 => format!("Cut into {n} parts."),
+                                1 => format!("Cut into {n} parts and a loose piece."),
+                                k => format!("Cut into {n} parts and {k} loose pieces."),
+                            } } else { what.into() }, false);
                         } else {
                             self.say(what, false);
                         }
@@ -701,7 +742,7 @@ impl App {
     }
 
     fn show(&mut self, r: Result<Plan, String>) {
-        self.keys_by_hand = false;
+        self.keys_by_hand = matches!(&r, Ok(p) if p.by_hand);
         self.ready = Some(r.map(|plan| {
             // Big models keep showing as they are until the drag ends.
             let still = matches!(self.drag, crate::viewport::Drag::None);
@@ -933,6 +974,7 @@ impl App {
     pub fn preview(&mut self) {
         self.ticket += 1;
         self.peek = false;
+        let wished = self.wished.take();
         let settings = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
         let spec = match self.tool {
             t if t.planar() && !self.paint_shown() => self.plane.map(|(o, n)| {
@@ -954,7 +996,7 @@ impl App {
         let pinned = self.current().is_none_or(|p| p.pin) || !self.also.is_empty();
         match (self.current(), spec) {
             (Some(p), Some(spec)) if !pinned => {
-                self.previewer.ask(Request { ticket: self.ticket, surf: p.surf.clone(), spec, settings, from: p.spread, beside: Beside::new(&self.parts, &[p.id]) });
+                self.previewer.ask(Request { ticket: self.ticket, surf: p.surf.clone(), spec, settings, wished, from: p.spread, beside: Beside::new(&self.parts, &[p.id]) });
             }
             _ => {
                 self.ready = None;
@@ -968,7 +1010,12 @@ impl App {
         let k = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
         // The gap round a part that is let into the other belongs to the cut, and the wall says where
         // there is room for that.
-        let same = |r: &Ready| r.plan.settings.recess == k.recess && (k.recess == 0.0 || r.plan.settings.wall == k.wall) && r.plan.peel.is_none() && (r.plan.pieces.faces.iter().all(|f| f.fill.is_none()) || (r.plan.settings.gap, r.plan.settings.wall) == (k.gap, k.wall));
+        // Joints that move need a flat cut, and how far they get is worked out in the background.
+        let moves = |k: &Settings| k.kind == Kind::Moving;
+        if moves(&k) {
+            return self.wish(0.0);
+        }
+        let same = |r: &Ready| !moves(&r.plan.settings) && r.plan.settings.recess == k.recess && (k.recess == 0.0 || r.plan.settings.wall == k.wall) && r.plan.peel.is_none() && (r.plan.pieces.faces.iter().all(|f| f.fill.is_none()) || (r.plan.settings.gap, r.plan.settings.wall) == (k.gap, k.wall));
         let Some(Ok(mut r)) = self.ready.take_if(|r| matches!(r, Ok(r) if same(r))) else { return self.preview() };
         let p = &mut r.plan;
         if self.keys_by_hand && k.kind != Kind::None && p.settings.kind == k.kind {
@@ -983,6 +1030,13 @@ impl App {
         p.settings = k;
         r.keys = self.key_meshes(&r.plan);
         self.ready = Some(Ok(r));
+    }
+
+    /// Works out joints that move again, where the person put them, turned by an angle in radians.
+    pub fn wish(&mut self, by: f64) {
+        let known = self.ready.iter().flatten().map(|r| &r.plan).find(|p| p.settings.kind == Kind::Moving);
+        self.wished = known.filter(|_| self.keys_by_hand || by != 0.0).map(|p| (p.joints.clone(), by));
+        self.preview();
     }
 
     /// Keys were added or removed by hand.
@@ -1001,6 +1055,7 @@ impl App {
         self.keys_by_hand = true;
         let Some(Ok(mut r)) = self.ready.take() else { return };
         change(&mut r.plan);
+        r.plan.reach.clear();
         r.keys = self.key_meshes(&r.plan);
         self.ready = Some(Ok(r));
     }
@@ -1036,7 +1091,11 @@ impl App {
         let beside = Beside::new(&self.parts, &[id]);
         if self.tool == Tool::Printer {
             let planes = self.grid_planes();
-            let k = self.prefs.settings(false);
+            let mut k = self.prefs.settings(false);
+            if k.kind == Kind::Moving {
+                // Blocks cut to fit a printer are glued.
+                k.kind = Kind::Peg;
+            }
             // Pieces are evenly long, so whatever the bed has beyond that is spare on both sides.
             let bed = DVec3::from(self.prefs.bed) - DVec3::new(2.0, 2.0, 1.0) * self.prefs.margin;
             let long = part.bounds.size() / DVec3::from(self.grid.map(|g| (g + 1) as f64));
@@ -1052,6 +1111,7 @@ impl App {
         let bare = r.plan.settings.kind != Kind::None && r.plan.joints.iter().all(|j| j.problem.is_some());
         let what = match r.plan.pieces.faces.len() {
             _ if !bare => "",
+            _ if r.plan.settings.kind == Kind::Moving => "Cut without a joint, as none fits there.",
             0 => "Cut. The parts are separate blocks that only touch, so there is no key between them.",
             _ if r.plan.unkeyed().1 > 0 => "Cut. The parts fit into each other, which lines them up without a key.",
             _ => "Cut without a key: where the parts meet is too small for one. Glue them there.",

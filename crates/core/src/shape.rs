@@ -471,7 +471,8 @@ impl Bench {
                 column(&face.frame, j, o, self.start.step, height, end)
             };
             match joints::kind_of(j, &s) {
-                Kind::None => {}
+                // The app doesn't open those.
+                Kind::None | Kind::Moving => {}
                 Kind::Peg => {
                     let peg = joints::form(j, &s, j.width, 0.02);
                     if j.swapped(&s) {

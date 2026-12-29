@@ -1,7 +1,7 @@
 //! Top bar, parts list, tool settings, messages and dialogs.
 
 use crate::joint::Next;
-use crate::app::{App, BrushKind, Dialog, Tool, KINDS, SHAPES};
+use crate::app::{App, BrushKind, Dialog, Tool, KINDS, STYLES, SHAPES};
 use crate::model::{Fit, Format};
 use crate::theme::{self, bold, heading, hint, icon_button, number, primary, row, segmented, slider, PARTS};
 use crate::update;
@@ -9,12 +9,16 @@ use eframe::egui::*;
 use egui_phosphor::regular as icon;
 use keymaster_core::fit::PRINTERS;
 use keymaster_core::glam::{DMat3, DVec3};
+use keymaster_core::hinge::{most, Style};
 use keymaster_core::joints::Kind;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How far showing a value with one decimal can move it.
 const ROUNDING: f64 = 0.0501;
 pub const SITE: &str = "https://github.com/TechSavageWorks/keymaster";
+
+/// Share of a part a joint may take before the line above Cut says so.
+const DEAR: f64 = 0.15;
 
 impl App {
     pub fn keys_and_drops(&mut self) {
@@ -638,8 +642,15 @@ impl App {
     fn face_settings(&mut self, ui: &mut Ui) {
         let painted = self.paint.as_ref().is_some_and(|p| p.any());
         heading(ui, "Cut face");
-        let mut again = segmented(ui, "face", &mut self.prefs.flat, &[(false, "Follow the seam"), (true, "Flat")]);
-        if !self.prefs.flat {
+        let mut again = false;
+        let moves = self.prefs.moving().is_some();
+        if moves {
+            hint(ui, "Flat, as a joint that moves needs it.");
+        } else {
+            again = segmented(ui, "face", &mut self.prefs.flat, &[(false, "Follow the seam"), (true, "Flat")]);
+        }
+        let flat = self.prefs.flat || moves;
+        if !flat {
             ui.horizontal(|ui| {
                 ui.label("Smooth");
                 let r = slider(ui, &mut self.prefs.smooth, 1.0..=60.0, "");
@@ -647,7 +658,7 @@ impl App {
             });
         }
         let far = self.current().map_or(1.0, |p| (p.bounds.size().max_element() * 0.06).max(1.0));
-        if self.prefs.flat {
+        if flat {
             self.tugging = false;
         } else {
             again |= self.tug_settings(ui, painted);
@@ -659,7 +670,7 @@ impl App {
                 again |= r.drag_stopped() || (r.changed() && !r.dragged());
             });
         }
-        if !self.prefs.flat {
+        if !flat {
             ui.horizontal(|ui| {
                 again |= ui
                     .checkbox(&mut self.prefs.slide, "Slides on and off")
@@ -786,8 +797,12 @@ impl App {
             self.prefs.wall = self.prefs.material().wall;
             c = true;
         }
-        c |= self.pocket_settings(ui);
-        let names: Vec<(u8, &str)> = KINDS.iter().enumerate().map(|(i, k)| (i as u8, k.1)).collect();
+        if self.prefs.moving().is_none() {
+            c |= self.pocket_settings(ui);
+        }
+        let mut names: Vec<(u8, &str)> = KINDS.iter().enumerate().map(|(i, k)| (i as u8, k.1)).collect();
+        // None stands last.
+        names.swap(3, 4);
         c |= segmented(ui, "kind", &mut self.prefs.kind, &names);
         let kind = KINDS[self.prefs.kind as usize % KINDS.len()].0;
         match kind {
@@ -800,6 +815,14 @@ impl App {
             }
             Kind::Dowel => hint(ui, "A hole in both parts, plus loose dowels to print."),
             Kind::Magnet => hint(ui, "A round pocket in both parts for a magnet."),
+            Kind::Moving if self.tool == Tool::Printer => {
+                hint(ui, "Blocks cut to fit a printer are glued together, so these get pegs.");
+                if c {
+                    self.refresh_keys();
+                }
+                return;
+            }
+            Kind::Moving => return self.moving_settings(ui, c),
             Kind::Peg => {}
         }
         let two = |ui: &mut Ui, v: &mut f64, r, s, u: &str| number(ui, v, r, s, u).changed();
@@ -870,6 +893,110 @@ impl App {
         }
     }
 
+    /// Joints that move after printing.
+    fn moving_settings(&mut self, ui: &mut Ui, mut c: bool) {
+        let styles: Vec<(u8, &str)> = STYLES.iter().enumerate().map(|(i, s)| (i as u8, s.1)).collect();
+        c |= segmented(ui, "style", &mut self.prefs.move_style, &styles);
+        let style = STYLES[self.prefs.move_style as usize % STYLES.len()].0;
+        hint(ui, match style {
+            Style::Ball => "For shoulders, hips and necks. Glue the foot of the loose ball into one part, then snap the ball into the other.",
+            Style::Hinge => "For elbows and knees. Push the loose pin through both parts and glue only its ends.",
+            Style::Turn => "For heads, wrists and waists. Glue the foot of the loose ball into one part, then snap the ball into the other.",
+        });
+        if style != Style::Turn {
+            c |= ui
+                .horizontal(|ui| {
+                    ui.label("Bends").on_hover_text("How far from straight. The further it bends, the more is cut away around the joint to make room.");
+                    let v = if style == Style::Hinge { &mut self.prefs.hinge_bend } else { &mut self.prefs.ball_bend };
+                    let r = slider(ui, v, 5.0..=most(style), "°");
+                    r.drag_stopped() || (r.changed() && !r.dragged())
+                })
+                .inner;
+        }
+        if style == Style::Hinge {
+            c |= segmented(ui, "ways", &mut self.prefs.both_ways, &[(false, "One way"), (true, "Both ways")]);
+            let there = matches!(&self.ready, Some(Ok(r)) if !r.plan.joints.is_empty());
+            ui.add_enabled_ui(there, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button(format!("{}  Quarter turn", icon::ARROW_CLOCKWISE)).on_hover_text("Turns the hinge on the cut face").clicked() {
+                        self.wish(std::f64::consts::FRAC_PI_2);
+                    }
+                    if !self.prefs.both_ways && ui.button(format!("{}  Other way", icon::ARROWS_LEFT_RIGHT)).on_hover_text("Bends to the opposite side").clicked() {
+                        self.wish(std::f64::consts::PI);
+                    }
+                });
+            });
+        }
+        let what = if style == Style::Hinge { "Put the fork on the other part" } else { "Put the socket in the other part" };
+        c |= ui.checkbox(&mut self.swap, what).changed();
+        CollapsingHeader::new("More joint settings").id_salt("more-moving").show(ui, |ui| {
+            let (v, first, tip) = if style == Style::Hinge { (&mut self.prefs.pin, 2.0, "Width of the pin. A piece of wire or filament of that width works too.") } else { (&mut self.prefs.ball, 8.0, "Width of the ball") };
+            let mut fit = *v <= 0.0;
+            if segmented(ui, "moving-size", &mut fit, &[(true, "Size to fit"), (false, "One size")]) {
+                *v = if fit { 0.0 } else { first };
+                c = true;
+            }
+            if !fit {
+                c |= row(ui, if style == Style::Hinge { "Pin" } else { "Ball" }, tip, |ui| number(ui, v, 1.0..=40.0, 0.1, "mm").changed());
+            }
+            c |= row(ui, "Play", if style == Style::Hinge { "Space around the ends of the pin" } else { "Space around the ball. Less if poses don't hold, more if it is too stiff." }, |ui| number(ui, &mut self.prefs.play, 0.0..=1.0, 0.01, "mm").changed());
+            c |= row(ui, "Gap", "Space around what slides or is glued", |ui| number(ui, &mut self.prefs.gap, 0.0..=2.0, 0.01, "mm").changed());
+            c |= row(ui, "Thinnest wall", "Left around every hole", |ui| number(ui, &mut self.prefs.wall, 0.4..=10.0, 0.05, "mm").changed());
+        });
+        if c {
+            self.refresh_keys();
+        }
+    }
+
+    /// What a planned joint will do, or what is wrong with it.
+    fn moving_words(&self, p: &crate::model::Plan) -> (String, bool) {
+        let n = p.pieces.parts.len();
+        let good: Vec<usize> = (0..p.joints.len()).filter(|&i| p.joints[i].problem.is_none()).collect();
+        let why = p.joints.iter().find_map(|j| j.problem).map(str::to_lowercase);
+        if let Some(w) = why.as_ref().filter(|_| good.is_empty()) {
+            return (format!("No joint fits: {w}."), false);
+        }
+        if good.is_empty() {
+            return (format!("Press Cut to make {n} parts, without a joint."), false);
+        }
+        let hinge = p.settings.moving.style == Style::Hinge;
+        let loose = match (good.len(), hinge) {
+            (1, true) => "a loose pin".into(),
+            (1, false) => "a loose ball".into(),
+            (k, true) => format!("{k} loose pins"),
+            (k, false) => format!("{k} loose balls"),
+        };
+        if let Some(w) = why {
+            let bad = p.joints.len() - good.len();
+            let some = if bad == 1 { "One spot gets".into() } else { format!("{bad} spots get") };
+            return (format!("{some} no joint: {w}. Press Cut to make {n} parts and {loose}."), false);
+        }
+        let all = p.settings.moving.bend;
+        let spent = p.reach.iter().map(|r| r.spent).fold(0.0, f64::max);
+        if spent > DEAR {
+            return (format!("Room to bend takes {:.0}% of a part. Bend it less, or cut where it is narrower.", spent * 100.0), false);
+        }
+        let reach: Vec<f64> = p.reach.iter().flat_map(|r| r.ways.iter().copied()).collect();
+        let least = reach.iter().copied().fold(all, f64::min);
+        let most = reach.iter().copied().fold(0.0, f64::max);
+        let how = if p.settings.moving.style == Style::Turn {
+            "It turns on the spot.".into()
+        } else if reach.is_empty() || least >= all - 0.5 {
+            match (hinge, p.settings.moving.both) {
+                (true, false) => format!("It bends {all:.0}° one way."),
+                (true, true) => format!("It bends {all:.0}° both ways."),
+                _ => format!("It bends {all:.0}° every way."),
+            }
+        } else if most < 0.5 {
+            "It can't bend: the parts run into each other.".into()
+        } else if least < 0.5 {
+            format!("It bends up to {most:.0}°, but not every way: the parts meet.")
+        } else {
+            format!("It bends {least:.0} to {most:.0}°, then the parts meet.")
+        };
+        (format!("{how} Press Cut to make {n} parts and {loose}."), most >= 0.5 || p.settings.moving.style == Style::Turn || reach.is_empty())
+    }
+
     fn go(&mut self, ui: &mut Ui) {
         if self.tool == Tool::Joint && !self.parts.is_empty() && self.also.is_empty() {
             return self.joint_go(ui);
@@ -914,6 +1041,9 @@ impl App {
                         (format!("This leaves a layer {t} mm thick, too thin to print. Move the cut a little."), pal.bad)
                     } else if p.fit == Fit::Stuck {
                         ("In one piece this gets stuck at the red marks. Leave those spots unpainted, or cut it in two.".into(), pal.bad)
+                    } else if p.settings.kind == Kind::Moving && faces > 0 && p.sunk.is_none() {
+                        let (t, good) = self.moving_words(p);
+                        (t, if good { pal.good } else { pal.bad })
                     } else if let Some(w) = p.joints.iter().find_map(|j| j.problem) {
                         (format!("{bad} {} won't be made: {}.", if bad == 1 { "key" } else { "keys" }, w.to_lowercase()), pal.bad)
                     } else if let Some(d) = p.sunk {

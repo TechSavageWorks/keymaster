@@ -8,6 +8,7 @@ pub mod cut;
 pub mod fit;
 pub mod flatten;
 pub mod gaps;
+pub mod hinge;
 pub mod inlay;
 pub mod io;
 pub mod joints;

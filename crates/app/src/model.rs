@@ -7,6 +7,7 @@ use keymaster_core::cut::{self, Pieces};
 use keymaster_core::flatten::{trimmed, Flat};
 use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::inlay::inlay;
+use keymaster_core::hinge::{self, Style};
 use keymaster_core::joints::{self, Joint, Kind, Settings};
 use keymaster_core::layout::{Layout, Body};
 use keymaster_core::mesh::{Aabb, TriMesh};
@@ -178,6 +179,10 @@ pub struct Plan {
     pub pieces: Pieces,
     pub joints: Vec<Joint>,
     pub settings: Settings,
+    /// The joints are where the person put them.
+    pub by_hand: bool,
+    /// How each joint that moves turns out. Empty where that isn't known.
+    pub reach: Vec<hinge::Reach>,
     /// Room for small keys, measured while one is dragged.
     pub room: joints::Measured,
     pub rings: Vec<Vec<DVec3>>,
@@ -217,6 +222,18 @@ pub enum Fit {
 }
 
 impl Plan {
+    /// Puts joints that move where the person had them.
+    fn wish(&mut self, l: &[Joint], by: f64) {
+        let faces = &self.pieces.faces;
+        if l.iter().any(|j| j.face >= faces.len()) {
+            return;
+        }
+        let s = &self.surf;
+        self.joints = if by == 0.0 { joints::again(&s.m, &s.tree, faces, l, &self.settings) } else { hinge::turned(&s.m, &s.tree, faces, l, by, &self.settings) };
+        self.reach = hinge::reach(&self.pieces, &self.joints, &self.settings);
+        self.by_hand = true;
+    }
+
     /// Finds where the pieces go when they are shown apart. The largest stays.
     pub fn lay_out(&mut self, from: DVec3, beside: &Beside) {
         let shapes: Vec<Body> = self.pieces.parts.iter().map(Body::new).collect();
@@ -289,6 +306,10 @@ fn roughest(p: &Plan) -> f64 {
 /// face with spikes on both parts. A flat cut through the same seam is taken then, where it takes
 /// off about as much, and the view shows where it leaves the paint.
 pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> {
+    if let (Kind::Moving, Spec::Painted { mask, smooth, shift, .. }) = (k.kind, spec) {
+        // Parts only turn and bend against each other where the cut is flat.
+        return planned(s, &Spec::Painted { mask: mask.clone(), smooth: *smooth, flat: true, shift: shift.clone() }, k);
+    }
     if let Spec::Joint { o, n, only, mask, smooth } = spec {
         return at_joint(s, Spec::Plane { o: *o, n: *n, only: only.clone() }, (mask, *smooth), k);
     }
@@ -663,7 +684,8 @@ fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: bool)
     // run through each other it may still catch, and the person has to know.
     let fit = if fit == Fit::BitStays && k.slide && !slides(&pieces) { Fit::Stuck } else { fit };
     let caught = if fit == Fit::Stuck { slide::ways(&pieces).into_iter().filter(|w| !w.2.free()).flat_map(|w| slide::caught(&pieces, w)).collect() } else { vec![] };
-    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings, peel, sunk, filled: 0, layer, stray: stray.get(), left: vec![], fit, stays, caught, edge: vec![], apart: vec![] }, field, crossed))
+    let reach = hinge::reach(&pieces, &joints, k);
+    Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), by_hand: false, reach, room: Default::default(), rings, peel, sunk, filled: 0, layer, stray: stray.get(), left: vec![], fit, stays, caught, edge: vec![], apart: vec![] }, field, crossed))
 }
 
 /// Whether all parts of a cut come off each other.
@@ -757,7 +779,7 @@ pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<Stri
             (f.a, f.b, Arc::new(Link { contact: Contact::new(f, own, &plan.settings), seam: new[i].clone(), keys, rings: rings.clone() }))
         })
         .collect();
-    if plan.settings.kind == Kind::Dowel {
+    if matches!(plan.settings.kind, Kind::Dowel | Kind::Moving) {
         dowel_of.extend(plan.joints.iter().filter(|j| j.problem.is_none() && j.rail == 0.0).map(|j| links[j.face].2.contact.id));
     }
     let mut places = from.places.clone();
@@ -788,6 +810,10 @@ pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<Stri
     }
     let mut pins = dowels(from, b.pins, &out, beside);
     pins.iter_mut().zip(dowel_of).for_each(|(p, of)| p.of = of);
+    if plan.settings.kind == Kind::Moving {
+        let what = if plan.settings.moving.style == Style::Hinge { "pin" } else { "ball" };
+        pins.iter_mut().enumerate().for_each(|(i, p)| p.name = format!("{} {what} {}", from.name, i + 1));
+    }
     out.extend(pins);
     (out, b.warnings)
 }
@@ -844,7 +870,7 @@ pub fn many(from: &Part, planes: &[(DVec3, DVec3)], spare: DVec3, k: &Settings, 
             match cut::cut_but_tips(s, o, n, tiny, spare.dot(n.abs())) {
                 Ok(Some(pieces)) => {
                     let joints = joints::place(&s.m, &s.tree, &pieces.faces, k);
-                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), room: Default::default(), rings: vec![], peel: None, sunk: None, filled: 0, layer: None, stray: false, left: vec![], fit: Fit::Slides, stays: None, caught: vec![], edge: vec![], apart: vec![] };
+                    let pl = Plan { surf: s.clone(), pieces, joints, settings: k.clone(), by_hand: false, reach: vec![], room: Default::default(), rings: vec![], peel: None, sunk: None, filled: 0, layer: None, stray: false, left: vec![], fit: Fit::Slides, stays: None, caught: vec![], edge: vec![], apart: vec![] };
                     let (got, w) = finish(&p, &pl, &Beside::default());
                     warnings.extend(w);
                     next.extend(got);
@@ -1085,8 +1111,12 @@ pub fn flattened(p: &Part, f: &Flat) -> Done {
             if !cut(s) {
                 return Some(s.clone());
             }
+            // Of a joint that moves, enough has to be left to tell that both sides are there.
+            if s.between.is_some_and(|l| l.iter().any(|p| p.z < f.floor)) {
+                return None;
+            }
             let sheet = s.sheet.as_ref().and_then(|s| trimmed(s, f.floor));
-            Some(Arc::new(Seam { bridge: trimmed(&s.bridge, f.floor)?, keys: some(&s.keys), mends: some(&s.mends), sheet }))
+            Some(Arc::new(Seam { bridge: trimmed(&s.bridge, f.floor)?, keys: some(&s.keys), mends: some(&s.mends), sheet, between: s.between }))
         })
         .collect();
     // A joint that lost something can't be built again from what it was.
@@ -1165,6 +1195,8 @@ pub struct Request {
     pub surf: Arc<Surface>,
     pub spec: Spec,
     pub settings: Settings,
+    /// Joints that move as the person put them, and how far to turn them.
+    pub wished: Option<(Vec<Joint>, f64)>,
     /// How far the part stands from its place, and what stands around it.
     pub from: DVec3,
     pub beside: Beside,
@@ -1193,6 +1225,9 @@ impl Previewer {
             };
             let p = guarded(|| {
                 let mut p = plan(&r.surf, &r.spec, &r.settings)?;
+                if let Some((l, by)) = &r.wished {
+                    p.wish(l, *by);
+                }
                 p.lay_out(r.from, &r.beside);
                 Ok(p)
             });
