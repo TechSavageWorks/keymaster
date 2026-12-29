@@ -11,7 +11,7 @@ pub struct Camera {
     pub pitch: f64,
     pub dist: f64,
     /// Where an animated move is heading.
-    goal: Option<(DVec3, f64, f64, f64)>,
+    pub goal: Option<(DVec3, f64, f64, f64)>,
 }
 
 const FOV: f64 = 0.55;

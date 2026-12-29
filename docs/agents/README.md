@@ -3,6 +3,7 @@
 Longer rules that not every change needs go in `rules/`, ten to a file (`001-010.md`), each with an `id="rule-N"` anchor and one line here. Numbers are never reused.
 
 1. [Joints changed by hand](rules/001-010.md#rule-1): one height for both parts, always built from the bare parts, only what prints.
-2. [Joints that move](rules/001-010.md#rule-2): loose pieces, room to bend on both parts, what is said is measured on the parts.
+2. [Flatten the bottom](rules/001-010.md#rule-2): only trims, says what it does to joints, and shows what touches the bed.
+3. [Joints that move](rules/001-010.md#rule-3): loose pieces, room to bend on both parts, what is said is measured on the parts.
 
 The rules of the browser app (before version 2) no longer apply and were removed.

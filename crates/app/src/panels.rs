@@ -56,6 +56,8 @@ impl App {
         if hit(Modifiers::NONE, Key::Enter) {
             if self.tool == Tool::Joint {
                 self.leave_joint(Next::List);
+            } else if self.tool == Tool::Flatten {
+                self.flatten();
             } else {
                 self.cut();
             }
@@ -96,7 +98,7 @@ impl App {
                 self.remove(&ids);
             }
         }
-        for (k, t) in [(Key::Num1, Tool::Part), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer), (Key::Num7, Tool::Joint)] {
+        for (k, t) in [(Key::Num1, Tool::Part), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer), (Key::Num7, Tool::Joint), (Key::Num8, Tool::Flatten)] {
             if hit(Modifiers::NONE, k) {
                 self.use_tool(t);
             }
@@ -114,6 +116,7 @@ impl App {
             match self.tool {
                 Tool::Part => self.resize_part(by > 1.0),
                 Tool::Paint if self.prefs.brush == BrushKind::Fill => self.resize_area(by > 1.0),
+                Tool::Flatten => self.set_flat(self.flat.by + 0.1f64.copysign(by - 1.0)),
                 Tool::Joint => self.prefs.hand_size = (self.prefs.hand_size * by).clamp(0.2, 200.0),
                 _ => self.prefs.brush_size = (self.prefs.brush_size * by).clamp(0.2, 60.0),
             }
@@ -415,13 +418,21 @@ impl App {
                         }
                     });
                 }
-                let (pal, on) = (theme::of(ui), self.tool == Tool::Joint);
-                let wide = bold(format!("{}  Edit a joint", icon::PUZZLE_PIECE)).color(if on { pal.on_accent } else { pal.text });
-                let wide = Button::new(wide).min_size(vec2(ui.available_width(), 36.0)).corner_radius(9);
-                let wide = if on { wide.fill(pal.accent) } else { wide };
-                if ui.add(wide).on_hover_text("Shape a cut or move its keys after cutting. The other part follows.  (7)").clicked() {
-                    self.use_tool(Tool::Joint);
-                }
+                let pal = theme::of(ui);
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 8.0) / 2.0;
+                    for (t, i, l, tip) in [
+                        (Tool::Joint, icon::PUZZLE_PIECE, "Edit a joint", "Shape a cut or move its keys after cutting. The other part follows.  (7)"),
+                        (Tool::Flatten, icon::ALIGN_BOTTOM, "Flatten bottom", "Trim the part so it lies flat on the print bed  (8)"),
+                    ] {
+                        let on = self.tool == t;
+                        let b = Button::new(bold(format!("{i}  {l}")).color(if on { pal.on_accent } else { pal.text })).min_size(vec2(w, 36.0)).corner_radius(9);
+                        let b = if on { b.fill(pal.accent) } else { b };
+                        if ui.add(b).on_hover_text(tip).clicked() {
+                            self.use_tool(t);
+                        }
+                    }
+                });
                 ui.add_space(2.0);
                 match self.tool {
                     Tool::Part => {
@@ -446,6 +457,7 @@ impl App {
                     }
                     Tool::Printer => self.printer_settings(ui),
                     Tool::Joint => return self.joint_settings(ui),
+                    Tool::Flatten => return self.flat_settings(ui),
                 }
                 ui.separator();
                 self.key_settings(ui);
@@ -933,6 +945,9 @@ impl App {
         if self.tool == Tool::Joint && !self.parts.is_empty() && self.also.is_empty() {
             return self.joint_go(ui);
         }
+        if self.tool == Tool::Flatten && !self.parts.is_empty() && self.also.is_empty() {
+            return self.flat_go(ui);
+        }
         let pal = theme::of(ui);
         // A whole part has no gaps: what looks like one is where it ends.
         let missed = self.paint.as_ref().filter(|_| self.tool != Tool::Part).map_or(0, |p| p.missed.1);
@@ -1269,8 +1284,8 @@ impl App {
                         ("T", "Mark walls too thin to print, and how thin they are"),
                         ("Ctrl+Z, Ctrl+Y", "Undo, redo"),
                         ("Ctrl+O, Ctrl+S", "Open, export"),
-                        ("1 to 6, and 7", "Choose a cutting tool, or edit a joint"),
-                        ("Enter", "Cut"),
+                        ("1 to 6, 7 and 8", "Choose a cutting tool, edit a joint, flatten the bottom"),
+                        ("Enter", "Cut or flatten"),
                         ("Esc", "Clear what is set up"),
                         ("[ and ]", "Smaller or bigger part, area or brush"),
                         ("Ctrl or Shift+click with Part", "Add a part, or take it out"),

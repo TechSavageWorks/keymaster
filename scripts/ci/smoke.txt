@@ -43,6 +43,19 @@ undo
 wait
 joint-words shaped
 joint-done
+# Trim the bottom of the body, look at it from below, then take that back.
+tool flatten
+wait
+flatten-by 2
+wait
+flatten-words
+shot dist/flatten.png
+flatten
+wait
+flatten-words
+list
+undo
+tool part
 select 0
 also 1
 combine
