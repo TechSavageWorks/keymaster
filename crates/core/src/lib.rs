@@ -6,6 +6,7 @@ pub mod cap;
 pub mod chips;
 pub mod cut;
 pub mod fit;
+pub mod flatten;
 pub mod gaps;
 pub mod inlay;
 pub mod io;

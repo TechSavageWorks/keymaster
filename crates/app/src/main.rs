@@ -3,6 +3,7 @@
 
 mod app;
 mod camera;
+mod flatten;
 mod folds;
 mod joint;
 mod model;
