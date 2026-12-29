@@ -312,6 +312,17 @@ pub struct Kept {
     form: Option<(Form, bool)>,
 }
 
+impl Kept {
+    pub fn shaped(&self) -> bool {
+        self.shape.is_some()
+    }
+
+    /// The same without what was shaped with the brush.
+    pub fn plain(&self) -> Kept {
+        Kept { shape: None, form: self.form.clone(), ..*self }
+    }
+}
+
 /// Opens the joint of two parts that were cut again, with what was done to the one before.
 /// Says whether the pocket could stay as it was.
 pub fn carried(k: &Kept, a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<(Box<Open>, [Part; 2], bool), String> {

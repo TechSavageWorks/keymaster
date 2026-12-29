@@ -45,12 +45,14 @@ fn distance(p: DVec3, near: &[(DVec3, DVec3)]) -> f64 {
 
 /// The lines two parts still share, over all joints between them.
 fn shared(a: &Part, b: &Part, links: &[Arc<Link>]) -> Vec<Vec<DVec3>> {
-    let on = |m: &Part, p: DVec3| m.surf.tree.nearest(m.mesh(), p).is_some_and(|h| h.p.distance(p) < 0.12);
+    // Where a thin edge was taken off one part, only the other still ends right at the line.
+    let away = |m: &Part, p: DVec3| m.surf.tree.nearest(m.mesh(), p).map_or(f64::INFINITY, |h| h.p.distance(p));
+    let on = |p: DVec3| { let (x, y) = (away(a, p), away(b, p)); x.min(y) < 0.12 && x.max(y) < 1.5 };
     let mut out: Vec<Vec<DVec3>> = Vec::new();
     for r in links.iter().flat_map(|l| l.line()) {
         let step = (r.len() / 24).max(1);
         let spots: Vec<DVec3> = r.iter().step_by(step).copied().collect();
-        let held = spots.par_iter().filter(|p| on(a, **p) && on(b, **p)).count();
+        let held = spots.par_iter().filter(|p| on(**p)).count();
         if held * 2 > spots.len() && !out.iter().any(|o| o.len() == r.len() && o[0].distance(r[0]) < 1e-6) {
             out.push(r);
         }
@@ -195,6 +197,10 @@ fn threads(lines: &[Vec<DVec3>]) -> TriMesh {
     m
 }
 
+/// Cubic mm both parts may share: films far thinner than any gap, which grow with the face.
+const OVER: f64 = 0.1;
+const FILM: f64 = 1e-4;
+
 /// Both parts after their edge was moved, and their joint opened again.
 pub struct Moved {
     pub parts: [Part; 2],
@@ -324,7 +330,18 @@ pub fn moved(e: &Edge, pull: &Pull, [a, b]: [&Part; 2], open: &joint::Kept, besi
     let link = new.into_iter().min_by(|x, y| x.middle().distance(o).total_cmp(&y.middle().distance(o))).ok_or("The parts no longer meet there.")?;
     // The face may look the other way now.
     let (first, second) = if turned { (b2, a2) } else { (a2, b2) };
-    let (open, mut parts, kept) = joint::carried(open, first, second, link, right, epoch)?;
+    let most = OVER.max(old.size().powi(2) * FILM);
+    let over = |l: &[Part; 2]| solid::common(l[0].mesh(), l[1].mesh()).map_or(0.0, |m| m.volume()) > most;
+    let mut done = joint::carried(open, first.clone(), second.clone(), link.clone(), right, epoch);
+    // What was shaped on the old face may not suit one that is quite different.
+    if open.shaped() && done.as_ref().map_or(true, |d| over(&d.1)) {
+        done = joint::carried(&open.plain(), first, second, link, right, epoch);
+        note = Some("What you shaped with the brush doesn't fit the new edge, so the face is plain again.".into());
+    }
+    let (open, mut parts, kept) = done?;
+    if over(&parts) {
+        return Err("The edge can't go there: the parts would run into each other.".into());
+    }
     if was[0].contact.face.sunk.is_some() && !open.sinks() {
         note.get_or_insert("The edge isn't level enough for a pocket now. The keys still line the parts up.".into());
     } else if !kept {
