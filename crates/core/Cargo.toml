@@ -6,8 +6,10 @@ publish.workspace = true
 
 [dependencies]
 glam = "0.30"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 manifold-rust = { version = "0.19.10", features = ["parallel"] }
 quick-xml = "0.38"
 rayon = "1"
+serde_json = "1"
 spade = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }

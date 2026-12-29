@@ -74,10 +74,20 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Small keys for small parts:** a pipe, a horn or a badge that only touches in a narrow strip gets a small rail and a matching slot. The two ends differ, so it goes on only one way round.
 - **Yours to change:** drag a key's dot to move it, right-click to remove it, or add one by hand, before the cut or after it. A key that would break through the surface turns red and says why.
 
+### Color
+
+For filament printers that change colors.
+
+- **Color the model:** give areas a color with the same brushes as **Paint**. It is a tool of its own: nothing is cut, and what you selected for cutting is still there when you come back.
+- **Colors that come with the model:** a GLB with a picture on it opens with the few colors that really stand out. Light and shadow in the picture don't count as extra ones. **At most** sets how many you want, from one up to sixteen.
+- **Change a color everywhere** with one press, or press **Cut off** beside it to select everything of that color for cutting.
+- **Colors stay on the parts** when you cut, add keys, change a joint or combine. Cut faces and keys take the main color of their part, so they need no extra filament.
+- **Ready for your slicer:** the 3MF says which filament prints what.
+
 ### Files
 
-- **Opens** STL, OBJ and 3MF, several at once if you like.
-- **Exports** one 3MF with the parts side by side, ready to slice, or put together as in the model. Or separate STL files, loose or in a ZIP.
+- **Opens** STL, OBJ, 3MF and GLB, several at once if you like. Colors and pictures on the model come along from OBJ, 3MF and GLB.
+- **Exports** one 3MF with the parts side by side, ready to slice, or put together as in the model. Or separate STL files, loose or in a ZIP. Only 3MF keeps the colors.
 
 ## Screenshots
 
@@ -134,6 +144,13 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 <summary>A key in the shape of the cut</summary>
 
 <img src="docs/images/key-like-cut.png" alt="The cut faces of the sample dragon's head and neck side by side, one with a large peg that follows the outline of the neck and the other with its hole">
+
+</details>
+
+<details>
+<summary>Coloring the model for filament</summary>
+
+<img src="docs/images/color.png" alt="The sample dragon with a green body, red wings and gray rocks, with the Color the model tool open. A brush gives the chest a cream color, beside the list of colors on the model">
 
 </details>
 
@@ -197,7 +214,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 ## Getting started
 
 1. Download `Keymaster.exe` and run it.
-2. Drop an STL, OBJ or 3MF file on the window, or press **Open model**.
+2. Drop an STL, OBJ, 3MF or GLB file on the window, or press **Open model**.
 3. With **Part** chosen, point at an arm, a head or a tail and click it. Hold Ctrl or Shift and click to take more parts off with the same cut.
 4. Choose **For resin** or **For filament**, check the key, then press **Cut**.
 5. Repeat for other parts, and press **Export parts**.
@@ -219,6 +236,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Cut off something that wraps around:** leave **Slides on and off** ticked under **Cut face**. The part stays in one piece and an arrow shows the way off. The line above **Cut** says when a small bit stays on the model for that, and when the part would still get stuck. **Cut it in two pieces instead** looks for a split into two that slide on one after the other. Untick it to cut one piece whatever happens.
 - **Select something Part doesn't offer:** choose **Paint**, then **Fill**, and point at it. Raise or lower **Area size** until the right area shows, then click. What is striped gets painted. Drag to add more, and hold Shift to take some away.
 - **Take off a whole block of a model:** choose **Paint**, then **Fill** or the brush, and cover the block completely. It comes off in one piece, without a cut face or keys.
+- **Color a model:** press **Color the model**, choose a color, and paint. **Fill** colors a whole area with one click. Hold Shift to take color off, and Ctrl+click the model to pick up a color that is already there. Export as 3MF: STL files can't hold colors. **Colors** below the 3D view hides them while you cut.
 - **Cut a model made of many overlapping pieces:** cut it as it is, or press **Merge shells** first if you want one clean solid.
 - **Rename, hide or export one part:** double-click its name to rename it, or right-click it for the rest.
 
@@ -231,11 +249,13 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 | X, W, C, T | See through, Wireframe, Section, Thin spots |
 | 1 to 6 | Choose a cutting tool |
 | 7, 8 | Edit a joint, flatten the bottom |
+| 9 | Color the model |
 | Enter | Cut, or flatten |
 | Ctrl+click, Ctrl+J | Choose more parts, combine them |
 | [ and ] | Smaller or bigger part, area for Fill, or brush; less or more off the bottom |
 | Ctrl+click or Shift+click with Part | Add a part, or take it out |
-| E, or hold Shift, while painting | Erase instead of paint |
+| E, or hold Shift, while painting or coloring | Erase, or take color off |
+| Ctrl+click while coloring | Pick up a color from the model |
 | + and - | Grow or shrink what is painted |
 | Esc | Clear what is set up |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
@@ -260,6 +280,8 @@ Keymaster looks for a new release on GitHub when it starts and while it is open.
 - **A cut made too many parts:** Ctrl+click the ones that belong together and press **Combine into one**.
 - **"The update could not be read" (2.2.1 and older):** close every Keymaster window, open one, wait ten seconds, then press **Download update** again.
 - **"Keymaster could not start":** update your graphics driver.
+- **A GLB does not open:** some are squeezed with Draco or Meshopt. Export it again without mesh compression.
+- **Cutting off a color takes minutes:** that can happen on models made of overlapping blocks when the color is in many places. Press **Clear**, and cut off one place at a time with **Part** or **Fill**.
 - **A model opens tiny or huge:** STL and OBJ files don't say their unit, so they are read as millimeters. Use **Scale**; 2540% turns inches into millimeters.
 
 ## Development

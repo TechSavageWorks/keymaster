@@ -20,8 +20,8 @@ pub enum Aim {
     Bare,
 }
 
-/// Areas, surface, area size, changes so far, and whether it is erasing.
-type Aimed = (Vec<u32>, usize, f64, u64, bool);
+/// Areas, surface, area size, changes so far, whether it is erasing, and the color.
+type Aimed = (Vec<u32>, usize, f64, u64, bool, u32);
 
 #[derive(Default)]
 pub struct Folds {
@@ -50,7 +50,7 @@ impl App {
 
     /// Reads how the chosen model folds, once, so Fill knows what belongs together.
     pub fn read_folds(&mut self) {
-        if self.tool != Tool::Paint || self.folds.reading.is_some() {
+        if !self.brushing() || self.folds.reading.is_some() {
             return;
         }
         let Some(s) = self.current().filter(|p| !p.pin && !p.surf.areas_known()).map(|p| p.surf.clone()) else { return };
@@ -96,7 +96,7 @@ impl App {
     /// Lights up what a press would change. While a slider of the brush moves, that is shown at
     /// the last spot pointed at.
     pub fn show_fill(&mut self, ray: Option<(DVec3, DVec3)>, erase: bool) {
-        let on = self.tool == Tool::Paint && self.prefs.brush == BrushKind::Fill && self.busy.is_none();
+        let on = self.brushing() && self.prefs.brush == BrushKind::Fill && self.busy.is_none();
         let tuning = std::mem::take(&mut self.folds.tuning);
         let s = self.current().filter(|p| on && !p.pin).map(|p| p.surf.clone());
         let key = s.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize);
@@ -117,7 +117,9 @@ impl App {
             return;
         }
         let changes = self.paint_on().map_or(0, |p| p.changes);
-        let new = (over, key, self.prefs.area_size, changes, erase);
+        // Another color to paint with is another thing to show.
+        let ink = if self.tool == Tool::Color { self.ink_now() } else { 0 };
+        let new = (over, key, self.prefs.area_size, changes, erase, ink);
         if self.folds.aimed.as_ref() == Some(&new) {
             return;
         }
@@ -127,7 +129,7 @@ impl App {
         };
         let hit = !all.is_empty();
         let tris: Vec<usize> = match &self.paint {
-            Some(p) => all.into_iter().filter(|&t| p.mask[t] == erase).collect(),
+            Some(p) => all.into_iter().filter(|&t| p.mask[t] == erase && !(self.tool == Tool::Color && self.colored_already(t))).collect(),
             None => vec![],
         };
         self.folds.aim = match (hit, tris.is_empty(), erase) {

@@ -3,9 +3,11 @@
 use bytemuck::{Pod, Zeroable};
 use eframe::egui;
 use eframe::egui_wgpu::{wgpu, RenderState};
+use keymaster_core::color::{rgb, Coat, Ink, BARE};
 use keymaster_core::glam::{DMat4, DVec3};
 use keymaster_core::mesh::{TriMesh, NONE};
 use rayon_lite::par_chunks;
+use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 /// Small stand-in so the app doesn't need its own thread pool dependency.
@@ -85,7 +87,11 @@ pub fn rgba(c: egui::Color32) -> [f32; 4] {
 pub struct GpuMesh {
     corners: wgpu::Buffer,
     paint: wgpu::Buffer,
+    /// Colors of the model itself. See-through where it has none.
+    tint: wgpu::Buffer,
     count: u32,
+    /// The coat `tint` was filled from.
+    pub coat: Option<Arc<Coat>>,
 }
 
 /// One thing to draw.
@@ -103,6 +109,8 @@ pub struct Item<'a> {
     /// distance. With no normal, painted triangles aren't colored at all.
     pub until: Option<(DVec3, f64)>,
     pub act: Act,
+    /// How strongly the model's own colors show, 0 to 1.
+    pub tint: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -244,6 +252,11 @@ impl Renderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![2 => Float32],
         };
+        let tint = wgpu::VertexBufferLayout {
+            array_stride: 4,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![4 => Unorm8x4],
+        };
         let seg = wgpu::VertexBufferLayout {
             array_stride: 44,
             step_mode: wgpu::VertexStepMode::Instance,
@@ -303,7 +316,7 @@ impl Renderer {
             layout: &frame_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame.as_entire_binding() }],
         });
-        let mesh_bufs = [Some(corner), Some(paint)];
+        let mesh_bufs = [Some(corner), Some(paint), Some(tint)];
         Renderer {
             solid: make("mesh_vs", "mesh_fs", &mesh_bufs, false, true, LessEqual, off()),
             glass: make("mesh_vs", "glass_fs", &mesh_bufs, false, false, LessEqual, off()),
@@ -383,7 +396,26 @@ impl Renderer {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            tint: d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tint"),
+                size: data.len() as u64 * 4,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             count: m.t.len() as u32 * 3,
+            coat: None,
+        }
+    }
+
+    /// Gives a mesh the colors of its triangles.
+    pub fn tint(&self, g: &GpuMesh, inks: &[Ink]) {
+        let mut data = vec![[0u8; 4]; inks.len() * 3];
+        par_chunks(&mut data, 3, |i, out| {
+            let [r, g, b] = rgb(inks[i]);
+            out.fill([r, g, b, if inks[i] == BARE { 0 } else { 255 }]);
+        });
+        if data.len() == g.count as usize {
+            self.rs.queue.write_buffer(&g.tint, 0, bytemuck::cast_slice(&data));
         }
     }
 
@@ -479,7 +511,7 @@ impl Renderer {
                 color: i.color,
                 paint: i.paint,
                 until: i.until.map_or([0.0, 0.0, 0.0, -1.0], |(n, d)| [n.x as f32, n.y as f32, n.z as f32, d as f32]),
-                act: [(i.act == Act::Framed) as u8 as f32, (i.act == Act::Over) as u8 as f32, (i.act == Act::Faces) as u8 as f32, 0.0],
+                act: [(i.act == Act::Framed) as u8 as f32, (i.act == Act::Over) as u8 as f32, (i.act == Act::Faces) as u8 as f32, i.tint],
                 look: match i.kind {
                     ItemKind::Part => [i.glow, 0.0, 1.0, 1.0 - v.sky[0][1]],
                     // A key shares its skin with the part it belongs to; this puts it in front.
@@ -545,6 +577,7 @@ impl Renderer {
                 p.set_bind_group(1, &group, &[(k as u32 + 1) * self.stride]);
                 p.set_vertex_buffer(0, i.mesh.corners.slice(..));
                 p.set_vertex_buffer(1, i.mesh.paint.slice(..));
+                p.set_vertex_buffer(2, i.mesh.tint.slice(..));
                 p.draw(0..i.mesh.count, 0..1);
             };
             let some = |want: &[ItemKind]| -> Vec<(usize, &Item)> {
