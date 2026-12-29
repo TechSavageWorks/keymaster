@@ -188,6 +188,30 @@ pub fn bridge(skin: &TriMesh, n: DVec3) -> TriMesh {
     TriMesh::from_shared(&all, t)
 }
 
+/// How far a bridge may reach into each part where their faces have come apart. Welding and
+/// booleans can move a corner of a face by a hundredth of a millimeter.
+const APART: f64 = 0.05;
+
+/// A bridge that reaches further into both parts. The rim stays where it is, since the surfaces
+/// above and below it cancel out there, and beside it the bridge rises gently, or it would come
+/// out of a sharp edge.
+fn swollen(m: &TriMesh) -> TriMesh {
+    let mut out = vec![(DVec3::ZERO, 0.0, f64::MAX); m.v.len()];
+    for (i, t) in m.t.iter().enumerate() {
+        let c = m.cross(i);
+        for k in 0..3 {
+            let o = &mut out[t[k] as usize];
+            o.0 += c;
+            o.1 += c.length();
+            let long = |j: usize| m.v[t[k] as usize].distance(m.v[t[j] as usize]);
+            o.2 = o.2.min(long((k + 1) % 3)).min(long((k + 2) % 3));
+        }
+    }
+    let far = |(n, size, edge): &(DVec3, f64, f64)| *n * ((edge * 0.1).min(APART) / size.max(1e-12));
+    let v: Vec<DVec3> = m.v.iter().zip(&out).map(|(p, o)| *p + far(o)).collect();
+    TriMesh::from_shared(&v, m.t.clone())
+}
+
 /// Makes one solid of several parts. Where parts were cut from each other the cut closes
 /// again, keys and all, while hollows that belong to the model stay.
 pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
@@ -199,26 +223,39 @@ pub fn rejoin(parts: &[&TriMesh], seams: &[&Seam]) -> Result<TriMesh, String> {
     let mut fill: Vec<TriMesh> = Vec::new();
     let mut key_trees: Vec<Bvh> = Vec::new();
     for stage in 0..3 {
-        let bridge = stage == 2;
-        let fits = |k: &TriMesh| {
+        // What else closes the same seam stands beside it: what fills a pocket goes round the
+        // keys and round what was shaped on its floor, and none of them lies in a part there.
+        let fits = |k: &TriMesh, beside: &[&TriMesh]| {
+            let next: Vec<(&TriMesh, Bvh)> = beside.iter().map(|m| (*m, Bvh::new(m))).collect();
             let solid = |p: DVec3| {
                 parts.iter().zip(&trees).any(|(m, t)| t.winding(m, p) > 0)
                     || fill.iter().zip(&key_trees).any(|(m, t)| t.winding(m, p) > 0)
+                    || next.iter().any(|(m, t)| t.winding(m, p) > 0)
             };
-            (0..k.t.len()).into_par_iter().filter(|&i| solid(k.centroid(i))).count() * 20 > k.t.len() * 19
+            // By size: where it comes out at the seam it can have many tiny triangles, and a
+            // pocket that was left open for those would be a slit all through the solid.
+            let size = |i: usize| k.cross(i).length();
+            let held: f64 = (0..k.t.len()).into_par_iter().filter(|&i| solid(k.centroid(i))).map(size).sum();
+            held > (0..k.t.len()).map(size).sum::<f64>() * 0.95
         };
-        let got: Vec<TriMesh> = seams
-            .iter()
-            .filter(|s| s.between.is_none())
-            .flat_map(|s| match stage {
-                0 => &s.keys[..],
-                1 => s.sheet.as_slice(),
-                _ => std::slice::from_ref(&s.bridge),
-            })
-            .filter(|k| fits(k))
-            .cloned()
-            .collect();
-        let mends: Vec<TriMesh> = seams.iter().filter(|s| bridge && s.between.is_none() && !s.mends.is_empty() && fits(&s.bridge)).flat_map(|s| s.mends.clone()).collect();
+        let mut got: Vec<TriMesh> = Vec::new();
+        let mut mends: Vec<TriMesh> = Vec::new();
+        for s in seams.iter().filter(|s| s.between.is_none()) {
+            let sheet: Vec<&TriMesh> = s.sheet.iter().collect();
+            match stage {
+                0 => got.extend(s.keys.iter().filter(|k| fits(k, &[&sheet[..], &[&s.bridge]].concat())).cloned()),
+                1 => got.extend(s.sheet.iter().filter(|k| fits(k, &[&s.bridge])).cloned()),
+                // Every change to a part can leave its cut face a little off the plane, so what
+                // is too thin to reach both parts is tried once more, a little thicker.
+                _ => {
+                    let thicker = || Some(swollen(&s.bridge)).filter(|b| fits(b, &sheet));
+                    if let Some(b) = Some(s.bridge.clone()).filter(|b| fits(b, &sheet)).or_else(thicker) {
+                        got.push(b);
+                        mends.extend(s.mends.iter().cloned());
+                    }
+                }
+            }
+        }
         key_trees.extend(got.iter().map(Bvh::new));
         fill.extend(got);
         fill.extend(mends);
