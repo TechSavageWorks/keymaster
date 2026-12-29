@@ -120,7 +120,9 @@ fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     if (!front) { c = mix(c, vec3(0.55, 0.16, 0.12), 0.6); }
     let sky = 0.5 + 0.5 * n.z;
     let wrap = max(dot(n, key) * 0.8 + 0.2, 0.0);
-    var lit = c * (0.20 + 0.16 * sky + 0.78 * wrap * wrap + 0.16 * max(dot(n, fill), 0.0));
+    let light = 0.20 + 0.16 * sky + 0.78 * wrap * wrap + 0.16 * max(dot(n, fill), 0.0);
+    // Colors of the model's own are lit more evenly, so they look like the ones in the panel.
+    var lit = c * mix(light, 0.35 + 0.70 * light, i.tint.a * item.act.w);
     let h = normalize(key + v);
     lit += vec3(0.10) * pow(max(dot(n, h), 0.0), 28.0);
     // A soft darkening toward the silhouette makes folds readable.

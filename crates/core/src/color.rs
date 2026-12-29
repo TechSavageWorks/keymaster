@@ -62,6 +62,25 @@ pub fn apart(a: Ink, b: Ink) -> f64 {
     (d * DVec3::new(0.65, 1.0, 1.0)).length()
 }
 
+/// How different two colors are for a filament. Pictures have light and shadow painted in, so the
+/// same color in the dark is much the same one. Between black, gray and white the light is all
+/// there is.
+fn unlike(a: Ink, b: Ink) -> f64 {
+    let (dark, light) = if lab(a).x < lab(b).x { (a, b) } else { (b, a) };
+    let (d, l) = (rgb(dark).map(|c| c as f64), rgb(light).map(|c| c as f64));
+    let sum = |c: [f64; 3]| c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1;
+    let shade = sum(d) / sum(l).max(1.0);
+    let shaded = ink(l.map(|c| (c * shade).round().clamp(0.0, 255.0) as u8));
+    let (la, lb) = (lab(a), lab(b));
+    let vivid = (la.y.hypot(la.z).min(lb.y.hypot(lb.z)) / 40.0).min(1.0);
+    apart(a, b).min(apart(shaded, dark) + (la.x - lb.x).abs() * (0.65 - 0.35 * vivid))
+}
+
+/// How finely colors divide a model of this size, mm.
+fn fine(size: f64) -> f64 {
+    (size / 350.0).max(0.25)
+}
+
 /// A picture wrapped round a model.
 pub struct Picture {
     pub wide: usize,
@@ -412,88 +431,111 @@ fn bordered(s: &Surface, c: &Coat, m: TriMesh) -> TriMesh {
     let tree = Bvh::new(&m);
     // Which lines run over each triangle.
     let hits: Vec<Vec<usize>> = lines.par_iter().map(|(l, n)| tree.in_sphere(&m, (l[0] + l[1]) / 2.0, l[0].distance(l[1]) / 2.0 + same).into_iter().filter(|&t| m.normal(t).dot(*n) > 0.9999).collect()).collect();
-    let mut on: HashMap<u32, Vec<u32>> = HashMap::new();
-    hits.iter().enumerate().for_each(|(i, l)| l.iter().for_each(|&t| on.entry(t as u32).or_default().push(i as u32)));
-    let mut from: Vec<u32> = (0..m.t.len() as u32).collect();
+    let mut on: Vec<Vec<u32>> = vec![vec![]; m.t.len()];
+    hits.iter().enumerate().for_each(|(i, l)| l.iter().for_each(|&t| on[t].push(i as u32)));
+    drop(hits);
     let mut m = m;
+    // How far inside of each side of a triangle a spot is.
+    let sides = |m: &TriMesh, t: usize| {
+        let (v, n) = (m.tri(t), m.cross(t));
+        let n = if n.length() < same * same { None } else { Some(n.normalize()) };
+        let side: [DVec3; 3] = [0, 1, 2].map(|k| n.map_or(DVec3::ZERO, |n| n.cross(v[(k + 1) % 3] - v[k]).normalize_or_zero()));
+        (v, n, side)
+    };
     for _ in 0..200 {
-        // Ends of lines inside of triangles come first, one in each at a time.
-        let mut inner: HashMap<usize, DVec3> = HashMap::new();
-        let mut mids: HashMap<(u32, u32), DVec3> = HashMap::new();
-        for t in 0..m.t.len() {
-            let Some(l) = on.get(&from[t]) else { continue };
-            let v = m.tri(t);
-            let n = m.cross(t);
-            if n.length() < same * same {
-                continue;
-            }
-            let n = n.normalize();
-            // How far inside of each side a spot is.
-            let side: [DVec3; 3] = [0, 1, 2].map(|k| n.cross(v[(k + 1) % 3] - v[k]).normalize_or_zero());
-            let inside = |p: DVec3| [0, 1, 2].map(|k| (p - v[k]).dot(side[k]));
-            for &i in l {
-                let ends = lines[i as usize].0;
-                if (ends[0] - v[0]).dot(n).abs() > same * 3.0 || (ends[1] - v[0]).dot(n).abs() > same * 3.0 {
-                    continue;
+        // Ends of lines inside of triangles come first, one in each at a time, then where lines
+        // cross the sides.
+        type New = (Option<DVec3>, Vec<((u32, u32), DVec3)>);
+        let found: Vec<New> = (0..m.t.len())
+            .into_par_iter()
+            .map(|t| {
+                let (mut inner, mut mids) = (None, Vec::new());
+                if on[t].is_empty() {
+                    return (inner, mids);
                 }
-                let far = ends.map(inside);
-                for (p, d) in ends.iter().zip(&far) {
-                    let near = (0..3).min_by(|&a, &b| d[a].total_cmp(&d[b])).unwrap();
-                    if d[near] > same {
-                        inner.entry(t).or_insert(*p);
-                    } else if d[near] > -same {
-                        // On a side, which it divides unless it is at a corner.
-                        let (a, b) = (v[near], v[(near + 1) % 3]);
-                        let e = (m.t[t][near], m.t[t][(near + 1) % 3]);
-                        let along = (*p - a).dot((b - a).normalize_or_zero());
-                        if along > same && along < a.distance(b) - same {
-                            mids.entry((e.0.min(e.1), e.0.max(e.1))).or_insert(a + (b - a).normalize() * along);
+                let (v, Some(n), side) = sides(&m, t) else { return (inner, mids) };
+                let inside = |p: DVec3| [0, 1, 2].map(|k| (p - v[k]).dot(side[k]));
+                let mid = (v[0] + v[1] + v[2]) / 3.0;
+                let mut add = |k: usize, p: DVec3| {
+                    let (a, b) = (v[k], v[(k + 1) % 3]);
+                    let along = (p - a).dot((b - a).normalize_or_zero());
+                    if along > same && along < a.distance(b) - same {
+                        let e = (m.t[t][k], m.t[t][(k + 1) % 3]);
+                        mids.push(((e.0.min(e.1), e.0.max(e.1)), a + (b - a).normalize() * along));
+                    }
+                };
+                for &i in &on[t] {
+                    let ends = lines[i as usize].0;
+                    if ends.iter().any(|e| (*e - v[0]).dot(n).abs() > same * 3.0) {
+                        continue;
+                    }
+                    let far = ends.map(inside);
+                    for (p, d) in ends.iter().zip(&far) {
+                        let near = (0..3).min_by(|&a, &b| d[a].total_cmp(&d[b])).unwrap();
+                        if d[near] > same {
+                            // The one closest to the middle leaves the best triangles.
+                            if inner.is_none_or(|q: DVec3| p.distance_squared(mid) < q.distance_squared(mid)) {
+                                inner = Some(*p);
+                            }
+                        } else if d[near] > -same {
+                            // On a side, which it divides unless it is at a corner.
+                            add(near, *p);
+                        }
+                    }
+                    for k in 0..3 {
+                        let (d, f) = (far[0][k], far[1][k]);
+                        if d.min(f) < -same && d.max(f) > same {
+                            let x = ends[0] + (ends[1] - ends[0]) * (d / (d - f));
+                            if inside(x).iter().all(|d| *d > -same) {
+                                add(k, x);
+                            }
                         }
                     }
                 }
-                if inner.contains_key(&t) {
-                    break;
-                }
-                for k in 0..3 {
-                    let (d, f) = (far[0][k], far[1][k]);
-                    if d.min(f) < -same && d.max(f) > same {
-                        let x = ends[0] + (ends[1] - ends[0]) * (d / (d - f));
-                        let (a, b) = (v[k], v[(k + 1) % 3]);
-                        let along = (x - a).dot((b - a).normalize_or_zero());
-                        if along > same && along < a.distance(b) - same {
-                            let e = (m.t[t][k], m.t[t][(k + 1) % 3]);
-                            mids.entry((e.0.min(e.1), e.0.max(e.1))).or_insert(a + (b - a).normalize() * along);
-                        }
-                    }
-                }
+                (inner, mids)
+            })
+            .collect();
+        let any = found.iter().any(|f| f.0.is_some());
+        let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
+        if !any {
+            for (e, p) in found.iter().flat_map(|f| &f.1) {
+                mids.entry(*e).or_insert_with(|| {
+                    m.v.push(*p);
+                    m.v.len() as u32 - 1
+                });
+            }
+            if mids.is_empty() {
+                break;
             }
         }
-        if inner.is_empty() && mids.is_empty() {
-            break;
-        }
-        let mids: HashMap<(u32, u32), u32> = if inner.is_empty() {
-            mids.into_iter()
-                .map(|(e, p)| {
-                    m.v.push(p);
-                    (e, m.v.len() as u32 - 1)
-                })
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        let (mut t, mut f) = (Vec::with_capacity(m.t.len() + 64), Vec::with_capacity(m.t.len() + 64));
+        let mut t = Vec::with_capacity(m.t.len() + 64);
+        let mut of: Vec<(usize, bool)> = Vec::with_capacity(m.t.len() + 64);
         for (i, c) in m.t.iter().enumerate() {
-            if let Some(p) = inner.get(&i) {
-                m.v.push(*p);
+            let before = t.len();
+            if let Some(p) = found[i].0 {
+                m.v.push(p);
                 let p = m.v.len() as u32 - 1;
                 t.extend([[c[0], c[1], p], [c[1], c[2], p], [c[2], c[0], p]]);
             } else {
                 let e = [0, 1, 2].map(|k| mids.get(&(c[k].min(c[(k + 1) % 3]), c[k].max(c[(k + 1) % 3]))).copied());
                 split(c, e, &m.v, &mut t);
             }
-            f.resize(t.len(), from[i]);
+            of.resize(t.len(), (i, t.len() - before > 1));
         }
-        (m.t, from) = (t, f);
+        m.t = t;
+        // Only the lines that run over a piece go on with it.
+        on = of
+            .into_par_iter()
+            .enumerate()
+            .map(|(t, (i, new))| {
+                if !new || on[i].is_empty() {
+                    return on[i].clone();
+                }
+                let (v, _, side) = sides(&m, t);
+                let past = |l: &[DVec3; 2]| (0..3).any(|k| l.iter().all(|p| (*p - v[k]).dot(side[k]) < -same));
+                on[i].iter().copied().filter(|l| !past(&lines[*l as usize].0)).collect()
+            })
+            .collect();
     }
     m
 }
@@ -524,15 +566,17 @@ fn spot_on(p: DVec3, [a, b, c]: [DVec3; 3]) -> DVec3 {
 /// Puts the colors of a file on the mesh that was made of it. Triangles are divided where a color
 /// ends inside of them, down to what a printer can show.
 pub fn dressed(raw: &TriMesh, dyes: &Dyes, m: TriMesh) -> (TriMesh, Option<Coat>) {
-    /// Most triangles dividing may lead to.
-    const ENOUGH: usize = 3_000_000;
+    /// Most triangles that dividing along the borders of clearly different colors may lead to, and
+    /// along those of shades that only show when more colors are asked for.
+    const ENOUGH: usize = 1_500_000;
+    const SHADES: usize = 100_000;
     if dyes.of.len() != raw.t.len() || !dyes.any() || m.t.is_empty() {
         return (m, None);
     }
     let tree = Bvh::new(raw);
     let find = Finder::new(raw, &tree);
     let size = m.bounds().size().max_element();
-    let fine = (size / 450.0).max(0.2);
+    let fine = fine(size);
     let from: Vec<u32> = (0..m.t.len()).into_par_iter().map(|t| find.at(m.centroid(t), m.normal(t), 0.0).map_or(NONE, |t| t as u32)).collect();
     let many = |m: &TriMesh, t: usize| {
         let [a, b, c] = m.tri(t);
@@ -566,54 +610,77 @@ pub fn dressed(raw: &TriMesh, dyes: &Dyes, m: TriMesh) -> (TriMesh, Option<Coat>
     let palette = if exact { sum.keys().copied().collect() } else { palette(&sum, MOST) };
     let near: HashMap<Ink, Ink> = if exact { HashMap::new() } else { sum.keys().map(|i| (*i, nearest(&palette, *i))).collect() };
     let settle = |i: Ink| if exact { i } else { near.get(&i).copied().unwrap_or_else(|| nearest(&palette, i)) };
+    // The few that are shown at first. Shades of one color flicker from pixel to pixel in many
+    // pictures, and following all of that would make a huge mesh of a small one.
+    let few = if exact {
+        HashMap::new()
+    } else {
+        let mut list: HashMap<Ink, f64> = HashMap::new();
+        sum.iter().for_each(|(i, w)| *list.entry(settle(*i)).or_default() += w);
+        list.remove(&BARE);
+        let mut list: Vec<(Ink, f64)> = list.into_iter().collect();
+        list.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        merged(list, &[], None)
+    };
     drop(whole);
 
     let (mut m, mut from) = (m, from);
-    // What is known to have one color isn't looked at again.
-    let mut open: Vec<bool> = from.iter().map(|f| *f != NONE && !matches!(dyes.of[*f as usize], Dye::Bare | Dye::One(_))).collect();
-    for _ in 0..24 {
-        if m.t.len() > ENOUGH {
+    let single = |f: u32| f == NONE || matches!(dyes.of[f as usize], Dye::Bare | Dye::One(_));
+    for shades in [false, true] {
+        if shades && exact {
             break;
         }
-        let long: Vec<Option<(u32, u32)>> = (0..m.t.len())
-            .into_par_iter()
-            .map(|t| {
-                if !open[t] {
-                    return None;
-                }
-                let v = m.t[t];
-                let side = |k: usize| m.v[v[k] as usize].distance(m.v[v[(k + 1) % 3] as usize]);
-                let k = (0..3).max_by(|&a, &b| side(a).total_cmp(&side(b)))?;
-                if side(k) <= fine {
-                    return None;
-                }
-                let l = seen(&m, t, from[t], many(&m, t));
-                let first = settle(*l.first()?);
-                let other = l.iter().filter(|i| settle(**i) != first).count();
-                // A few stray pixels aren't worth a corner.
-                (other * 20 > l.len()).then(|| (v[k].min(v[(k + 1) % 3]), v[k].max(v[(k + 1) % 3])))
-            })
-            .collect();
-        long.iter().zip(&mut open).for_each(|(l, o)| *o = l.is_some());
-        let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
-        for e in long.into_iter().flatten() {
-            mids.entry(e).or_insert_with(|| {
-                m.v.push((m.v[e.0 as usize] + m.v[e.1 as usize]) / 2.0);
-                m.v.len() as u32 - 1
-            });
+        let limit = if shades { SHADES } else { ENOUGH };
+        let settle = |i: Ink| if shades { settle(i) } else { few.get(&settle(i)).copied().unwrap_or(settle(i)) };
+        // What is known to have one color isn't looked at again.
+        let mut open: Vec<bool> = from.iter().map(|f| !single(*f)).collect();
+        for _ in 0..24 {
+            let long: Vec<Option<(u32, u32)>> = (0..m.t.len())
+                .into_par_iter()
+                .map(|t| {
+                    if !open[t] {
+                        return None;
+                    }
+                    let v = m.t[t];
+                    let side = |k: usize| m.v[v[k] as usize].distance(m.v[v[(k + 1) % 3] as usize]);
+                    let k = (0..3).max_by(|&a, &b| side(a).total_cmp(&side(b)))?;
+                    if side(k) <= fine {
+                        return None;
+                    }
+                    let l = seen(&m, t, from[t], many(&m, t));
+                    let first = settle(*l.first()?);
+                    let other = l.iter().filter(|i| settle(**i) != first).count();
+                    // A few stray pixels aren't worth a corner, but a large triangle can hide a bite
+                    // out of a border in a small share of itself.
+                    let share = if shades { 0.12 } else { (fine * fine / m.cross(t).length()).min(0.05) };
+                    (other as f64 > share * l.len() as f64).then(|| (v[k].min(v[(k + 1) % 3]), v[k].max(v[(k + 1) % 3])))
+                })
+                .collect();
+            long.iter().zip(&mut open).for_each(|(l, o)| *o = l.is_some());
+            // Every new corner makes about two more triangles.
+            if m.t.len() + long.iter().flatten().count() * 2 > limit {
+                break;
+            }
+            let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
+            for e in long.into_iter().flatten() {
+                mids.entry(e).or_insert_with(|| {
+                    m.v.push((m.v[e.0 as usize] + m.v[e.1 as usize]) / 2.0);
+                    m.v.len() as u32 - 1
+                });
+            }
+            if mids.is_empty() {
+                break;
+            }
+            let (mut t, mut f, mut o) = (Vec::with_capacity(m.t.len() * 2), Vec::with_capacity(m.t.len() * 2), Vec::with_capacity(m.t.len() * 2));
+            for (i, c) in m.t.iter().enumerate() {
+                let e = [0, 1, 2].map(|k| mids.get(&(c[k].min(c[(k + 1) % 3]), c[k].max(c[(k + 1) % 3]))).copied());
+                let before = t.len();
+                split(c, e, &m.v, &mut t);
+                f.resize(t.len(), from[i]);
+                o.resize(t.len(), open[i] || t.len() - before > 1 && !single(from[i]));
+            }
+            (m.t, from, open) = (t, f, o);
         }
-        if mids.is_empty() {
-            break;
-        }
-        let (mut t, mut f, mut o) = (Vec::with_capacity(m.t.len() * 2), Vec::with_capacity(m.t.len() * 2), Vec::with_capacity(m.t.len() * 2));
-        for (i, c) in m.t.iter().enumerate() {
-            let e = [0, 1, 2].map(|k| mids.get(&(c[k].min(c[(k + 1) % 3]), c[k].max(c[(k + 1) % 3]))).copied());
-            let before = t.len();
-            split(c, e, &m.v, &mut t);
-            f.resize(t.len(), from[i]);
-            o.resize(t.len(), open[i] || t.len() - before > 1 && from[i] != NONE && !matches!(dyes.of[from[i] as usize], Dye::Bare | Dye::One(_)));
-        }
-        (m.t, from, open) = (t, f, o);
     }
     let mut was: Vec<Ink> = (0..m.t.len())
         .into_par_iter()
@@ -694,19 +761,16 @@ fn summed<'a>(l: impl Iterator<Item = (&'a TriMesh, &'a [Ink])>, as_what: impl F
     out
 }
 
-/// Brings the colors that came from files down to `most`, over all parts at once. With none, to as
-/// many as really look different, eight at most. Colors chosen by hand stay and count.
-pub fn fewer(parts: &[(&Surface, &Coat)], most: Option<usize>) -> Vec<Coat> {
-    let mut list = summed(parts.iter().map(|(s, c)| (&s.m, &c.was[..])), |i| if is_by_hand(i) { BARE } else { i });
-    let hand = summed(parts.iter().map(|(s, c)| (&s.m, &c.was[..])), |i| if is_by_hand(i) && i & 0x0200_0000 == 0 { i | SOLID } else { BARE });
-    let limit = most.unwrap_or(8).max(1);
+/// What every color of a list becomes, for `fewer`. `hand` are colors that stay and count.
+fn merged(mut list: Vec<(Ink, f64)>, hand: &[(Ink, f64)], most: Option<usize>) -> HashMap<Ink, Ink> {
     // Every color starts by itself; the two that look most alike become one, small ones first.
+    let limit = most.unwrap_or(8).max(1);
     let mut to: HashMap<Ink, Ink> = list.iter().map(|l| (l.0, l.0)).collect();
     loop {
         let mut best: Option<(f64, usize, usize)> = None;
         for a in 0..list.len() {
             for b in 0..a {
-                let far = apart(list[a].0, list[b].0);
+                let far = unlike(list[a].0, list[b].0);
                 let (small, all) = (list[a].1.min(list[b].1), list.iter().map(|l| l.1).sum::<f64>());
                 // A color hardly anything has goes sooner.
                 let cost = far * (0.35 + 0.65 * (small / all.max(1e-9) / 0.02).min(1.0).sqrt());
@@ -727,6 +791,15 @@ pub fn fewer(parts: &[(&Surface, &Coat)], most: Option<usize>) -> Vec<Coat> {
         list.remove(gone);
         to.values_mut().filter(|v| **v == g).for_each(|v| *v = k);
     }
+    to
+}
+
+/// Brings the colors that came from files down to `most`, over all parts at once. With none, to as
+/// many as really look different, eight at most. Colors chosen by hand stay and count.
+pub fn fewer(parts: &[(&Surface, &Coat)], most: Option<usize>) -> Vec<Coat> {
+    let list = summed(parts.iter().map(|(s, c)| (&s.m, &c.was[..])), |i| if is_by_hand(i) { BARE } else { i });
+    let hand = summed(parts.iter().map(|(s, c)| (&s.m, &c.was[..])), |i| if is_by_hand(i) && i & 0x0200_0000 == 0 { i | SOLID } else { BARE });
+    let to = merged(list, &hand, most);
     parts
         .par_iter()
         .map(|(s, c)| {
@@ -738,7 +811,7 @@ pub fn fewer(parts: &[(&Surface, &Coat)], most: Option<usize>) -> Vec<Coat> {
             let mut now: Vec<Ink> = c.was.iter().map(now).collect();
             if to.iter().any(|t| t.0 != t.1) {
                 let size = s.m.bounds().size().max_element();
-                tidy(&s.m, &s.nb, &mut now, 3.0 * (size / 450.0).max(0.2).powi(2), |t| is_by_hand(c.was[t]));
+                tidy(&s.m, &s.nb, &mut now, 3.0 * fine(size).powi(2), |t| is_by_hand(c.was[t]));
             }
             Coat { now, was: c.was.clone() }
         })
@@ -748,6 +821,27 @@ pub fn fewer(parts: &[(&Surface, &Coat)], most: Option<usize>) -> Vec<Coat> {
 /// Gives specks of color to what is around them, as no printer shows them and each costs a change
 /// of filament.
 fn tidy(m: &TriMesh, nb: &[[u32; 3]], c: &mut [Ink], least: f64, keep: impl Fn(usize) -> bool) {
+    // Teeth along a border: a small triangle with most of its outline in another color. Every
+    // change makes the borders shorter, so this comes to an end.
+    for _ in 0..8 {
+        let mut changed = false;
+        for t in 0..c.len() {
+            if (0..3).all(|k| nb[t][k] == NONE || c[nb[t][k] as usize] == c[t]) || keep(t) || m.cross(t).length() / 2.0 > least {
+                continue;
+            }
+            let v = m.tri(t);
+            let side = [0, 1, 2].map(|k| v[k].distance(v[(k + 1) % 3]));
+            let of = |i: Ink| (0..3).filter(|&k| nb[t][k] != NONE && c[nb[t][k] as usize] == i).map(|k| side[k]).sum::<f64>();
+            let to = (0..3).filter(|&k| nb[t][k] != NONE).map(|k| c[nb[t][k] as usize]).find(|&i| i != c[t] && of(i) > side.iter().sum::<f64>() * 0.51);
+            if let Some(to) = to {
+                c[t] = to;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     for _ in 0..3 {
         let mut seen = vec![false; c.len()];
         let mut changed = false;

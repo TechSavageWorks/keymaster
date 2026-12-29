@@ -1236,6 +1236,46 @@ mod tests {
         assert!(again.iter().all(|p| p.mesh().health().closed() && p.mesh().volume() > 0.0));
     }
 
+    /// Every side of a box has a color of its own. Parts cut from it keep them, with keys and all,
+    /// turned or not, and the box put together again looks as it did.
+    #[test]
+    fn colors_stay_on_the_parts() {
+        let (red, blue) = (color::ink([200, 30, 30]), color::ink([30, 60, 200]));
+        let m = box_mesh(DVec3::ZERO, DVec3::new(30.0, 30.0, 80.0));
+        let of = |n: DVec3| if n.x.abs() > 0.9 { blue } else if n.z.abs() > 0.9 { color::BARE } else { red };
+        let mut coat = Coat::all(m.t.len(), (color::BARE, color::BARE));
+        for i in [red, blue] {
+            coat.paint((0..m.t.len()).filter(|&t| of(m.normal(t)) == i), i);
+        }
+        let from = Part { coat: Some(Arc::new(coat)), ..Part::new("box".into(), 0, m) };
+        let area = |p: &Part, i: Ink| color::used([(p.mesh(), p.coat.as_deref().expect("a coat"))]).iter().find(|u| u.0 == i).map_or(0.0, |u| u.1);
+        assert!((area(&from, red) - 4800.0).abs() < 1e-6 && (area(&from, blue) - 4800.0).abs() < 1e-6);
+        let right = |p: &Part, turned: bool| {
+            let (m, c, b) = (p.mesh(), p.coat.as_ref().expect("a coat"), p.bounds);
+            assert_eq!(c.now.len(), m.t.len());
+            assert!(m.health().closed() && m.volume() > 0.0);
+            for t in 0..m.t.len() {
+                let (at, n) = (m.centroid(t), m.normal(t));
+                // The outer sides, not what was cut.
+                let out = [n.x.abs() > 0.99 && (at.x - b.min.x).min(b.max.x - at.x) < 1e-6, n.y.abs() > 0.99 && (at.y - b.min.y).min(b.max.y - at.y) < 1e-6];
+                if out[0] || out[1] {
+                    assert_eq!(c.now[t], if out[0] != turned { blue } else { red }, "at {at}");
+                }
+            }
+        };
+        let spec = Spec::Plane { o: DVec3::new(0.0, 0.0, 40.0), n: DVec3::Z, only: vec![] };
+        let plan = plan(&from.surf, &spec, &Settings::default()).unwrap();
+        let parts = finish(&from, &plan, &Beside::default()).0;
+        assert_eq!(parts.len(), 2);
+        parts.iter().for_each(|p| right(p, false));
+        let turn = DAffine3::from_rotation_z(std::f64::consts::FRAC_PI_2);
+        let Done::Replaced { parts: turned, .. } = transform(&parts[0], turn) else { panic!() };
+        right(&turned[0], true);
+        let Done::Combined { part, .. } = combine(parts, &Beside::default()) else { panic!() };
+        right(&part, false);
+        assert!((area(&part, red) - 4800.0).abs() < 1.0 && (area(&part, blue) - 4800.0).abs() < 1.0);
+    }
+
     /// A joint found by a click cuts straight through the stub of an arm. The arm comes off at the
     /// wall it stands on instead, and sinks into a pocket there.
     #[test]

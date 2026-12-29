@@ -987,12 +987,18 @@ impl App {
         let wide = width > 760.0 + more;
         let b = place(ui, 0.0);
         ui.scope_builder(b, |ui| {
-            ui.label("Together");
-            ui.spacing_mut().slider_width = (ui.available_width() - if wide { 604.0 + more } else { 312.0 + more * 0.42 }).max(40.0);
+            // One more button leaves no room for these words in a narrow window.
+            let words = wide || !colored;
+            if words {
+                ui.label("Together");
+            }
+            ui.spacing_mut().slider_width = (ui.available_width() - if wide { 604.0 + more } else if words { 312.0 } else { 325.0 }).max(40.0);
             let s = ui.add(Slider::new(&mut self.spread, 0.0..=1.0).show_value(false));
             self.peek |= s.changed();
             s.on_hover_text("Moves the pieces apart. The parts themselves don't change.");
-            ui.label("Apart");
+            if words {
+                ui.label("Apart");
+            }
             ui.separator();
             let name = |i: &str, l: &str| if wide { format!("{i}  {l}") } else { i.to_string() };
             if theme::toggle(ui, &name(icon::CUBE_TRANSPARENT, "See through"), "See through", self.see_through, "Shows the keys inside the parts  (X)").clicked() {
@@ -1163,6 +1169,7 @@ impl App {
                         ("Ctrl+Z, Ctrl+Y", "Undo, redo"),
                         ("Ctrl+O, Ctrl+S", "Open, export"),
                         ("1 to 6, and 7", "Choose a cutting tool, or edit a joint"),
+                        ("8", "Color the model for filament"),
                         ("Enter", "Cut"),
                         ("Esc", "Clear what is set up"),
                         ("[ and ]", "Smaller or bigger part, area or brush"),

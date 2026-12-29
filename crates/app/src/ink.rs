@@ -297,7 +297,7 @@ impl App {
         self.brush_settings(ui);
         ui.horizontal(|ui| {
             let w = if self.has_kept() { (ui.available_width() - 8.0) / 2.0 } else { ui.available_width() };
-            let (whole, sel) = if now { ("Take all off", "Clear the selection") } else { ("Color the whole part", "Color the selection") };
+            let (whole, sel) = if now { ("Take off everywhere", "Take off selection") } else { ("Color whole part", "Color selection") };
             if ui.add(Button::new(whole).min_size(vec2(w, 30.0))).clicked() {
                 self.color_whole();
             }
@@ -335,18 +335,19 @@ impl App {
                     if ui.add_enabled(on, Button::new(format!("{}  Cut off", icon::SCISSORS))).on_hover_text("Selects everything of this color on the part, ready to be cut off").clicked() {
                         self.cut_off_ink(*i);
                     }
-                    let mut to = self.inks.changing.filter(|c| c.0 == *i).map_or(rgb(*i), |c| c.1);
-                    ui.spacing_mut().interact_size = vec2(30.0, 28.0);
-                    let r = ui.color_edit_button_srgb(&mut to).on_hover_text("Change this color everywhere");
-                    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Change this color everywhere"));
-                    if to != rgb(*i) {
-                        self.inks.changing = Some((*i, to));
-                    }
+                    let change = ui.button("Change").on_hover_text("Another color wherever this one is, on every part");
+                    Popup::from_toggle_button_response(&change).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                        let mut to = self.inks.changing.filter(|c| c.0 == *i).map_or(shown(*i), |c| Color32::from_rgb(c.1[0], c.1[1], c.1[2]));
+                        ui.spacing_mut().slider_width = 210.0;
+                        if color_picker::color_picker_color32(ui, &mut to, color_picker::Alpha::Opaque) {
+                            self.inks.changing = Some((*i, [to.r(), to.g(), to.b()]));
+                        }
+                    });
                 });
             });
         }
-        // Once the picker is closed, so that dragging in it is one change.
-        if let Some((from, to)) = self.inks.changing.filter(|_| !Popup::is_any_open(ui.ctx()) && !ui.input(|i| i.pointer.any_down())) {
+        // Once the button is let go, so that dragging in the picker is one change.
+        if let Some((from, to)) = self.inks.changing.filter(|_| !ui.input(|i| i.pointer.any_down())) {
             self.inks.changing = None;
             self.swap_ink(from, color::ink(to));
         }
