@@ -128,7 +128,8 @@ fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     // A soft darkening toward the silhouette makes folds readable.
     let rim = 1.0 - max(dot(n, v), 0.0);
     lit *= 1.0 - 0.28 * rim * rim * rim;
-    lit = mix(lit, frame.aim.rgb, item.look.x);
+    // Below zero it shows its own color instead, however little light it gets.
+    lit = mix(lit, select(frame.aim.rgb, c, item.look.x < 0.0), abs(item.look.x));
     return mix(lit, lit * 0.12, wire(i));
 }
 

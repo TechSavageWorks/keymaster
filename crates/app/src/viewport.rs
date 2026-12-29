@@ -201,6 +201,7 @@ impl App {
                 g.coat = p.coat.clone();
             }
         }
+        self.show_flat_colors();
         let inside = self.see_through || self.section.is_some();
         if inside {
             for k in self.parts.iter().filter(|p| p.visible).flat_map(|p| &p.keys) {
@@ -223,9 +224,11 @@ impl App {
         // Paler while something is selected, which has to stand out from them.
         let strength = match self.colors {
             false => 0.0,
-            true if self.tool != Tool::Color && (self.paint_shown() && self.paint.as_ref().is_some_and(|p| p.any()) || tint.is_some()) => 0.35,
+            true if self.tool == Tool::Flatten || self.tool != Tool::Color && (self.paint_shown() && self.paint.as_ref().is_some_and(|p| p.any()) || tint.is_some()) => 0.35,
             true => 1.0,
         };
+        let drawn = self.flat_drawn();
+        let flat = self.flat.meshes(drawn);
         for p in self.parts.iter().filter(|p| p.visible) {
             for g in p.keys.iter().filter(|_| inside).filter_map(|k| self.gpu.get(&(Arc::as_ptr(k) as usize))) {
                 items.push(Item { mesh: g, offset: self.part_offset(p), color: accent, paint: accent, glow: 0.0, kind: ItemKind::Inner, until: None, act: Act::Still, tint: 0.0 });
@@ -235,17 +238,19 @@ impl App {
                 continue;
             }
             let Some(g) = self.gpu.get(&(Arc::as_ptr(&p.surf) as usize)) else { continue };
+            let below = self.flat_until(p.id);
             items.push(Item {
-                mesh: g,
+                mesh: flat.0.filter(|_| below.is_some()).unwrap_or(g),
                 offset: self.part_offset(p),
                 color: rgba(PARTS[p.color % PARTS.len()]),
                 // With the Part tool that is what the pointer is over, unless paint came along.
-                paint: if self.tool.painting() || self.paint_shown() || self.natural.hover.is_none() { paint } else { accent },
+                paint: if below.is_some() { rgba(pal.bad) } else if self.tool.painting() || self.paint_shown() || self.natural.hover.is_none() { paint } else { accent },
                 act: if matches!(self.drag, Drag::Frame { .. }) && self.selected == Some(p.id) { Act::Framed } else { Act::Still },
                 glow: if on && !self.also.is_empty() { 0.3 } else if on && quiet { 0.10 } else { 0.0 },
                 kind: ItemKind::Part,
                 tint: strength,
                 until: match tint {
+                    _ if below.is_some() => below,
                     Some((o, n)) if self.selected == Some(p.id) && !self.paint_shown() => Some((n, n.dot(o + self.part_offset(p)))),
                     // Paint from another tool would look like a part being pointed at.
                     _ if self.tool == Tool::Part && !self.paint_shown() && (self.natural.hover.is_none() || self.selected != Some(p.id)) => Some((DVec3::ZERO, 1.0)),
@@ -260,6 +265,10 @@ impl App {
             }
         }
         let home = self.current().map_or(DVec3::ZERO, |p| self.part_offset(p));
+        if let Some(g) = flat.1 {
+            items.push(Item { mesh: g, offset: home, color: rgba(pal.good), paint: accent, glow: -0.7, kind: ItemKind::Key, until: None, act: Act::Faces, tint: 0.0 });
+        }
+        seams.extend(self.flat_rim(pal.good));
         // The part under the pointer, over the pieces and over what is picked already.
         if let Some(g) = self.natural.over.as_ref().filter(|_| (split || self.paint_shown()) && !self.pulled() && !self.pointed_is_taken()) {
             items.push(Item { mesh: g, offset: home, color: accent, paint: accent, glow: 0.0, kind: ItemKind::Key, until: tint.map(|(o, n)| (n, n.dot(o + home))), act: Act::Over, tint: 0.0 });
@@ -333,7 +342,8 @@ impl App {
         }
 
         let all = bounds(self.parts.iter().filter(|p| p.visible));
-        self.floor(&all, pal, &mut lines);
+        let bed = self.flat_floor().map_or(all, |z| Aabb { min: all.min.with_z(z), ..all });
+        self.floor(&bed, pal, &mut lines);
         if let (Some(b), Some(p)) = (self.current().map(|p| p.bounds), self.current()) {
             if self.tool == Tool::Printer {
                 for (o, n) in self.grid_planes() {
@@ -467,6 +477,7 @@ impl App {
             }
         }
         self.explain(paint, rect, pal);
+        self.flat_legend(paint, rect, pal);
         for (i, p) in self.key_dots(rect).into_iter().enumerate() {
             let hot = self.drag == Drag::Key(i) || self.hover.is_some_and(|h| h.distance(p) < 10.0);
             paint.circle(p, if hot { 7.0 } else { 5.0 }, pal.text, Stroke::new(2.0, pal.bg));

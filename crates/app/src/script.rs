@@ -54,7 +54,7 @@ pub fn step(a: &mut App) {
     }
     s.frames += 1;
     // Let work finish and the picture settle between steps.
-    let settled = a.busy.is_none() && !a.finding_parts() && !a.finding_thin() && !a.reading_folds() && !a.checking() && !a.joint_pending() && !a.finding_joints() && !a.paint.as_ref().is_some_and(|p| p.looking) && s.shot.is_none() && s.frames > 8;
+    let settled = a.busy.is_none() && !a.finding_parts() && !a.finding_thin() && !a.reading_folds() && !a.checking() && !a.joint_pending() && !a.finding_joints() && !a.flat_pending() && !a.paint.as_ref().is_some_and(|p| p.looking) && s.shot.is_none() && s.frames > 8;
     if settled {
         s.frames = 0;
         if let Some(l) = s.steps.pop_front() {
@@ -82,6 +82,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             "printer" => Tool::Printer,
             "joint" => Tool::Joint,
             "color" => Tool::Color,
+            "flatten" => Tool::Flatten,
             _ => Tool::Plane,
         }),
         // Rays: from a point, along a direction, in model space.
@@ -332,6 +333,19 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             a.prefs.nozzle = n(1);
             a.prefs.wall = a.prefs.material().wall;
             a.refresh_keys();
+        }
+        // How much to take off the bottom, mm.
+        "flatten-by" => a.set_flat(n(1)),
+        "flatten-words" => {
+            let (t, ..) = a.flat_words(crate::theme::palette(a.dark));
+            s.note(&format!("  {:.2} mm: {t}", a.flat.by));
+        }
+        "flatten" => {
+            if a.can_flatten() {
+                a.flatten()
+            } else {
+                s.note("  Err(cannot flatten)");
+            }
         }
         "thin" => a.thin.on = n(1) > 0.0,
         "thin-next" => a.show_thin(),

@@ -5,6 +5,7 @@ use crate::several;
 use keymaster_core::chips;
 use keymaster_core::color::{self, Coat, Ink};
 use keymaster_core::cut::{self, Pieces};
+use keymaster_core::flatten::{trimmed, Flat};
 use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::inlay::inlay;
 use keymaster_core::joints::{self, Joint, Kind, Settings};
@@ -883,6 +884,8 @@ pub enum Done {
     Opened(Result<Box<crate::joint::Open>, String>),
     /// Both parts after a change to it.
     Shaped(crate::joint::Ticket, Result<Box<crate::joint::Pair>, String>),
+    /// A part with its bottom trimmed: from which surface, what was asked for, and the outcome.
+    Flat(Arc<Surface>, (usize, f64, f64), Result<Box<Flat>, String>),
     /// Slivers to close in the paint as it was at this count of changes, then spots that look missed.
     Missed { on: Arc<Surface>, changes: u64, close: Vec<usize>, missed: Vec<usize>, spots: usize },
 }
@@ -1071,6 +1074,32 @@ pub fn separate(p: &Part, beside: &Beside) -> Done {
     parts.iter_mut().zip(by).for_each(|(q, by)| q.spread = by);
     share_keys(&p.keys, &mut parts);
     Done::Replaced { id: p.id, parts, warnings: vec![], what: "Loose pieces separated.", was_cut: true }
+}
+
+/// The part with its bottom trimmed. What its joints have below the new floor goes too.
+pub fn flattened(p: &Part, f: &Flat) -> Done {
+    let low = |m: &TriMesh| m.v.iter().any(|v| v.z < f.floor);
+    let some = |l: &[TriMesh]| l.iter().filter_map(|k| trimmed(k, f.floor)).collect::<Vec<_>>();
+    let mut q = Part::of(&[p], p.name.clone(), p.color, f.mesh.clone());
+    q.spread = p.spread;
+    q.surf.came_from(&p.surf);
+    q.places = p.places.clone();
+    q.keys = p.keys.iter().filter_map(|k| if low(k) { trimmed(k, f.floor).map(Arc::new) } else { Some(k.clone()) }).collect();
+    let cut = |s: &Seam| [&s.bridge].into_iter().chain(&s.keys).chain(&s.mends).chain(&s.sheet).any(low);
+    q.seams = p
+        .seams
+        .iter()
+        .filter_map(|s| {
+            if !cut(s) {
+                return Some(s.clone());
+            }
+            let sheet = s.sheet.as_ref().and_then(|s| trimmed(s, f.floor));
+            Some(Arc::new(Seam { bridge: trimmed(&s.bridge, f.floor)?, keys: some(&s.keys), mends: some(&s.mends), sheet }))
+        })
+        .collect();
+    // A joint that lost something can't be built again from what it was.
+    q.links = p.links.iter().filter(|l| !cut(&l.seam) && !low(&l.contact.face.skin) && !l.keys.iter().any(|k| low(k))).cloned().collect();
+    Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "The bottom is flat now.", was_cut: false }
 }
 
 pub fn transform(p: &Part, m: DAffine3) -> Done {
@@ -1430,6 +1459,40 @@ mod tests {
             let real = (0..off.t.len()).map(|t| area(off, t)).sum::<f64>() - face;
             assert!((shown - real).abs() < real * 0.005, "smooth {smooth}: {shown:.1} mm2 shown, {real:.1} come off");
         }
+    }
+
+    /// Trimming the bottom leaves joints above it alone, and what it runs through still closes.
+    #[test]
+    fn a_flattened_part_keeps_its_joints() {
+        let mut m = box_mesh(DVec3::new(-20.0, -15.0, 0.0), DVec3::new(20.0, 15.0, 60.0));
+        m.v.iter_mut().filter(|v| v.z < 1.0 && v.x > 0.0).for_each(|v| v.z = 1.5);
+        let whole = Part::new("Block".into(), 0, m);
+        let k = Settings::default();
+        let cut = |p: &Part, o: DVec3, n: DVec3| finish(p, &plan(&p.surf, &Spec::Plane { o, n, only: vec![] }, &k).unwrap(), &Beside::default()).0;
+        let trim = |p: &Part, by: f64| {
+            let f = keymaster_core::flatten::flatten(&p.surf, by, 0.4).unwrap();
+            let Done::Replaced { mut parts, .. } = flattened(p, &f) else { panic!() };
+            let q = parts.pop().unwrap();
+            assert!(q.mesh().health().closed() && q.mesh().volume() > 0.0);
+            assert!((q.bounds.min.z - p.bounds.min.z - by).abs() < 0.01);
+            q
+        };
+        // A joint high above the floor.
+        let mut parts = cut(&whole, DVec3::Z * 40.0, DVec3::Z);
+        let i = parts.iter().position(|p| p.bounds.min.z < 1.0).unwrap();
+        let low = trim(&parts[i], 2.0);
+        assert_eq!((low.links.len(), low.seams.len(), low.keys.len()), (1, 1, parts[i].keys.len()));
+        assert!(Arc::ptr_eq(&low.links[0], &parts[i].links[0]) && low.name == parts[i].name);
+        parts[i] = low;
+        let Done::Combined { part, .. } = combine(parts, &Beside::default()) else { panic!("not combined") };
+        assert!(part.mesh().health().closed() && part.surf.shells().count == 1);
+        assert!((part.mesh().volume() - 1200.0 * (60.0 - 2.001)).abs() < 1.0, "{}", part.mesh().volume());
+        // One the floor runs through, on both parts.
+        let parts: Vec<Part> = cut(&whole, DVec3::ZERO, DVec3::X).iter().map(|p| trim(p, 3.0 - p.bounds.min.z)).collect();
+        assert!(parts.len() == 2 && parts.iter().all(|p| p.links.is_empty() && p.seams.len() == 1));
+        let Done::Combined { part, .. } = combine(parts, &Beside::default()) else { panic!("not combined") };
+        assert!(part.mesh().health().closed() && part.surf.shells().count == 1);
+        assert!((part.mesh().volume() - 1200.0 * (60.0 - 3.001)).abs() < 1.0, "{}", part.mesh().volume());
     }
 
     #[test]

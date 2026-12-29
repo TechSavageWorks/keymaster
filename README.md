@@ -56,6 +56,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Paint a surface, get a solid part:** when only the front of something is painted, Keymaster lets the part into the model, so it is thick enough to print, lifts straight out and gets a key where there is room. Small spots you missed come along. **Take the whole part instead** shows on the model what it would take.
 - **Put parts back together:** choose the parts that belong together and press **Combine into one**. The cut and its keys close again.
 - **Change a joint after the cut:** press **Edit a joint**, and both cut faces open side by side like a book. Raise, carve, smooth or flatten either one with a brush, and the other part follows at once with the gap kept. Drag, turn, resize, add or remove keys the same way. The brush stops where a wall would get too thin to print. **Move the whole cut** takes the cut back so you can place it anew.
+- **Flatten the bottom:** one slider trims the underside so a part lies flat on the print bed. What comes off shows in red, every spot that will touch the bed in green, and the app says whether the part stands by itself. It warns before a trim cuts into a key, opens a hollow or leaves a layer too thin to print.
 - **Wireframe:** see the triangles over the model, together with any tool.
 - **See it first:** the parts, seams and keys show before you cut, an arrow shows which way a painted part slides off, red rings show where it would get stuck, and a legend says what the colors mean. **Together / Apart** moves the parts away from each other. The model stays where it is while you cut, and what comes off stands clear of it. Nothing is cut until you press **Cut**.
 - **See through:** turns the parts to glass so the keys inside them show, before and after the cut.
@@ -145,6 +146,13 @@ For filament printers that change colors.
 </details>
 
 <details>
+<summary>Flattening the bottom, seen from below</summary>
+
+<img src="docs/images/flatten.png" alt="The sample dragon from below. Its rock and tail are trimmed flat, with the two spots that touch the print bed in green, beside a slider for how much comes off">
+
+</details>
+
+<details>
 <summary>Cut to fit a small printer</summary>
 
 <img src="docs/images/printer-light.png" alt="The sample dragon cut into 9 keyed parts that fit a 100 mm printer">
@@ -197,6 +205,7 @@ For filament printers that change colors.
 - **Combine parts:** hold Ctrl and click the other parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
 - **Move a seam:** after picking a part that is cut along its folds, or painting one, drag **Move seam**. To the right the part grows, to the left it shrinks.
 - **Shape a finished joint:** press **Edit a joint** and click its number. With **Shape the cut**, brush on either face; hold Shift to switch between **Raise** and **Carve**, and use **Restore brush** or **Restore all** to go back. With **Move the keys**, drag a key, turn or widen it by its handles, click an empty spot to add one, and right-click one to remove it. Every change is in both parts right away, so just press **Done**. The outer edge of the cut stays where it is; **Move the whole cut** is for that.
+- **Make a part lie flat on the print bed:** choose the part, press **Flatten bottom** and move **Take off** until enough is green, then press **Flatten**. **From below** shows what touches the bed, **From the side** what comes off. Another side should be at the bottom? Turn the part first with **Turn 90°**.
 - **Sink parts into a pocket:** leave **Sink into a pocket** ticked under **Keys**, and set how deep beside it. The usual depth is 1.2 mm, less on small parts. A cut through the middle of a limb has nothing around it to sink into and stays plain. Untick it for plain faces everywhere.
 - **Cut off something that wraps around:** leave **Slides on and off** ticked under **Cut face**. The part stays in one piece and an arrow shows the way off. The line above **Cut** says when a small bit stays on the model for that, and when the part would still get stuck. **Cut it in two pieces instead** looks for a split into two that slide on one after the other. Untick it to cut one piece whatever happens.
 - **Select something Part doesn't offer:** choose **Paint**, then **Fill**, and point at it. Raise or lower **Area size** until the right area shows, then click. What is striped gets painted. Drag to add more, and hold Shift to take some away.
@@ -213,11 +222,11 @@ For filament printers that change colors.
 | F | Show everything |
 | X, W, C, T | See through, Wireframe, Section, Thin spots |
 | 1 to 6 | Choose a cutting tool |
-| 7 | Edit a joint |
-| 8 | Color the model |
-| Enter | Cut |
+| 7, 8 | Edit a joint, flatten the bottom |
+| 9 | Color the model |
+| Enter | Cut, or flatten |
 | Ctrl+click, Ctrl+J | Choose more parts, combine them |
-| [ and ] | Smaller or bigger part, area for Fill, or brush |
+| [ and ] | Smaller or bigger part, area for Fill, or brush; less or more off the bottom |
 | Ctrl+click or Shift+click with Part | Add a part, or take it out |
 | E, or hold Shift, while painting or coloring | Erase, or take color off |
 | Ctrl+click while coloring | Pick up a color from the model |
