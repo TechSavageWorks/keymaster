@@ -164,7 +164,7 @@ fn trim(p: &mut Pieces, gave: usize, was: &TriMesh) {
         let most = spots.first().map_or(0.0, area);
         for (i, skin) in spots.into_iter().filter(|s| area(s) > most * SLIVER).enumerate() {
             let Some(outline) = outline(&skin, &f.frame) else { continue };
-            out.push(CutFace { frame: f.frame, outline, skin, a: f.a, b: f.b, flat: f.flat, keys: f.keys, fill: f.fill.clone().filter(|_| i == 0), relief: None });
+            out.push(CutFace { frame: f.frame, outline, skin, a: f.a, b: f.b, flat: f.flat, keys: f.keys, fill: f.fill.clone().filter(|_| i == 0), relief: None, sunk: None });
         }
     }
     p.faces = out;
@@ -251,5 +251,5 @@ pub(crate) fn face(skin: TriMesh, way: DVec3, a: usize, b: usize) -> Option<CutF
     let c = outer.iter().map(|&k| skin.v[k as usize]).sum::<DVec3>() / outer.len() as f64;
     let frame = Frame::new(c, n);
     let outline = outline(&skin, &frame)?;
-    Some(CutFace { frame, outline, skin, a, b, flat: false, keys, fill: None, relief: None })
+    Some(CutFace { frame, outline, skin, a, b, flat: false, keys, fill: None, relief: None, sunk: None })
 }

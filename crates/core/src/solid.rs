@@ -284,17 +284,21 @@ pub fn unite(m: &TriMesh) -> Result<TriMesh, String> {
 /// someone made.
 const POCKET: f64 = 0.03;
 
+/// A sealed hollow thinner than this on average, in mm, is a leftover of closing a cut again.
+const FILM: f64 = 0.08;
+
 /// Fills the small sealed pockets that melting shells together leaves where they don't quite
 /// meet, since resin can't get out of those, and drops flaps with no thickness. `was` is the
 /// solid before: hollows it already had belong to the model.
 pub fn without_pockets(m: TriMesh, was: &TriMesh) -> TriMesh {
     let shells = |m: &TriMesh| {
         let (label, n) = m.shells(&m.neighbors());
-        let mut all = vec![(0.0, Aabb::EMPTY); n];
+        let mut all = vec![(0.0, Aabb::EMPTY, 0.0); n];
         for (t, &l) in m.t.iter().zip(&label) {
             let [a, b, c] = t.map(|k| m.v[k as usize]);
             let s = &mut all[l as usize];
             s.0 += a.dot(b.cross(c)) / 6.0;
+            s.2 += (b - a).cross(c - a).length() / 2.0;
             [a, b, c].into_iter().for_each(|p| s.1.add(p));
         }
         (label, all)
@@ -308,7 +312,10 @@ pub fn without_pockets(m: TriMesh, was: &TriMesh) -> TriMesh {
     let hollows: Vec<Aabb> = shells(was).1.into_iter().filter(|s| s.0 < -least).map(|s| s.1).collect();
     let drop: Vec<bool> = now
         .iter()
-        .map(|(v, b)| v.abs() < least || *v < 0.0 && -v < total * POCKET && !hollows.iter().any(|h| h.overlaps(b)))
+        .map(|(v, b, area)| {
+            let film = -v * 2.0 < area * FILM;
+            v.abs() < least || *v < 0.0 && -v < total * POCKET && (film || !hollows.iter().any(|h| h.overlaps(b)))
+        })
         .collect();
     if !drop.contains(&true) {
         return m;

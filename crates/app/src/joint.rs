@@ -12,9 +12,11 @@ use egui_phosphor::regular as icon;
 use keymaster_core::cap;
 use keymaster_core::cut::CutFace;
 use keymaster_core::glam::{DVec2, DVec3};
+use keymaster_core::grips::{Hold, Line as Rim};
 use keymaster_core::joints::{self, Joint, Kind, Settings};
 use keymaster_core::laid::{Look, Shown};
 use keymaster_core::mesh::TriMesh;
+use keymaster_core::pocket::Limits;
 use keymaster_core::select::Surface;
 use keymaster_core::shape::{Bench, Brush};
 use keymaster_core::solid::Seam;
@@ -44,6 +46,42 @@ pub struct Made {
     joints: Vec<Joint>,
     settings: Settings,
     shown: [Arc<Shown>; 2],
+    bench: Arc<Bench>,
+    /// Without the keys, for while they are moved.
+    bare: [Arc<Shown>; 2],
+}
+
+/// A point of an outline to drag.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Grip {
+    Key(usize, Hold),
+    /// Of the wall of a pocket, or of what stands in it.
+    Wall(usize, Hold),
+}
+
+impl Grip {
+    /// The same one while it is dragged: what was between two points is one itself by then.
+    fn now(self) -> Grip {
+        let is = |h: Hold| if let Hold::After(k) = h { Hold::Point(k + 1) } else { h };
+        match self {
+            Grip::Key(i, h) => Grip::Key(i, is(h)),
+            Grip::Wall(i, h) => Grip::Wall(i, is(h)),
+        }
+    }
+}
+
+/// What a point belonged to when it was taken, so that a drag is always one step from there.
+struct Held {
+    from: DVec2,
+    joint: Option<Joint>,
+    walls: Vec<Rim>,
+}
+
+/// A point on the screen.
+struct Dot {
+    grip: Grip,
+    side: usize,
+    at: Pos2,
 }
 
 pub struct Pair {
@@ -91,11 +129,15 @@ pub struct Open {
     wished: Vec<Joint>,
     /// From the pointer to the middle of the key it moves.
     grab: DVec2,
+    held: Option<Held>,
+    /// The walls of the pocket, and where they may go.
+    walls: Vec<Rim>,
+    limits: Option<Arc<Limits>>,
+    /// Seams of other joints between these two parts.
+    others: Vec<Arc<Seam>>,
     /// The cut face as it is now, for placing keys on it.
     face: CutFace,
     room: joints::Measured,
-    /// Without the keys, for while they are moved.
-    bare: [Arc<Shown>; 2],
     /// Every state the parts were in, for going back. The last entry isn't always the current one.
     made: Vec<Arc<Made>>,
     now: Arc<Made>,
@@ -140,6 +182,7 @@ pub struct Joinery {
     epoch: u64,
 }
 
+const MOVING: &str = "Moving the wall in both parts";
 const NOTHING_HERE: &str = "The keys here were made too close to something else.";
 
 /// The joints between parts that can be opened.
@@ -187,22 +230,29 @@ fn longest(joints: &[Joint]) -> f64 {
     joints.iter().map(|j| j.length).fold(0.0, f64::max)
 }
 
+fn plain(l: &[Arc<Seam>]) -> Vec<&Seam> {
+    l.iter().map(|s| s.as_ref()).collect()
+}
+
+fn walls(f: &CutFace) -> Vec<Rim> {
+    f.sunk.as_ref().map_or(vec![], |s| s.walls.clone())
+}
+
 fn open(a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<Box<Open>, String> {
     let c = &link.contact;
-    let mut others: Vec<&Arc<Seam>> = Vec::new();
+    let mut others: Vec<Arc<Seam>> = Vec::new();
     for s in a.seams.iter().chain(&b.seams) {
         if !Arc::ptr_eq(s, &link.seam) && !others.iter().any(|o| Arc::ptr_eq(s, o)) {
-            others.push(s);
+            others.push(s.clone());
         }
     }
-    let others: Vec<&Seam> = others.into_iter().map(|s| s.as_ref()).collect();
-    let bench = Arc::new(Bench::open(a.mesh(), b.mesh(), c, &link.seam, &others)?);
+    let bench = Arc::new(Bench::open(a.mesh(), b.mesh(), c, &link.seam, &plain(&others))?);
     let look = Look::new(&c.face, longest(&c.joints), right);
     let t = bench.start.t.clone();
     let view = |m: &TriMesh, i: usize| Arc::new(Shown::new(m, i, &bench, &t, c.settings.gap, &look));
     let bare = [0, 1].map(|i| view(bench.bare(i), i));
     let shown = [view(a.mesh(), 0), view(b.mesh(), 1)];
-    let now = Arc::new(Made { surfs: [a.surf.clone(), b.surf.clone()], t: t.clone(), joints: c.joints.clone(), settings: c.settings.clone(), shown });
+    let now = Arc::new(Made { surfs: [a.surf.clone(), b.surf.clone()], t: t.clone(), joints: c.joints.clone(), settings: c.settings.clone(), shown, bench: bench.clone(), bare });
     Ok(Box::new(Open {
         parts: [a.id, b.id],
         id: c.id,
@@ -213,8 +263,11 @@ fn open(a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<B
         settings: c.settings.clone(),
         wished: c.joints.clone(),
         grab: DVec2::ZERO,
+        held: None,
+        walls: walls(&c.face),
+        limits: bench.limits().map(Arc::new),
+        others,
         room: Default::default(),
-        bare,
         made: vec![now.clone()],
         now,
         epoch,
@@ -229,9 +282,30 @@ fn open(a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<B
     }))
 }
 
+/// A change to a joint, to be worked out.
+struct Change {
+    bench: Arc<Bench>,
+    bare: [Arc<Shown>; 2],
+    look: Look,
+    t: Vec<f64>,
+    joints: Vec<Joint>,
+    settings: Settings,
+    walls: Vec<Rim>,
+    others: Vec<Arc<Seam>>,
+}
+
 /// Both parts with a new shape and keys, from the ones that are there now.
-fn build(bench: &Bench, look: &Look, t: &[f64], joints: &[Joint], s: &Settings, old: &Link, [a, b]: [&Part; 2]) -> Result<Box<Pair>, String> {
-    let made = bench.build(t, joints, s)?;
+fn build(mut c: Change, old: &Link, [a, b]: [&Part; 2]) -> Result<Box<Pair>, String> {
+    if c.walls != walls(&c.bench.contact.face) {
+        let (next, t) = c.bench.walled(&c.walls, &c.t, &plain(&c.others))?;
+        let face = next.face(&next.settled(&t));
+        c.joints = joints::fitted(&next.whole, &next.tree, std::slice::from_ref(&face), &c.joints, &c.settings);
+        c.bare = [0, 1].map(|i| Arc::new(Shown::new(next.bare(i), i, &next, &next.start.t, c.settings.gap, &c.look)));
+        (c.bench, c.t) = (Arc::new(next), t);
+    }
+    let Change { bench, bare, look, t, joints, settings, .. } = c;
+    let (look, s) = (&look, &settings);
+    let made = bench.build(&t, &joints, s)?;
     let seam = Arc::new(made.seam);
     let keys: Vec<Arc<TriMesh>> = made.keys.into_iter().map(Arc::new).collect();
     let link = Arc::new(Link { contact: made.contact, seam: seam.clone(), keys: keys.clone(), rings: old.rings.clone() });
@@ -255,13 +329,13 @@ fn build(bench: &Bench, look: &Look, t: &[f64], joints: &[Joint], s: &Settings, 
         p
     });
     let t = c.face.relief.as_ref().map_or_else(|| vec![0.0; t.len()], |r| r.t.clone());
-    let shown = [0, 1].map(|i| Arc::new(Shown::new(parts[i].mesh(), i, bench, &t, s.gap, look)));
-    let made_now = Made { surfs: [parts[0].surf.clone(), parts[1].surf.clone()], t, joints: c.joints.clone(), settings: s.clone(), shown };
+    let shown = [0, 1].map(|i| Arc::new(Shown::new(parts[i].mesh(), i, &bench, &t, s.gap, look)));
+    let made_now = Made { surfs: [parts[0].surf.clone(), parts[1].surf.clone()], t, joints: c.joints.clone(), settings: s.clone(), shown, bench, bare };
     Ok(Box::new(Pair { parts, pins: made.pins, link, made: made_now }))
 }
 
 /// Changes every joint of finished parts as a person might: strokes that raise, carve and smooth,
-/// then a key that is moved, turned and widened. Twice, with the joint closed in between. For
+/// then a key that is moved, turned and reshaped, then the walls of the pocket. Twice, with the joint closed in between. For
 /// `--review` and tests. Says what couldn't be done.
 pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
     let mut said = Vec::new();
@@ -317,8 +391,33 @@ pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
                 o.wished = o.joints.clone();
                 o.reshape();
             }
+            // Two points of a key, then two of the walls of the pocket.
+            let mut pulled = (0, 0);
+            for i in 0..4 {
+                let k = (dice() * 97.0) as usize;
+                let way = DVec2::from_angle(dice() * 6.3) * size * (0.03 + 0.12 * dice());
+                let g = if i < 2 {
+                    let Some(l) = o.joints.first().filter(|j| j.problem.is_none()).and_then(|j| j.line(&o.settings)) else { continue };
+                    let h = l.holds();
+                    Grip::Key(0, h[k % h.len()].0)
+                } else {
+                    if o.limits.is_none() || o.walls.is_empty() {
+                        continue;
+                    }
+                    let w = k % o.walls.len();
+                    let h = o.walls[w].holds();
+                    Grip::Wall(w, h[k % h.len()].0)
+                };
+                let was = (o.joints.clone(), o.walls.clone());
+                o.hold(g, DVec2::ZERO);
+                o.pull(g, way);
+                o.held = None;
+                pulled.0 += (was.0 != o.joints) as usize;
+                pulled.1 += (was.1 != o.walls) as usize;
+            }
+            said.push(format!("pulled {} on the key, {} on the walls{}", pulled.0, pulled.1, if o.limits.is_none() { ", no walls" } else { "" }));
             let t = std::time::Instant::now();
-            match build(&o.bench, &o.look, &o.t, &o.joints, &o.settings, &s.link, [&a, &b]) {
+            match build(o.change(), &s.link, [&a, &b]) {
                 Err(e) => said.push(format!("NOT BUILT {e}")),
                 Ok(p) => {
                     let high = p.made.t.iter().fold((0.0f64, 0.0f64), |r, t| (r.0.min(*t), r.1.max(*t)));
@@ -333,6 +432,23 @@ pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
     (parts, said)
 }
 
+/// The largest share of a step that works, up to all of it.
+fn furthest<T>(at: impl Fn(f64) -> Option<T>) -> Option<T> {
+    let all = at(1.0);
+    if all.is_some() {
+        return all;
+    }
+    let (mut lo, mut hi, mut best) = (0.0, 1.0, None);
+    for _ in 0..6 {
+        let m = (lo + hi) / 2.0;
+        match at(m) {
+            Some(x) => (lo, best) = (m, Some(x)),
+            None => hi = m,
+        }
+    }
+    best
+}
+
 impl Open {
     fn pending(&self) -> bool {
         self.working || self.want != self.done
@@ -343,10 +459,98 @@ impl Open {
         self.joints != self.now.joints || self.settings != self.now.settings
     }
 
+    fn walls_moved(&self) -> bool {
+        self.walls != walls(&self.bench.contact.face)
+    }
+
+    fn change(&self) -> Change {
+        Change {
+            bench: self.bench.clone(),
+            bare: self.now.bare.clone(),
+            look: self.look.clone(),
+            t: self.t.clone(),
+            joints: self.joints.clone(),
+            settings: self.settings.clone(),
+            walls: self.walls.clone(),
+            others: self.others.clone(),
+        }
+    }
+
+    /// Takes hold of a point.
+    fn hold(&mut self, g: Grip, from: DVec2) {
+        let joint = if let Grip::Key(i, _) = g { self.joints.get(i).cloned() } else { None };
+        self.held = Some(Held { from, joint, walls: self.walls.clone() });
+    }
+
+    /// Moves the point that is held as far this way as the walls round it allow.
+    fn pull(&mut self, g: Grip, to: DVec2) {
+        let Some(h) = &self.held else { return };
+        let by = to - h.from;
+        match g {
+            Grip::Key(i, hold) => {
+                let Some(j) = &h.joint else { return };
+                let Some(line) = j.line(&self.settings) else { return };
+                let turn = DVec2::from_angle(-j.angle);
+                let at = |k: f64| {
+                    let mut all = self.joints.clone();
+                    all[i] = j.with_line(&line.pulled(hold, turn.rotate(by * k)), &self.settings)?;
+                    joints::check_all(&self.bench.whole, &self.bench.tree, std::slice::from_ref(&self.face), &mut all, &self.settings);
+                    (all[i].problem.is_none() || j.problem.is_some()).then_some(all)
+                };
+                if let Some(all) = furthest(at) {
+                    self.joints = all;
+                    self.wished = self.joints.clone();
+                    self.meshes = None;
+                }
+            }
+            Grip::Wall(k, hold) => {
+                let Some(limits) = &self.limits else { return };
+                let at = |by_k: f64| {
+                    let mut all = h.walls.clone();
+                    all[k] = all[k].pulled(hold, by * by_k);
+                    limits.allow(&all).then_some(all)
+                };
+                if let Some(all) = furthest(at) {
+                    self.walls = all;
+                }
+            }
+        }
+    }
+
+    /// Every point to drag: where it is on the plane of the face and how high.
+    fn points(&self) -> Vec<(Grip, DVec2, f64)> {
+        let mut out = Vec::new();
+        if let Some(i) = self.picked.filter(|i| *i < self.joints.len()) {
+            let j = &self.joints[i];
+            let turn = DVec2::from_angle(j.angle);
+            let line = j.line(&self.settings).map_or(vec![], |l| l.holds());
+            out.extend(line.into_iter().map(|(h, p)| (Grip::Key(i, h), j.at + turn.rotate(p), self.face.height(j.at + turn.rotate(p)))));
+        }
+        if let Some(s) = &self.face.sunk {
+            out.extend(self.walls.iter().enumerate().flat_map(|(k, l)| l.holds().into_iter().map(move |(h, p)| (Grip::Wall(k, h), p, s.ledge(p)))));
+        }
+        out
+    }
+
+    /// The spot under a ray on a plane along the face, this high over it.
+    fn on_plane(&self, o: DVec3, d: DVec3, side: usize, high: f64) -> Option<DVec2> {
+        let (o, d) = if side == 0 { (o, d) } else { (self.look.turn.inverse().transform_point3(o), self.look.turn.inverse().transform_vector3(d)) };
+        let k = d.dot(self.look.frame.n);
+        (k.abs() > 0.05).then(|| self.look.frame.to_2d(o + d * ((high - self.look.frame.height(o)) / k)))
+    }
+
     fn reshape(&mut self) {
         self.face = self.bench.face(&self.t);
         self.room = Default::default();
         self.joints = joints::fitted(&self.bench.whole, &self.bench.tree, std::slice::from_ref(&self.face), &self.wished, &self.settings);
+    }
+
+    fn enter(&mut self, m: Mode) {
+        self.mode = m;
+        // With only one key its points are there right away.
+        if m == Mode::Keys && self.joints.len() == 1 {
+            self.picked = Some(0);
+        }
     }
 
     fn move_key(&mut self, i: usize, at: DVec2) {
@@ -364,6 +568,9 @@ impl Open {
         self.t = m.t.clone();
         self.joints = m.joints.clone();
         self.settings = m.settings.clone();
+        self.bench = m.bench.clone();
+        self.walls = walls(&self.bench.contact.face);
+        self.held = None;
         self.wished = self.joints.clone();
         self.face = self.bench.face(&self.t);
         self.room = Default::default();
@@ -428,6 +635,13 @@ impl Open {
         let j = &self.joints[i];
         let turn = DVec2::from_angle(-j.angle);
         joints::footprint(&self.face, j, &self.settings).iter().map(|p| turn.rotate(self.look.frame.to_2d(*p) - j.at).abs()).fold(DVec2::ZERO, DVec2::max)
+    }
+}
+
+impl Dot {
+    /// Between two points, where a new one can come.
+    fn between(&self) -> bool {
+        matches!(self.grip, Grip::Key(_, Hold::After(_)) | Grip::Wall(_, Hold::After(_)))
     }
 }
 
@@ -576,10 +790,14 @@ impl App {
         let Some(link) = a.links.iter().find(|l| l.contact.id == o.id).cloned() else { return };
         o.working = true;
         let ticket = Ticket { epoch: o.epoch, want: o.want };
-        let (bench, look, t, joints, s) = (o.bench.clone(), o.look.clone(), o.t.clone(), o.joints.clone(), o.settings.clone());
+        let change = o.change();
+        if o.walls_moved() {
+            // The grid that is shaped goes with the walls, so the brush waits for it.
+            self.busy = Some(MOVING);
+        }
         let (tx, ctx) = (self.sender().0, self.ctx.clone());
         std::thread::spawn(move || {
-            let r = model::guarded(|| build(&bench, &look, &t, &joints, &s, &link, [&a, &b])).unwrap_or_else(Err);
+            let r = model::guarded(|| build(change, &link, [&a, &b])).unwrap_or_else(Err);
             let _ = tx.send(Done::Shaped(ticket, r));
             ctx.request_repaint();
         });
@@ -589,6 +807,9 @@ impl App {
         let Some(o) = self.joinery.open.as_mut().filter(|o| o.epoch == at.epoch) else { return };
         o.working = false;
         o.done = at.want;
+        if self.busy == Some(MOVING) {
+            self.busy = None;
+        }
         match r {
             Err(e) => {
                 let back = o.now.clone();
@@ -601,7 +822,10 @@ impl App {
                 let latest = o.want == at.want;
                 o.now = made.clone();
                 o.made.push(made.clone());
-                if latest && self.drag == Drag::None {
+                if !Arc::ptr_eq(&o.bench, &made.bench) {
+                    o.go_to(made.clone());
+                    o.want = at.want;
+                } else if latest && self.drag == Drag::None {
                     o.t = made.t.clone();
                     o.joints = made.joints.clone();
                     o.face = o.bench.face(&o.t);
@@ -689,7 +913,7 @@ impl App {
 
     pub fn joint_mode(&mut self, keys: bool) {
         if let Some(o) = &mut self.joinery.open {
-            o.mode = if keys { Mode::Keys } else { Mode::Face };
+            o.enter(if keys { Mode::Keys } else { Mode::Face });
         }
     }
 
@@ -701,6 +925,11 @@ impl App {
         self.cam.project(self.view, o.seen(side, q, 0.0))
     }
 
+    /// Where a point of the chosen key or the pocket is on the screen, for scripts.
+    pub fn joint_point(&self, side: usize, wall: bool, n: usize) -> Option<Pos2> {
+        self.joint_points(self.view).into_iter().filter(|d| d.side == side && matches!(d.grip, Grip::Wall(..)) == wall).nth(n).map(|d| d.at)
+    }
+
     /// The joint in numbers, for scripts.
     pub fn joint_words(&self) -> String {
         let Some(o) = &self.joinery.open else { return format!("{} joints, none open", self.joinery.list.len()) };
@@ -709,7 +938,8 @@ impl App {
         let fine = [a, b].iter().all(|m| m.health().closed());
         let bad = o.joints.iter().filter(|j| j.problem.is_some()).count();
         let high = o.t.iter().fold((0.0f64, 0.0f64), |r, t| (r.0.min(*t), r.1.max(*t)));
-        format!("{} keys, {bad} left out, shaped {:.2} to {:.2} mm, closed {fine}, in each other {both:.4} mm3, volumes {:.1} and {:.1}", o.joints.len(), high.0, high.1, a.volume(), b.volume())
+        let why = o.joints.iter().find_map(|j| j.problem).map_or(String::new(), |w| format!(" ({w})"));
+        format!("{} keys, {bad} left out{why}, shaped {:.2} to {:.2} mm, closed {fine}, in each other {both:.4} mm3, volumes {:.1} and {:.1}", o.joints.len(), high.0, high.1, a.volume(), b.volume())
     }
 
     /// What is wrong with the open joint, for checking a build.
@@ -864,10 +1094,52 @@ impl App {
             let along = DVec2::from_angle(j.angle);
             add(true, along, half.x + far);
             if o.settings.kind != Kind::Magnet && j.rail == 0.0 {
-                add(false, along.perp(), half.y);
+                add(false, along.perp(), half.y + far * 0.8);
             }
         }
         out
+    }
+
+    /// Points to drag on the outline of the chosen key and on the walls of the pocket.
+    fn joint_points(&self, rect: Rect) -> Vec<Dot> {
+        let Some(o) = self.joinery.open.as_ref().filter(|o| o.mode == Mode::Keys) else { return vec![] };
+        let all = o.points();
+        let mut out = Vec::new();
+        for side in 0..2 {
+            let on = |p: DVec2, h: f64| self.cam.project(rect, o.look.seen(side, o.look.frame.at(p, h + if side == 0 { 0.05 } else { -0.05 })));
+            let dots: Vec<Dot> = all.iter().filter_map(|(grip, p, h)| Some(Dot { grip: *grip, side, at: on(*p, *h)? })).collect();
+            let main: Vec<Pos2> = dots.iter().filter(|d| !d.between()).map(|d| d.at).collect();
+            // Where they would crowd the others, the ones in between stay away.
+            out.extend(dots.into_iter().filter(|d| !d.between() || main.iter().all(|m| m.distance(d.at) > 17.0)));
+        }
+        out
+    }
+
+    fn point_at(&self, rect: Rect, p: Pos2) -> Option<Dot> {
+        let near = |d: &Dot| d.at.distance(p) + if d.between() { 3.0 } else { 0.0 };
+        self.joint_points(rect).into_iter().filter(|d| near(d) < 11.0).min_by(|a, b| near(a).total_cmp(&near(b)))
+    }
+
+    /// Takes a point out again: its outline goes straight past it.
+    fn drop_point(&mut self, g: Grip) {
+        let Some(o) = &mut self.joinery.open else { return };
+        match g {
+            Grip::Key(i, Hold::Point(k)) => {
+                let new = o.joints[i].line(&o.settings).and_then(|l| l.without(k)).and_then(|l| o.joints[i].with_line(&l, &o.settings));
+                let Some(new) = new else { return self.say("This point has to stay, or the key gets too thin.", false) };
+                self.change_joint(|o| o.joints[i] = new);
+            }
+            Grip::Wall(i, Hold::Point(k)) => {
+                let mut all = o.walls.clone();
+                let new = all[i].without(k).map(|l| all[i] = l);
+                if new.is_none() || !o.limits.as_ref().is_some_and(|l| l.allow(&all)) {
+                    return self.say("This point has to stay, or a wall gets too thin.", false);
+                }
+                o.walls = all;
+            }
+            _ => return,
+        }
+        self.joint_changed();
     }
 
     /// The mouse over a joint that is open. Orbiting and zooming stay with the view.
@@ -892,7 +1164,10 @@ impl App {
         if resp.drag_started() && self.drag == Drag::None {
             let first = ui.input(|i| i.pointer.primary_down()) && !mods.alt && idle;
             let handle = self.joint_handles(rect).into_iter().find(|h| h.4.distance(origin) < 11.0);
-            self.drag = if let Some((turn, i, side, ..)) = handle.filter(|_| first) {
+            let point = self.point_at(rect, origin);
+            self.drag = if let Some(d) = point.filter(|_| first) {
+                Drag::JointPoint(d.grip, d.side)
+            } else if let Some((turn, i, side, ..)) = handle.filter(|_| first) {
                 if turn { Drag::JointTurn(i, side) } else { Drag::JointWide(i, side) }
             } else if let Some((i, side)) = self.key_at(rect, origin).filter(|_| first) {
                 Drag::JointKey(i, side)
@@ -913,6 +1188,15 @@ impl App {
                     let o = self.joinery.open.as_mut().unwrap();
                     o.picked = Some(i);
                     o.grab = o.at_dot(a, d, i, side).map_or(DVec2::ZERO, |p| o.joints[i].at - p);
+                }
+                Drag::JointPoint(g, side) => {
+                    let (a, d) = self.cam.ray(rect, origin);
+                    let o = self.joinery.open.as_mut().unwrap();
+                    let high = o.points().iter().find(|p| p.0 == g).map_or(0.0, |p| p.2);
+                    o.grab = DVec2::new(high, 0.0);
+                    if let Some(p) = o.on_plane(a, d, side, high) {
+                        o.hold(g, p);
+                    }
                 }
                 _ => {}
             }
@@ -965,10 +1249,21 @@ impl App {
                     let half = o.half(i).y;
                     if let Some(q) = o.at_dot(a, d, i, side) {
                         let j = &mut o.joints[i];
-                        let out = DVec2::from_angle(-j.angle).rotate(q - j.at).y.abs();
-                        j.width = (j.width * out / half.max(1e-6)).clamp(o.settings.smallest, 60.0);
+                        let out = |p: DVec2| DVec2::from_angle(-j.angle).rotate(p).y.abs();
+                        // The handle stands a little outside, and keeps that far.
+                        let step = out(q - j.at) - out(o.grab);
+                        o.grab = j.at - q;
+                        j.width = (j.width * (half + step).max(0.1) / half.max(1e-6)).clamp(o.settings.smallest, 60.0);
                     }
                 });
+            }
+            Drag::JointPoint(g, side) if delta != Vec2::ZERO => {
+                let (a, d) = self.cam.ray(rect, pos);
+                if let Some(o) = &mut self.joinery.open {
+                    if let Some(at) = o.on_plane(a, d, side, o.grab.x) {
+                        o.pull(g, at);
+                    }
+                }
             }
             _ => {}
         }
@@ -981,12 +1276,17 @@ impl App {
                     self.joint_changed();
                 }
                 Drag::JointKey(..) | Drag::JointTurn(..) | Drag::JointWide(..) => self.joint_changed(),
+                Drag::JointPoint(..) => {
+                    if self.joinery.open.as_mut().is_some_and(|o| o.held.take().is_some() && (o.keys_moved() || o.walls_moved())) {
+                        self.joint_changed();
+                    }
+                }
                 _ => {}
             }
         }
         let press = self.press.take();
         if (press.is_some() || resp.clicked()) && idle && mode == Mode::Keys {
-            let on_handle = self.joint_handles(rect).iter().any(|h| h.4.distance(pos) < 11.0);
+            let on_handle = self.point_at(rect, pos).is_some() || self.joint_handles(rect).iter().any(|h| h.4.distance(pos) < 11.0);
             if let Some((i, _)) = self.joint_dot(rect, pos) {
                 self.joinery.open.as_mut().unwrap().picked = Some(i);
             } else if let Some((_, at)) = under.filter(|_| !on_handle) {
@@ -997,13 +1297,16 @@ impl App {
             }
         }
         if resp.secondary_clicked() && idle {
-            if let Some((i, _)) = self.key_at(rect, pos) {
+            if let Some(d) = self.point_at(rect, pos).filter(|d| !d.between()) {
+                self.drop_point(d.grip);
+            } else if let Some((i, _)) = self.key_at(rect, pos) {
                 self.remove_joint_key(i);
             }
         }
         if resp.hovered() {
             let icon = match self.drag {
-                Drag::Orbit | Drag::Pan | Drag::JointKey(..) | Drag::JointTurn(..) | Drag::JointWide(..) => Some(CursorIcon::Grabbing),
+                Drag::Orbit | Drag::Pan | Drag::JointKey(..) | Drag::JointTurn(..) | Drag::JointWide(..) | Drag::JointPoint(..) => Some(CursorIcon::Grabbing),
+                Drag::None if self.point_at(rect, pos).is_some() => Some(CursorIcon::Move),
                 Drag::None if self.key_at(rect, pos).is_some() => Some(CursorIcon::Grab),
                 _ if under.is_some() => Some(CursorIcon::Crosshair),
                 _ => None,
@@ -1034,7 +1337,7 @@ impl App {
         let bare = o.keys_moved();
         let fresh = o.meshes.as_ref().is_some_and(|m| m.bare == bare && Arc::ptr_eq(&m.of, &o.now));
         if !fresh || shaping {
-            let from = if bare { &o.bare } else { &o.now.shown };
+            let from = if bare { &o.now.bare } else { &o.now.shown };
             let faces = [0, 1].map(|i| {
                 if o.t == o.now.t && !bare {
                     return self.render.upload(&from[i].face, None);
@@ -1083,6 +1386,15 @@ impl App {
                 let up = o.look.frame.n * if side == 0 { 0.03 } else { -0.03 };
                 let at = |k: usize| o.look.seen(side, rim[k % rim.len()] + up);
                 seams.extend((0..rim.len()).map(|k| Line::new(at(k), at(k + 1), col, if o.picked == Some(i) { 3.4 } else { 2.4 })));
+            }
+        }
+        if let Some(s) = o.face.sunk.as_ref().filter(|_| o.mode == Mode::Keys) {
+            for l in &o.walls {
+                for side in 0..2 {
+                    let up = if side == 0 { 0.04 } else { -0.04 };
+                    let at = |k: usize| o.look.seen(side, o.look.frame.at(l.at[k % l.at.len()], s.ledge(l.at[k % l.at.len()]) + up));
+                    seams.extend((0..l.at.len()).map(|k| Line::new(at(k), at(k + 1), pal.accent, 2.6)));
+                }
             }
         }
         let ppp = ui.ctx().pixels_per_point();
@@ -1152,6 +1464,17 @@ impl App {
                 paint.rect(Rect::from_center_size(b, Vec2::splat(if hot { 14.0 } else { 11.0 })), 2.0, col, Stroke::new(2.0, pal.bg), StrokeKind::Outside);
             }
         }
+        let held = |g: Grip| matches!(self.drag, Drag::JointPoint(h, _) if h.now() == g);
+        let on = self.hover.filter(|_| self.drag == Drag::None).and_then(|h| self.point_at(rect, h)).map(|d| (d.grip, d.side));
+        for d in self.joint_points(rect) {
+            let hot = held(d.grip) || on == Some((d.grip, d.side));
+            let r = if hot { 7.0 } else if d.between() { 3.2 } else { 5.0 };
+            if d.between() && !hot {
+                paint.circle(d.at, r, pal.accent.gamma_multiply(0.75), Stroke::new(1.0, pal.bg));
+            } else {
+                paint.circle(d.at, r, if hot { pal.accent } else { pal.text }, Stroke::new(2.0, if hot { pal.text } else { pal.accent }));
+            }
+        }
         if o.mode == Mode::Keys {
             for i in 0..o.joints.len() {
                 for side in 0..2 {
@@ -1208,8 +1531,14 @@ impl App {
             tag(paint, h, &words, col, pal);
         } else if self.drag == Drag::None {
             let handle = self.joint_handles(rect).into_iter().find(|k| k.4.distance(h) < 11.0);
-            let words = if let Some(k) = handle {
-                if k.0 { "Drag to turn this key" } else { "Drag to make it wider or narrower" }
+            let words = if let Some(p) = self.point_at(rect, h) {
+                match (p.between(), p.grip) {
+                    (true, _) => "Drag to add a point here",
+                    (false, Grip::Key(..)) => "Drag to reshape this key. Right-click to take the point out",
+                    (false, Grip::Wall(..)) => "Drag to move the wall. Right-click to take the point out",
+                }
+            } else if let Some(k) = handle {
+                if k.0 { "Drag to turn this key" } else { "Drag to make it larger or smaller" }
             } else if self.key_at(rect, h).is_some() {
                 "Drag to move. Right-click to remove"
             } else if under.is_some() {
@@ -1218,6 +1547,15 @@ impl App {
                 return;
             };
             tag(paint, h, words, pal.key, pal);
+        } else if let Drag::JointPoint(g, side) = self.drag {
+            // It stops where a wall would get too thin, while the pointer goes on.
+            let at = self.joint_points(rect).into_iter().find(|d| d.side == side && d.grip == g.now()).map(|d| d.at);
+            let words = match g {
+                _ if at.is_some_and(|p| p.distance(h) > 14.0) => "No further: a wall would get too thin",
+                Grip::Key(..) => "Reshaping both parts",
+                Grip::Wall(..) => "Moving the wall in both parts",
+            };
+            tag(paint, h, words, pal.accent, pal);
         } else if let Drag::JointKey(i, _) | Drag::JointTurn(i, _) | Drag::JointWide(i, _) = self.drag {
             if let Some(w) = o.joints.get(i).and_then(|j| j.problem) {
                 tag(paint, h, w, pal.bad, pal);
@@ -1278,9 +1616,10 @@ impl App {
         if self.joinery.open.is_none() {
             return self.joint_list(ui);
         }
-        let mut mode = self.joinery.open.as_ref().unwrap().mode;
-        if segmented(ui, "joint-mode", &mut mode, &[(Mode::Face, "Shape the cut"), (Mode::Keys, "Move the keys")]) {
-            self.joinery.open.as_mut().unwrap().mode = mode;
+        let o = self.joinery.open.as_ref().unwrap();
+        let (mut mode, keys) = (o.mode, if o.walls.is_empty() { "Keys" } else { "Keys and pocket" });
+        if segmented(ui, "joint-mode", &mut mode, &[(Mode::Face, "Shape the cut"), (Mode::Keys, keys)]) {
+            self.joinery.open.as_mut().unwrap().enter(mode);
         }
         match mode {
             Mode::Face => self.face_tools(ui),
@@ -1365,12 +1704,19 @@ impl App {
     }
 
     fn key_tools(&mut self, ui: &mut Ui) {
-        hint(ui, "Drag a key to move it. Click the cut to add one. Right-click a key to remove it. The other part follows.");
         let Some(o) = &self.joinery.open else { return };
+        let points = if o.settings.kind == Kind::Magnet { "" } else { ", or a point on its outline to reshape it" };
+        hint(ui, &format!("Drag a key to move it{points}. Click the cut to add a key, right-click one to remove it. The other part follows."));
+        if !o.walls.is_empty() {
+            hint(ui, "The yellow line is the wall of the pocket. Drag its points to move it. The small dots add a point.");
+        }
         let (mut s, picked, mut j) = (o.settings.clone(), o.picked, o.picked.and_then(|i| o.joints.get(i).cloned()));
         let was = s.clone();
         segmented(ui, "joint-kind", &mut s.kind, &[(Kind::Peg, "Pegs"), (Kind::Dowel, "Dowels"), (Kind::Magnet, "Magnets")]);
         let mut again = s.kind != was.kind;
+        // Another shape goes for all keys, also those that were reshaped by hand.
+        let mut fresh = false;
+        let mut undone = false;
         if s.kind == Kind::Magnet {
             again |= row(ui, "Width", "Diameter of the magnet", |ui| number(ui, &mut s.magnet_width, 1.0..=40.0, 0.1, "mm").changed());
             again |= row(ui, "Thickness", "", |ui| number(ui, &mut s.magnet_height, 0.5..=20.0, 0.1, "mm").changed());
@@ -1384,6 +1730,7 @@ impl App {
             });
             // A key in the shape of the cut takes the place of all others, and the other way round.
             again |= s.shape != was.shape && [s.shape, was.shape].contains(&joints::Shape::Cut);
+            fresh = s.shape != was.shape;
             if s.shape == joints::Shape::Cut && s.kind == Kind::Peg {
                 row(ui, "Taper angle", "How much the sides lean in", |ui| number(ui, &mut s.plug_lean, 0.0..=45.0, 0.5, "°"));
             }
@@ -1398,7 +1745,16 @@ impl App {
             Some(j) => {
                 ui.label(bold("This key").size(14.0));
                 if s.kind != Kind::Magnet && j.rail == 0.0 {
-                    key |= row(ui, "Width", "", |ui| number(ui, &mut j.width, 0.3..=80.0, 0.05, "mm").changed());
+                    // One reshaped by hand is as wide as its longer side, not as its narrowest spot.
+                    let by = j.plug.as_ref().filter(|_| j.grips.is_some()).map_or(1.0, |l| {
+                        let (lo, hi) = l.iter().fold((DVec2::MAX, DVec2::MIN), |b, p| (b.0.min(*p), b.1.max(*p)));
+                        (hi - lo).max_element().max(1e-3)
+                    });
+                    let mut wide = j.width * by;
+                    if row(ui, "Width", "", |ui| number(ui, &mut wide, 0.3..=80.0, 0.05, "mm").changed()) {
+                        j.width = wide / by;
+                        key = true;
+                    }
                 }
                 if s.kind != Kind::Magnet {
                     let mut long = j.length;
@@ -1419,17 +1775,26 @@ impl App {
                         key = true;
                     }
                 }
+                if j.grips.is_some() && s.kind != Kind::Magnet {
+                    undone = ui.add(Button::new(format!("{}  Undo its reshaping", icon::ARROW_COUNTER_CLOCKWISE)).min_size(vec2(ui.available_width(), 28.0))).on_hover_text("The plain shape again").clicked();
+                }
                 remove = ui.add(Button::new(format!("{}  Remove this key", icon::TRASH)).min_size(vec2(ui.available_width(), 28.0))).on_hover_text("Delete").clicked();
             }
         }
         if let (true, Some(i)) = (remove, picked) {
             return self.remove_joint_key(i);
         }
-        if s != was || key {
+        if s != was || key || undone {
             self.change_joint(|o| {
                 o.settings = s;
                 if let (Some(i), Some(j)) = (picked, j) {
                     o.joints[i] = j;
+                }
+                for (i, j) in o.joints.iter_mut().enumerate() {
+                    if j.grips.is_some() && (fresh || undone && picked == Some(i)) {
+                        (j.plug, j.grips) = (None, None);
+                        again |= o.settings.shape == joints::Shape::Cut;
+                    }
                 }
                 if again {
                     // A rail is no dowel, and a magnet has its own size: find what fits at each spot.
@@ -1539,7 +1904,7 @@ mod tests {
             assert_eq!(find(&parts).len(), 2, "both can still be opened");
             let Done::Combined { part, .. } = combine(parts, &Beside::default()) else { panic!("not combined") };
             assert!((part.mesh().volume() - 72000.0).abs() < 5.0, "{kind:?} {}", part.mesh().volume());
-            assert_eq!(part.surf.shells().count, 1);
+            assert_eq!(part.surf.shells().count, 1, "{kind:?}");
         }
     }
 

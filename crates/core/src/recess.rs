@@ -539,7 +539,7 @@ pub(crate) fn build(f: &CutFace, (pa, pb): (&TriMesh, &TriMesh), caps: (&[bool],
     }
     let edge = (0..n as usize).map(|i| if s.moved[i] { s.plug[i] } else { s.rim[i] });
     let outline = vec![edge.map(|p| f.frame.to_2d(p)).collect()];
-    Some((CutFace { outline, skin: hole, fill: Some(fill), ..f.clone() }, a, b))
+    Some((CutFace { outline, skin: hole, fill: Some(fill), sunk: None, ..f.clone() }, a, b))
 }
 
 /// The corners where a surface runs through itself, unless it is by less than anyone can see.

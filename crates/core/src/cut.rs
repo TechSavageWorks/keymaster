@@ -7,6 +7,7 @@
 use crate::bvh::Bvh;
 use crate::cap::{self, Filled, Frame};
 use crate::mesh::{Aabb, TriMesh, NONE};
+use crate::pocket::Sunk;
 use crate::select::Surface;
 use crate::shape::Relief;
 use crate::shells::{contact, tolerance, Shells};
@@ -55,6 +56,8 @@ pub struct CutFace {
     pub fill: Option<TriMesh>,
     /// What was shaped by hand, on top of the cap.
     pub relief: Option<Arc<Relief>>,
+    /// The pocket one part stands in, whose walls can be moved by hand.
+    pub sunk: Option<Arc<Sunk>>,
 }
 
 impl CutFace {
@@ -626,6 +629,7 @@ fn cut_within(
             keys: true,
             fill: None,
             relief: None,
+            sunk: None,
         });
     }
 

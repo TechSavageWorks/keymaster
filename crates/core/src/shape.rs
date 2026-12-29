@@ -12,7 +12,9 @@ use crate::bvh::Bvh;
 use crate::cap::{self, Frame};
 use crate::cut::{CutFace, Pieces};
 use crate::joints::{self, Joint, Kind, Settings};
+use crate::grips::Line;
 use crate::mesh::TriMesh;
+use crate::pocket::{self, Limits};
 use crate::solid::{self, Seam};
 use glam::{DAffine3, DVec2, DVec3};
 use rayon::prelude::*;
@@ -240,6 +242,7 @@ impl Contact {
             skin: f.skin.transformed(m),
             fill: f.fill.as_ref().map(|f| f.transformed(m)),
             relief: f.relief.as_ref().map(|r| Arc::new(Relief { lo: r.lo * by, step: r.step * by, t: r.t.iter().map(|t| t * by).collect(), ..(**r).clone() })),
+            sunk: f.sunk.as_ref().map(|s| Arc::new(s.scaled(by))),
             ..f.clone()
         };
         let joints = self.joints.iter().map(|j| Joint { at: j.at * by, width: j.width * by, rail: j.rail * by, length: j.length * by, long: j.long.map(|l| l * by), ..j.clone() }).collect();
@@ -660,6 +663,37 @@ impl Bench {
         }
         let [a, b]: [TriMesh; 2] = built.parts.try_into().map_err(|_| String::new())?;
         Ok(Shaped { parts: [a, b], seam, contact: Contact { face, joints, settings: s.clone(), id: self.contact.id }, keys, pins: built.pins })
+    }
+
+    /// Where the walls of the pocket may go. None where there is no pocket.
+    pub fn limits(&self) -> Option<Limits> {
+        Limits::new(&self.contact.face, &self.whole, &self.tree)
+    }
+
+    /// The same joint with the walls of its pocket moved, and what was shaped on its floor carried
+    /// over. `others` as in `open`.
+    pub fn walled(&self, walls: &[Line], t: &[f64], others: &[&Seam]) -> Result<(Bench, Vec<f64>), String> {
+        const SORRY: &str = "The pocket could not be made like this.";
+        let s = &self.contact.settings;
+        // Both parts with an even floor and no keys, as they were first cut.
+        let first = self.build(&vec![0.0; t.len()], &[], s)?;
+        let left = first.contact.face.relief.as_ref().map_or((0.0, 0.0), |r| r.t.iter().fold((0.0f64, 0.0f64), |a, t| (a.0.min(*t), a.1.max(*t))));
+        // Heights here are along the normal, there along the way the pocket goes.
+        let [a, b] = &first.parts;
+        let sink = self.contact.face.sunk.as_ref().map_or(1.0, |s| s.ways());
+        let left = if sink > 0.0 { left } else { (-left.1, -left.0) };
+        let face = CutFace { relief: None, ..self.contact.face.clone() };
+        let (face, a, b) = pocket::walled(&face, [a, b], &self.whole, walls, left).ok_or(SORRY)?;
+        let contact = Contact { face: face.clone(), joints: vec![], settings: s.clone(), id: self.contact.id };
+        let seam = Seam { keys: vec![], sheet: None, bridge: face.fill.clone().ok_or(SORRY)?, mends: self.old.mends.clone() };
+        let next = Bench::open(&a, &b, &contact, &seam, others)?;
+        let was = Relief { t: t.to_vec(), ..self.start.clone() };
+        let t = (0..next.start.t.len()).map(|k| {
+            let p = next.start.node(k);
+            if next.free[k] && cap::clearance(p, &self.contact.face.outline) > 0.0 { was.at(p) } else { 0.0 }
+        });
+        let t = t.collect();
+        Ok((next, t))
     }
 
     /// The nearest spot of the shaped face along a ray, as a point in its plane.
