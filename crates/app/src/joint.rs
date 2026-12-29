@@ -17,6 +17,7 @@ use keymaster_core::laid::{Look, Shown};
 use keymaster_core::mesh::TriMesh;
 use keymaster_core::select::Surface;
 use keymaster_core::shape::{Bench, Brush};
+use keymaster_core::solid::Seam;
 use std::sync::Arc;
 
 /// Two parts that meet in a joint.
@@ -174,6 +175,11 @@ fn find(parts: &[Part]) -> Vec<Spot> {
         out.push(Spot { parts: [a.id, b.id], at: f.frame.at(c, f.height(c)), link: l.clone(), why });
     }
     out.reverse();
+    // One cut can leave a strip beside the real joint that is too narrow for anything. It goes
+    // along with the other one, and on its own in the list it would only be in the way.
+    let bare = |s: &Spot| s.link.contact.joints.is_empty() && !s.link.contact.roomy();
+    let real: Vec<[u64; 2]> = out.iter().filter(|s| !bare(s)).map(|s| s.parts).collect();
+    out.retain(|s| !bare(s) || !real.iter().any(|p| *p == s.parts || [p[1], p[0]] == s.parts));
     out
 }
 
@@ -183,7 +189,14 @@ fn longest(joints: &[Joint]) -> f64 {
 
 fn open(a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<Box<Open>, String> {
     let c = &link.contact;
-    let bench = Arc::new(Bench::open(a.mesh(), b.mesh(), c, &link.seam)?);
+    let mut others: Vec<&Arc<Seam>> = Vec::new();
+    for s in a.seams.iter().chain(&b.seams) {
+        if !Arc::ptr_eq(s, &link.seam) && !others.iter().any(|o| Arc::ptr_eq(s, o)) {
+            others.push(s);
+        }
+    }
+    let others: Vec<&Seam> = others.into_iter().map(|s| s.as_ref()).collect();
+    let bench = Arc::new(Bench::open(a.mesh(), b.mesh(), c, &link.seam, &others)?);
     let look = Look::new(&c.face, longest(&c.joints), right);
     let t = bench.start.t.clone();
     let view = |m: &TriMesh, i: usize| Arc::new(Shown::new(m, i, &bench, &t, c.settings.gap, &look));
@@ -272,6 +285,10 @@ pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
                 }
             };
             let opened = t.elapsed().as_secs_f64();
+            let room = o.bench.room();
+            if room < 0.9 {
+                said.push(format!("NO ROOM on {:.0}% of the face", 100.0 - room * 100.0));
+            }
             let free: Vec<usize> = (0..o.t.len()).filter(|k| o.bench.free[*k]).collect();
             let size = o.look.size;
             for i in 0..6 {
@@ -375,6 +392,13 @@ impl Open {
     fn seen(&self, side: usize, q: DVec2, up: f64) -> DVec3 {
         let up = if side == 0 { up } else { -up };
         self.look.seen(side, self.look.frame.at(q, self.face.height(q) + up))
+    }
+
+    /// Height of the face, going on past its edge as it does there, so a ring round the pointer
+    /// stays round.
+    fn round(&self, q: DVec2) -> f64 {
+        let g = &self.bench.start;
+        g.read(&self.bench.cap, q) + g.read(&self.t, q)
     }
 
     /// The side a key stands on.
@@ -1157,7 +1181,7 @@ impl App {
                 let ring: Vec<Pos2> = (0..=64)
                     .filter_map(|i| {
                         let q = at + DVec2::from_angle(i as f64 / 64.0 * std::f64::consts::TAU) * self.prefs.hand_size;
-                        self.cam.project(rect, o.seen(s, q, 0.05))
+                        self.cam.project(rect, o.look.seen(s, o.look.frame.at(q, o.round(q) + if s == 0 { 0.05 } else { -0.05 })))
                     })
                     .collect();
                 if s == side {
