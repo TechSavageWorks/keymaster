@@ -654,6 +654,11 @@ impl App {
             });
         }
         let far = self.current().map_or(1.0, |p| (p.bounds.size().max_element() * 0.06).max(1.0));
+        if self.prefs.flat {
+            self.tugging = false;
+        } else {
+            again |= self.tug_settings(ui, painted);
+        }
         if let Some(p) = self.paint.as_mut().filter(|_| painted) {
             ui.horizontal(|ui| {
                 ui.label("Move seam").on_hover_text("To the right to cut off more, to the left to cut off less");
@@ -672,6 +677,38 @@ impl App {
         if again && painted {
             self.preview();
         }
+    }
+
+    /// Dragging the line on the model. Says whether the seam was put back.
+    fn tug_settings(&mut self, ui: &mut Ui, painted: bool) -> bool {
+        let mut back = false;
+        ui.add_enabled_ui(painted, |ui| {
+            let b = Button::new(format!("{}  Drag the seam", icon::HAND_GRABBING)).min_size(vec2(ui.available_width(), 28.0)).selected(self.tugging);
+            if ui.add(b).on_hover_text("Take the yellow line on the model with the mouse and put it where you want it. With the Part tool that works without this button too.").clicked() {
+                self.tugging ^= true;
+                self.placing_key = false;
+                self.peek = false;
+            }
+        });
+        let moved = self.paint.as_ref().is_some_and(|p| !p.pulls.is_empty());
+        if self.tugging || moved {
+            let most = self.current().map_or(20.0, |p| (p.bounds.size().max_element() * 0.3).max(3.0));
+            ui.horizontal(|ui| {
+                ui.label("Follows").on_hover_text("How much of the line comes along on each side of the spot you drag. The next drag uses it.");
+                let mut v = self.prefs.follow;
+                if slider(ui, &mut v, 0.5..=most, " mm").changed() {
+                    self.prefs.follow = v;
+                }
+            });
+        }
+        if moved && ui.button(format!("{}  Undo all dragging", icon::ARROW_U_UP_LEFT)).on_hover_text("The seam goes back to the edge of the paint. Ctrl+Z takes back one drag.").clicked() {
+            self.begin_paint();
+            if let Some(p) = &mut self.paint {
+                p.pulls.clear();
+            }
+            back = true;
+        }
+        back
     }
 
     fn refresh_line(&mut self) {
@@ -786,6 +823,16 @@ impl App {
                 });
                 ch
             });
+        }
+        let cut = kind != Kind::Magnet && SHAPES[self.prefs.shape as usize % SHAPES.len()].0 == keymaster_core::joints::Shape::Cut;
+        if cut {
+            hint(ui, "One large key with the outline of the cut. It goes in only one way round. Where the cut is a ring or very narrow, ordinary keys go in.");
+            c |= row(ui, "Height", "How far it reaches into the other part. Less where that is thin.", |ui| two(ui, &mut self.prefs.plug_height, 0.8..=40.0, 0.1, "mm"));
+            if kind == Kind::Peg {
+                c |= row(ui, "Taper angle", "How much the sides lean in, so it slides in easily", |ui| two(ui, &mut self.prefs.plug_lean, 0.0..=45.0, 0.5, "°"));
+            }
+            c |= row(ui, "Size", "100% is as large as the walls around it allow", |ui| two(ui, &mut self.prefs.plug_share, 20.0..=100.0, 1.0, "%"));
+        } else if kind != Kind::Magnet {
             c |= segmented(ui, "sizing", &mut self.prefs.auto_size, &[(true, "Size to fit"), (false, "One size")]);
             c |= if self.prefs.auto_size {
                 row(ui, "Largest", "Keys shrink from this until they fit", |ui| two(ui, &mut self.prefs.largest, 1.0..=40.0, 0.1, "mm"))
@@ -794,7 +841,7 @@ impl App {
             };
         }
         c |= row(ui, "Gap", "Space on every side. More if parts are tight, less if they wobble.", |ui| two(ui, &mut self.prefs.gap, 0.0..=2.0, 0.01, "mm"));
-        c |= row(ui, "How many", "Per cut face", |ui| {
+        c |= !cut && row(ui, "How many", "Per cut face", |ui| {
             let mut ch = false;
             ComboBox::from_id_salt("count").width(86.0).selected_text(if self.prefs.count == 0 { "Auto".into() } else { self.prefs.count.to_string() }).show_ui(ui, |ui| {
                 for n in 0..=6usize {
@@ -804,11 +851,13 @@ impl App {
             ch
         });
         CollapsingHeader::new("More key settings").id_salt("more").show(ui, |ui| {
-            if kind != Kind::Magnet {
+            if kind != Kind::Magnet && !cut {
                 c |= row(ui, "Length", "Up to this many times the width. Shorter where the part is thin.", |ui| two(ui, &mut self.prefs.length, 0.3..=5.0, 0.05, "×"));
             }
-            if kind == Kind::Peg {
+            if kind == Kind::Peg && !cut {
                 c |= row(ui, "Taper", "How much narrower the tip is", |ui| two(ui, &mut self.prefs.taper, 0.0..=80.0, 1.0, "%"));
+            }
+            if kind == Kind::Peg {
                 c |= ui.checkbox(&mut self.swap, "Put pegs on the other part").changed();
             }
             c |= row(ui, "Thinnest wall", "Left around every hole", |ui| two(ui, &mut self.prefs.wall, 0.4..=10.0, 0.05, "mm"));
@@ -842,7 +891,7 @@ impl App {
         // A whole part has no gaps: what looks like one is where it ends.
         let missed = self.paint.as_ref().filter(|_| self.tool != Tool::Part).map_or(0, |p| p.missed.1);
         // The cut worked before its seam was moved.
-        let moved = self.blocked() && self.paint.as_ref().is_some_and(|p| p.shift != 0.0);
+        let moved = self.blocked() && self.paint.as_ref().is_some_and(|p| p.moved());
         let (text, col) = if let Some(b) = self.busy {
             (format!("{b}…"), pal.muted)
         } else if self.parts.is_empty() {
@@ -930,7 +979,7 @@ impl App {
             if moved {
                 if primary(ui, icon::ARROW_U_UP_LEFT, "Put the seam back", true).clicked() {
                     if let Some(p) = &mut self.paint {
-                        p.shift = 0.0;
+                        p.unshift();
                     }
                     self.preview();
                 }

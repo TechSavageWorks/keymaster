@@ -18,6 +18,7 @@ pub mod layout;
 pub mod mesh;
 pub mod parts;
 pub mod picks;
+mod plug;
 mod pocket;
 mod rails;
 pub mod recess;

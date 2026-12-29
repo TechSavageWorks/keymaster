@@ -57,11 +57,11 @@ pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan
     };
     let groups = &groups;
     // A loose lasso over a detailed model. Nothing in it is a part, and each area takes long.
-    let ragged = |g: &Vec<usize>| slide::ragged(&cut::rings(&s.m, &s.nb, &s.seam_moved(&of(g, s.m.t.len()), *smooth, *shift)));
+    let ragged = |g: &Vec<usize>| slide::ragged(&cut::rings(&s.m, &s.nb, &s.seam_moved(&of(g, s.m.t.len()), *smooth, shift)));
     if groups[..tried].iter().any(ragged) {
         return None;
     }
-    let painted = &|mask: Vec<bool>| Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: *shift };
+    let painted = &|mask: Vec<bool>| Spec::Painted { mask: Arc::new(mask), smooth: *smooth, flat: *flat, shift: shift.clone() };
     let planned = |which: &[usize], split: bool| -> Vec<Option<Plan>> {
         std::thread::scope(|at_once| {
             let jobs: Vec<_> = which.iter().map(|&i| at_once.spawn(move || plan_area(s, &painted(of(&groups[i], s.m.t.len())), k, split).ok().filter(solid))).collect();
@@ -276,7 +276,7 @@ mod tests {
     }
 
     fn painted(s: &Surface, smooth: usize, on: impl Fn(DVec3) -> bool) -> Spec {
-        Spec::Painted { mask: Arc::new((0..s.m.t.len()).map(|t| on(s.m.centroid(t))).collect()), smooth, flat: false, shift: 0.0 }
+        Spec::Painted { mask: Arc::new((0..s.m.t.len()).map(|t| on(s.m.centroid(t))).collect()), smooth, flat: false, shift: Default::default() }
     }
 
     fn whole(s: &Arc<Surface>, p: &Plan, count: usize) {

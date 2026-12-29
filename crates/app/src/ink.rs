@@ -10,7 +10,7 @@ use eframe::egui::*;
 use egui_phosphor::regular as icon;
 use keymaster_core::color::{self, by_place, rgb, Coat, Ink, BARE};
 use keymaster_core::glam::DVec3;
-use keymaster_core::select::Surface;
+use keymaster_core::select::{Pull, Surface};
 use std::sync::Arc;
 
 /// To start from: strong colors most people have a filament of.
@@ -27,6 +27,8 @@ pub struct Inks {
     kept: Option<Paint>,
     /// The selection is on its way to the paint and is kept once it is there.
     keep: bool,
+    /// Where its seam was dragged, while it is worked out for a surface divided meanwhile.
+    pub back: Vec<Pull>,
     /// The color of the stroke being drawn.
     stroke: Option<Ink>,
     /// Every color in use, with its area, and how many came from files.
@@ -102,6 +104,7 @@ impl App {
         }
         // The surface was divided along the colors meanwhile.
         let (shift, two) = (kept.shift, kept.two);
+        self.inks.back = kept.pulls.clone();
         self.change_paint("Bringing the selection back", move |s, _| (None, placed(&kept, s)));
         if let Some(p) = &mut self.paint {
             (p.shift, p.two) = (shift, two);
@@ -112,6 +115,7 @@ impl App {
     pub fn drop_kept(&mut self) {
         self.inks.kept = None;
         self.inks.keep = false;
+        self.inks.back.clear();
     }
 
     /// Clears what the graphics card shows as painted.
