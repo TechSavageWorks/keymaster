@@ -50,6 +50,8 @@ pub struct Flattening {
     wrong: Option<(Asked, String)>,
     /// How much touches the bed as the part is now: spots and mm².
     now: Option<(usize, f64)>,
+    /// How far up the view looked before this tool turned it to look from below.
+    pitch: f64,
     /// The surface whose colors are set for this tool.
     painted: Option<usize>,
 }
@@ -111,7 +113,7 @@ impl App {
         let (s, k) = (p.surf.clone(), key(&p.surf));
         if self.flat.on != Some(k) {
             let made = std::mem::take(&mut self.flat.made);
-            self.flat = Flattening { on: Some(k), suggest: !made, seeking: self.flat.seeking, painted: self.flat.painted, ..Default::default() };
+            self.flat = Flattening { on: Some(k), suggest: !made, seeking: self.flat.seeking, painted: self.flat.painted, pitch: self.flat.pitch, ..Default::default() };
         }
         if self.flat.seeking || self.busy.is_some() || !self.flat_pending() {
             return;
@@ -148,7 +150,7 @@ impl App {
     }
 
     pub fn enter_flatten(&mut self) {
-        self.flat = Default::default();
+        self.flat = Flattening { pitch: self.cam.pitch, ..Default::default() };
         self.look_at_bottom(true);
     }
 
@@ -156,7 +158,10 @@ impl App {
     pub fn leave_flatten(&mut self) {
         self.flat.found = None;
         self.color_flat(None);
-        self.look_at_bottom(false);
+        // The view goes back to where it was, unless it was turned by hand since.
+        if self.from_below() || self.cam.goal.is_some() {
+            self.cam.look(self.cam.yaw, self.flat.pitch);
+        }
     }
 
     /// Everything below the new floor is colored, wherever that is. The plane is set when drawing.
@@ -198,8 +203,8 @@ impl App {
     }
 
     fn look_at_bottom(&mut self, below: bool) {
-        let yaw = self.cam.yaw;
-        self.cam.look(yaw, if below { -0.7 } else { 0.3 });
+        let side = if self.flat.pitch > 0.0 { self.flat.pitch } else { 0.3 };
+        self.cam.look(self.cam.yaw, if below { -0.7 } else { side });
     }
 
     /// Height of the new floor, where the part is shown.
