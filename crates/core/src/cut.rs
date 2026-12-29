@@ -70,6 +70,11 @@ impl CutFace {
         }
     }
 
+    /// The pocket, once it is made so that things in it can be changed.
+    pub(crate) fn worked(&self) -> Option<&Sunk> {
+        self.sunk.as_deref().filter(|s| !s.raw)
+    }
+
     /// Height of the cut face over its frame at a point.
     pub fn height(&self, p: DVec2) -> f64 {
         self.cap_height(p) + self.relief.as_ref().map_or(0.0, |r| r.at(p))

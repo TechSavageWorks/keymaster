@@ -4,9 +4,10 @@ mod common;
 use common::*;
 use keymaster_core::bvh::Bvh;
 use keymaster_core::cap;
-use keymaster_core::cut::{cut, plane_field, Pieces};
+use keymaster_core::cut::{cut, cut_painted, plane_field, Pieces};
 use keymaster_core::glam::{DAffine3, DVec2, DVec3};
 use keymaster_core::grips::{Band, Edge, Hold};
+use keymaster_core::inlay::inlay;
 use keymaster_core::joints::{self, Joint, Kind, Settings, Shape, FILAMENT, RESIN};
 use keymaster_core::mesh::{box_mesh, TriMesh};
 use keymaster_core::pocket::{self, Form};
@@ -568,4 +569,138 @@ fn the_tip_of_a_key_can_be_shaped() {
             }
         }
     }
+}
+
+/// Something painted and let into the rest behind a wall that follows the seam: a pad on a ball, a
+/// knob on a panel, a pad on a pipe, and a patch of a ball that gets a level floor.
+fn curved(s: &Settings, which: &str) -> Open {
+    let pipe = || tube(&[(DVec3::X * -30.0, 12.0), (DVec3::X * 30.0, 12.0)], 60);
+    let with = |m: TriMesh, z: f64, r: f64, n: usize| solid::combine(&m, &[ball(DVec3::Z * z, r, n)], &[]).unwrap();
+    type On = fn(DVec3) -> bool;
+    let (m, on): (TriMesh, On) = match which {
+        "ball" => (with(ball(DVec3::ZERO, 20.0, 60), 9.0, 13.0, 60), |c| c.length() > 20.01 && c.z > 0.0),
+        "knob" => (with(box_mesh(DVec3::new(-20.0, -20.0, -10.0), DVec3::new(20.0, 20.0, 0.0)), -0.6, 7.0, 40), |c| c.z > 1e-7 && c.truncate().length() < 7.1),
+        "pipe" => (with(pipe(), 3.0, 11.0, 60), |c| c.z > 0.0 && c.y.hypot(c.z) > 12.01),
+        _ => (ball(DVec3::ZERO, 20.0, 60), |c| c.normalize().z > 0.9),
+    };
+    let from = Surface::new(m);
+    let from = from.refine(|_, _| 2.0, &mut vec![false; from.m.t.len()]).map_or(from, Surface::new);
+    let mask: Vec<bool> = (0..from.m.t.len()).map(|t| on(from.m.centroid(t))).collect();
+    let (mut p, _) = cut_painted(&from, &from.seam_moved(&mask, 3, 0.0)).unwrap();
+    assert_eq!(p.faces.len(), 1, "{which}");
+    let r = Recess { depth: s.recess, gap: s.gap, wall: s.thinnest };
+    if which == "patch" {
+        let piece = p.positive.iter().position(|p| *p).unwrap();
+        inlay(&mut p, piece, &from.m, &from.tree, &Recess { depth: 3.0, ..r }).unwrap();
+    } else {
+        recess(&mut p, &from.m, &from.tree, &r);
+    }
+    assert!(p.faces[0].fill.is_some(), "{which}: no recess");
+    let joints = joints::place(&from.m, &from.tree, &p.faces, s);
+    let built = joints::build(&p, &joints, s);
+    let f = &p.faces[0];
+    let contact = Contact::new(f, joints, s);
+    Open { whole: from.m, parts: vec![built.parts[f.a].clone(), built.parts[f.b].clone()], contact, seam: built.seams[0].clone() }
+}
+
+/// The same with its recess made a pocket that can be changed.
+fn worked(o: &Open) -> Bench {
+    let b = bench(o).worked(&[]);
+    assert!(!b.contact.face.sunk.as_ref().unwrap().raw());
+    b
+}
+
+/// The brush reaches the wall of such a pocket.
+fn shapes_up_to_the_wall(name: &str, s: &Settings) {
+    let o = curved(s, name);
+    let b = worked(&o);
+    near(b.whole.volume(), o.whole.volume(), 0.3, name);
+    let edge = b.contact.face.outline[0].iter().copied().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    let (at, near_wall) = (edge - DVec2::X * 1.5, edge - DVec2::X * 0.4);
+    for by in [0.3, -0.3] {
+        let mut t = b.start.t.clone();
+        for i in 0..10 {
+            b.dab(&mut t, Brush::Push, at + DVec2::Y * (i as f64 * 0.4 - 2.0), 2.0, by);
+        }
+        let now = b.settled(&t);
+        let spot = (0..now.len()).min_by(|p, q| b.start.node(*p).distance(near_wall).total_cmp(&b.start.node(*q).distance(near_wall))).unwrap();
+        println!("{name} {} {by}: {} of {}", s.gap, now[spot], now.iter().map(|t| t.abs()).fold(0.0, f64::max));
+        // Under the ends of the pad on the pipe the floor is too steep.
+        assert!(now[spot].abs() > 0.1 || name == "pipe", "{name} {by}: a flat rim stays");
+        let n = b.build(&t, &o.contact.joints, s).unwrap();
+        right(&o.whole, &n, &format!("{name} {by}"));
+        let again = Bench::open(&n.parts[0], &n.parts[1], &n.contact, &n.seam, &[]).unwrap();
+        near(again.whole.volume(), o.whole.volume(), 0.5, name);
+    }
+}
+
+/// Its size, depth, walls and gap can be changed like those of any other pocket, and back. Half of
+/// it is tried in resin and the rest in filament, which takes half as long.
+fn changes_like_any_pocket(name: &str) {
+    let of = |s: &Settings, half: usize| {
+        let o = curved(s, name);
+        let b = worked(&o);
+        let limits = b.limits().unwrap();
+        let was = b.contact.face.sunk.as_ref().unwrap().form.clone();
+        println!("{name} {}: deep {:.2} lean {:.1} size {:?}", s.gap, was.deep, was.lean(), was.size());
+        assert_eq!(limits.allow(&was), Ok(()), "{name}");
+        let (long, wide) = was.size();
+        let small = was.sized(long - 2.0, wide - 2.0);
+        let all = [
+            ("deeper", small.as_deep(was.deep * 1.2)),
+            ("shallower", was.as_deep(was.deep * 0.7)),
+            ("upright", small.leaning(0.0)),
+            ("leaning", Form { gap: was.gap + 0.1, ..small.leaning(20.0) }),
+        ];
+        for (what, form) in all.iter().skip(half).step_by(2) {
+            assert_eq!(limits.allow(form), Ok(()), "{name} {what}");
+            let what = format!("{name} {} {what}", s.gap);
+            let t = b.settled(&strokes(&b, 3.0));
+            let (next, t) = b.walled(form, &t, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            near(next.whole.volume(), o.whole.volume(), 0.4, &what);
+            let n = next.build(&t, &o.contact.joints, s).unwrap();
+            right(&o.whole, &n, &what);
+            // And back where it was.
+            let next = Bench::open(&n.parts[0], &n.parts[1], &n.contact, &n.seam, &[]).unwrap();
+            let (next, t) = next.walled(&was, &next.start.t, &[]).unwrap_or_else(|e| panic!("{what}, back: {e}"));
+            right(&o.whole, &next.build(&t, &o.contact.joints, s).unwrap(), &what);
+        }
+    };
+    let [a, b] = materials();
+    rayon::join(|| of(&a, 0), || of(&b, 1));
+}
+
+#[test]
+fn a_curved_pocket_on_a_ball_can_be_shaped() {
+    shapes_up_to_the_wall("ball", &materials()[0]);
+}
+
+#[test]
+fn a_curved_pocket_on_a_panel_can_be_shaped() {
+    shapes_up_to_the_wall("knob", &materials()[1]);
+}
+
+#[test]
+fn a_curved_pocket_on_a_pipe_can_be_shaped() {
+    shapes_up_to_the_wall("pipe", &materials()[0]);
+}
+
+#[test]
+fn an_inlay_can_be_shaped() {
+    shapes_up_to_the_wall("patch", &materials()[1]);
+}
+
+#[test]
+fn a_curved_pocket_on_a_ball_can_be_changed() {
+    changes_like_any_pocket("ball");
+}
+
+#[test]
+fn a_curved_pocket_on_a_panel_can_be_changed() {
+    changes_like_any_pocket("knob");
+}
+
+#[test]
+fn an_inlay_can_be_changed() {
+    changes_like_any_pocket("patch");
 }

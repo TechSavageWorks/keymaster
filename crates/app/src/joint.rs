@@ -251,7 +251,7 @@ fn plain(l: &[Arc<Seam>]) -> Vec<&Seam> {
 }
 
 fn form(f: &CutFace) -> Option<Form> {
-    f.sunk.as_ref().map(|s| s.form.clone())
+    f.sunk.as_ref().filter(|s| !s.raw()).map(|s| s.form.clone())
 }
 
 fn open(a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<Box<Open>, String> {
@@ -262,8 +262,9 @@ fn open(a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<B
             others.push(s.clone());
         }
     }
-    let bench = Arc::new(Bench::open(a.mesh(), b.mesh(), c, &link.seam, &plain(&others))?);
-    let look = Look::new(&c.face, longest(&c.joints), right);
+    let bench = Arc::new(Bench::open(a.mesh(), b.mesh(), c, &link.seam, &plain(&others))?.worked(&plain(&others)));
+    let face = &bench.contact.face;
+    let look = Look::new(face, longest(&c.joints), right);
     let t = bench.start.t.clone();
     let view = |m: &TriMesh, i: usize| Arc::new(Shown::new(m, i, &bench, &t, c.settings.gap, &look));
     let bare = [0, 1].map(|i| view(bench.bare(i), i));
@@ -280,7 +281,7 @@ fn open(a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<B
         wished: c.joints.clone(),
         grab: DVec2::ZERO,
         held: None,
-        form: form(&c.face),
+        form: form(face),
         limits: bench.limits().map(Arc::new),
         stop: None,
         eased: false,
@@ -451,6 +452,23 @@ pub fn tried(mut parts: Vec<Part>, seed: usize, edges: bool) -> (Vec<Part>, Vec<
                 }
             };
             let opened = t.elapsed().as_secs_f64();
+            // Which kind of joint it is: one that follows a curved seam is made a pocket on opening.
+            let face = &s.link.contact.face;
+            let kind = match (&face.sunk, &o.form) {
+                (Some(k), Some(_)) if k.raw() => "CURVED pocket",
+                (Some(k), None) if k.raw() => "CURVED, NOT MADE",
+                (Some(_), _) => "flat pocket",
+                (None, _) if face.fill.is_some() => "recess without a pocket",
+                _ => "plain",
+            };
+            let why = |o: &Open| o.joints.iter().map(|j| format!("{:.1} wide {:.1} long {}", j.width, j.length, j.problem.unwrap_or("good"))).collect::<Vec<_>>().join(", ");
+            let was = why(&o);
+            o.reshape();
+            let stuck = |o: &Open| o.limits.as_ref().zip(o.form.as_ref()).and_then(|(l, f)| l.allow(f).err());
+            if let Some(why) = stuck(&o) {
+                said.push(format!("STUCK from the start: {why}"));
+            }
+            said.push(format!("{kind}, opened {opened:.1}s, keys {was} then {}", why(&o)));
             let room = o.bench.room();
             if room < 0.9 {
                 said.push(format!("NO ROOM on {:.0}% of the face", 100.0 - room * 100.0));
@@ -459,7 +477,8 @@ pub fn tried(mut parts: Vec<Part>, seed: usize, edges: bool) -> (Vec<Part>, Vec<
             let size = o.look.size;
             // EDIT=edge moves only the outer edges.
             let only = std::env::var("EDIT").is_ok_and(|e| e == "edge");
-            for i in 0..if only { 0 } else { 6 } {
+            let calm = std::env::var("CALM").is_ok();
+            for i in 0..if only || calm { 0 } else { 6 } {
                 if free.is_empty() {
                     said.push("nothing to shape".into());
                     break;
@@ -535,6 +554,8 @@ pub fn tried(mut parts: Vec<Part>, seed: usize, edges: bool) -> (Vec<Part>, Vec<
                     let high = p.made.t.iter().fold((0.0f64, 0.0f64), |r, t| (r.0.min(*t), r.1.max(*t)));
                     let kept = p.made.joints.iter().filter(|j| j.problem.is_none()).count();
                     said.push(format!("{round}: shaped {:.2} to {:.2}, keys {} then {keep} then {kept}, opened {opened:.1}s built {:.1}s", high.0, high.1, s.link.contact.joints.len(), t.elapsed().as_secs_f64()));
+                    let lap = keymaster_core::solid::common(p.parts[0].mesh(), p.parts[1].mesh()).unwrap_or_default();
+                    said.push(format!("in each other {:.4} at {:.1} over {:.2}, face {:?}", lap.volume(), lap.bounds().center(), lap.bounds().size(), o.look.frame));
                     let [a, b] = p.parts;
                     (parts[at[0]], parts[at[1]]) = (a, b);
                 }
