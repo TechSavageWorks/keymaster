@@ -3,6 +3,9 @@
 //! The outline itself stays as fine as it is. A few of its corners are the points a person can
 //! drag, and what lies between two of them goes along: a straight side stays straight, a curve
 //! stays a curve.
+//!
+//! A `Band` is the wall between two such outlines, the edge at its foot and the one at its end.
+//! Its two edges have the same points, so either can be moved by itself to give the wall a slope.
 
 use crate::cap;
 use glam::DVec2;
@@ -10,7 +13,7 @@ use glam::DVec2;
 /// Most points to offer at first. A person can add more.
 const MOST: usize = 12;
 /// How far the line through the points may be from the outline, against its size.
-const NEAR: f64 = 0.05;
+const NEAR: f64 = 0.075;
 /// A stretch this much off its chord is a curve, against its length.
 const CURVED: f64 = 0.06;
 /// Sharpest corner that can be made. A sharper one breaks off, or doesn't print.
@@ -169,6 +172,53 @@ impl Line {
         true
     }
 
+    /// The side between two points that a spot is closest to, and how far away it is.
+    pub(crate) fn side(&self, p: DVec2) -> (usize, f64) {
+        let far = |k: usize| self.stretch(k).windows(2).map(|w| cap::seg_dist(p, self.at[w[0]], self.at[w[1]])).fold(f64::INFINITY, f64::min);
+        (0..self.grips.len()).map(|k| (k, far(k))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((0, 0.0))
+    }
+
+    /// Every corner this much further in. Each point goes to where its two sides meet then, and
+    /// what lies between two points goes along with them.
+    pub(crate) fn inset(&self, by: f64) -> Vec<DVec2> {
+        if by == 0.0 {
+            return self.at.clone();
+        }
+        self.shifted(&self.steps(&vec![by; self.grips.len()]))
+    }
+
+    /// How each point moves when every side goes in by its own amount.
+    fn steps(&self, by: &[f64]) -> Vec<DVec2> {
+        let n = self.at.len();
+        // Outlines have the inside on their left, holes in them on their right, and both get
+        // smaller for what goes in.
+        let inward = |a: usize, b: usize| (self.at[b] - self.at[a]).perp().normalize_or_zero();
+        let away = |i: usize, up: bool| (1..n).map(|k| if up { (i + k) % n } else { (i + n - k) % n }).find(|k| self.at[*k].distance(self.at[i]) > 1e-9).unwrap_or(i);
+        let m = self.grips.len();
+        (0..m)
+            .map(|k| {
+                let g = self.grips[k];
+                let (u, v) = (inward(away(g, false), g), inward(g, away(g, true)));
+                let (a, b) = (by[(k + m - 1) % m], by[k]);
+                // Where the two sides meet once both have moved.
+                let across = u.perp_dot(v);
+                if across.abs() < 0.3 { (u * a + v * b) / (1.0 + u.dot(v)).max(0.3) } else { (v.perp() * -a + u.perp() * b) / across }
+            })
+            .collect()
+    }
+
+    /// Every point moved, and what lies between along with them.
+    fn shifted(&self, step: &[DVec2]) -> Vec<DVec2> {
+        let mut out = self.at.clone();
+        for k in 0..self.grips.len() {
+            let s = self.stretch(k);
+            let along = self.along(&s);
+            let (a, b) = (step[k], step[(k + 1) % self.grips.len()]);
+            (0..s.len()).for_each(|i| out[s[i]] = self.at[s[i]] + a.lerp(b, along[i] / along[along.len() - 1].max(1e-12)));
+        }
+        out
+    }
+
     pub fn moved(&self, by: DVec2) -> Line {
         Line { at: self.at.iter().map(|p| *p + by).collect(), grips: self.grips.clone() }
     }
@@ -178,12 +228,169 @@ impl Line {
     }
 }
 
-/// The spot from which the whole outline is seen best, and how far the closest side runs past it.
-/// Less than 0 where no spot sees all of it.
-pub(crate) fn seen_from(l: &[DVec2]) -> (DVec2, f64) {
+/// One of the two edges of a wall.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edge {
+    /// Where it starts: at the foot of a key, or at the rim of a pocket.
+    Base,
+    /// Where it ends: at the tip of a key, or at the floor of a pocket.
+    Top,
+}
+
+/// The wall round a key or a pocket. Seen along the way it goes, `top` never lies outside of
+/// `base`, or the parts could not come off each other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Band {
+    pub base: Line,
+    /// The other edge, with a corner for every one of `base`.
+    pub top: Vec<DVec2>,
+}
+
+impl Band {
+    pub fn straight(base: Line) -> Band {
+        Band { top: base.at.clone(), base }
+    }
+
+    /// The wall as steep as this: the far edge is so much further in all round.
+    pub fn leaning(&self, by: f64) -> Band {
+        Band { base: self.base.clone(), top: self.base.inset(by) }
+    }
+
+    /// Each side this much further in, both edges alike.
+    pub(crate) fn moved_in(&self, by: &[f64]) -> Band {
+        let step = self.base.steps(by);
+        Band { base: Line { at: self.base.shifted(&step), grips: self.base.grips.clone() }, top: self.edge(Edge::Top).shifted(&step) }
+    }
+
+    /// How much further in the far edge is, on average.
+    pub fn lean(&self) -> f64 {
+        let n = self.top.len();
+        let off = |i: &usize| (0..n).map(|k| cap::seg_dist(self.top[*i], self.base.at[k], self.base.at[(k + 1) % n])).fold(f64::INFINITY, f64::min);
+        self.base.grips.iter().map(off).sum::<f64>() / self.base.grips.len() as f64
+    }
+
+    pub fn upright(&self) -> bool {
+        self.top == self.base.at
+    }
+
+    pub fn edge(&self, e: Edge) -> Line {
+        match e {
+            Edge::Base => self.base.clone(),
+            Edge::Top => Line { at: self.top.clone(), grips: self.base.grips.clone() },
+        }
+    }
+
+    /// Everything there is to take hold of on an edge, and where.
+    pub fn holds(&self, e: Edge) -> Vec<(Hold, DVec2)> {
+        let l = self.edge(e);
+        let points = l.grips.iter().enumerate().map(|(k, g)| (Hold::Point(k), l.at[*g]));
+        let middles = (0..l.grips.len()).filter_map(|k| Some((Hold::After(k), l.at[self.base.middle(k)?])));
+        points.chain(middles).collect()
+    }
+
+    /// With one point of an edge moved. Pulling at the foot takes the whole side along, unless it
+    /// is to go `alone`. The other edge always comes along where the wall would hang over.
+    pub fn pulled(&self, e: Edge, hold: Hold, by: DVec2, alone: bool) -> Option<Band> {
+        let mut b = self.clone();
+        let hold = match hold {
+            Hold::After(k) => {
+                b.base.grips.insert(k + 1, self.base.middle(k)?);
+                Hold::Point(k + 1)
+            }
+            h => h,
+        };
+        let with = |k: f64| {
+            let (base, top) = if e == Edge::Base { (1.0, k) } else { (k, 1.0) };
+            Band { base: b.base.pulled(hold, by * base), top: b.edge(Edge::Top).pulled(hold, by * top).at }
+        };
+        if e == Edge::Base && !alone {
+            return Some(with(1.0)).filter(|b| b.slides());
+        }
+        if with(0.0).slides() {
+            return Some(with(0.0));
+        }
+        let (mut lo, mut hi) = (0.0, 1.0);
+        if !with(1.0).slides() {
+            return None;
+        }
+        for _ in 0..12 {
+            let m = (lo + hi) / 2.0;
+            if with(m).slides() { hi = m } else { lo = m }
+        }
+        Some(with(hi))
+    }
+
+    /// Without one of its points, on both edges.
+    pub fn without(&self, k: usize) -> Option<Band> {
+        let top = self.edge(Edge::Top).without(k)?.at;
+        Some(Band { base: self.base.without(k)?, top })
+    }
+
+    /// Whether nothing of the wall hangs over.
+    pub fn slides(&self) -> bool {
+        let (r, f) = (&self.base.at, &self.top);
+        let n = r.len();
+        let size = r.iter().map(|p| p.distance(r[0])).fold(0.0, f64::max);
+        (0..n).all(|i| {
+            let k = (i + 1) % n;
+            let over = |a: DVec2, b: DVec2, c: DVec2| (b - a).perp_dot(c - a) < -1e-9 * size * size;
+            !over(r[i], r[k], f[k]) && !over(r[i], f[k], f[i])
+        })
+    }
+
+    /// Both edges can be made, and the parts still come off each other.
+    pub fn good(&self, least: f64) -> bool {
+        self.slides() && self.base.good(least) && (self.upright() || self.edge(Edge::Top).good(least))
+    }
+
+    /// The same with something done to every corner.
+    pub fn map(&self, to: impl Fn(DVec2) -> DVec2) -> Band {
+        Band { base: Line { at: self.base.at.iter().map(|p| to(*p)).collect(), grips: self.base.grips.clone() }, top: self.top.iter().map(|p| to(*p)).collect() }
+    }
+
+    /// The two edges with their corners rounded.
+    pub fn rounded(&self, r: f64) -> [Vec<DVec2>; 2] {
+        [rounded(&self.base.at, r, &self.base.at), rounded(&self.base.at, r, &self.top)]
+    }
+}
+
+/// `of` with corners as round as `r`, about, where the outline it belongs to has them. Every spot
+/// becomes the mean of what is that close to it along the outline, which leaves straight sides
+/// alone and keeps every corner's place in the list.
+pub(crate) fn rounded(l: &[DVec2], r: f64, of: &[DVec2]) -> Vec<DVec2> {
     let n = l.len();
+    // Along the outline to each corner, and the sum of all that comes before it.
+    let (mut along, mut sum) = (vec![0.0], vec![DVec2::ZERO]);
+    for i in 0..n {
+        let k = (i + 1) % n;
+        let d = l[i].distance(l[k]);
+        along.push(along[i] + d);
+        sum.push(sum[i] + (of[i] + of[k]) * d / 2.0);
+    }
+    let round = along[n];
+    // More than this would no longer be a corner.
+    let r = r.min(round / 8.0);
+    if r < 1e-6 {
+        return of.to_vec();
+    }
+    let upto = |s: f64| {
+        let (turns, s) = ((s / round).floor(), s.rem_euclid(round));
+        let i = along.partition_point(|a| *a <= s).clamp(1, n) - 1;
+        let d = along[i + 1] - along[i];
+        let t = if d > 0.0 { (s - along[i]) / d } else { 0.0 };
+        let (a, b) = (of[i], of[(i + 1) % n]);
+        sum[n] * turns + sum[i] + (a + a.lerp(b, t)) * (s - along[i]) / 2.0
+    };
+    (0..n).map(|i| (upto(along[i] + r) - upto(along[i] - r)) / (2.0 * r)).collect()
+}
+
+/// The spot from which the whole outline is seen best, and all of `more`, and how far the closest
+/// side runs past it.
+/// Less than 0 where no spot sees all of it.
+pub(crate) fn seen_from(l: &[DVec2], more: &[DVec2]) -> (DVec2, f64) {
     let turn = cap::signed_area(l).signum();
-    let sides: Vec<(DVec2, DVec2)> = (0..n).map(|i| (l[i], (l[(i + 1) % n] - l[i]).normalize_or_zero() * turn)).filter(|s| s.1 != DVec2::ZERO).collect();
+    let sides = |l: &[DVec2]| -> Vec<(DVec2, DVec2)> { (0..l.len()).map(|i| (l[i], (l[(i + 1) % l.len()] - l[i]).normalize_or_zero() * turn)).filter(|s| s.1 != DVec2::ZERO).collect() };
+    let sides = [sides(l), sides(more)].concat();
     let room = |p: DVec2| sides.iter().map(|(a, d)| d.perp_dot(p - *a)).fold(f64::INFINITY, f64::min);
     // It only rises toward the best one, so looking around is enough.
     let size = l.iter().map(|p| p.distance(l[0])).fold(0.0, f64::max);
@@ -257,6 +464,6 @@ mod tests {
         assert_eq!(more.without(k + 1).unwrap().grips.len(), 4);
         // Through the side across from it.
         assert!(!l.pulled(Hold::Point(k), DVec2::splat(-14.0)).good(0.4));
-        assert!(seen_from(&p.at).1 > 3.0);
+        assert!(seen_from(&p.at, &[]).1 > 3.0);
     }
 }

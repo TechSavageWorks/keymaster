@@ -12,11 +12,11 @@ use egui_phosphor::regular as icon;
 use keymaster_core::cap;
 use keymaster_core::cut::CutFace;
 use keymaster_core::glam::{DVec2, DVec3};
-use keymaster_core::grips::{Hold, Line as Rim};
+use keymaster_core::grips::{Edge, Hold};
 use keymaster_core::joints::{self, Joint, Kind, Settings};
 use keymaster_core::laid::{Look, Shown};
 use keymaster_core::mesh::TriMesh;
-use keymaster_core::pocket::Limits;
+use keymaster_core::pocket::{Form, Limits, SHALLOW};
 use keymaster_core::select::Surface;
 use keymaster_core::shape::{Bench, Brush};
 use keymaster_core::solid::Seam;
@@ -54,9 +54,10 @@ pub struct Made {
 /// A point of an outline to drag.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Grip {
-    Key(usize, Hold),
-    /// Of the wall of a pocket, or of what stands in it.
-    Wall(usize, Hold),
+    /// Of a key, at its foot or its tip.
+    Key(usize, Edge, Hold),
+    /// Of the wall of a pocket, or of what stands in it, at the rim or the floor.
+    Wall(usize, Edge, Hold),
 }
 
 impl Grip {
@@ -64,8 +65,8 @@ impl Grip {
     fn now(self) -> Grip {
         let is = |h: Hold| if let Hold::After(k) = h { Hold::Point(k + 1) } else { h };
         match self {
-            Grip::Key(i, h) => Grip::Key(i, is(h)),
-            Grip::Wall(i, h) => Grip::Wall(i, is(h)),
+            Grip::Key(i, e, h) => Grip::Key(i, e, is(h)),
+            Grip::Wall(i, e, h) => Grip::Wall(i, e, is(h)),
         }
     }
 }
@@ -74,7 +75,7 @@ impl Grip {
 struct Held {
     from: DVec2,
     joint: Option<Joint>,
-    walls: Vec<Rim>,
+    form: Option<Form>,
 }
 
 /// A point on the screen.
@@ -94,6 +95,7 @@ pub struct Pair {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
     Face,
+    Pocket,
     Keys,
 }
 
@@ -130,9 +132,13 @@ pub struct Open {
     /// From the pointer to the middle of the key it moves.
     grab: DVec2,
     held: Option<Held>,
-    /// The walls of the pocket, and where they may go.
-    walls: Vec<Rim>,
+    /// What the pocket looks like, and how far it may go.
+    form: Option<Form>,
     limits: Option<Arc<Limits>>,
+    /// Why the last change stopped before it got where it was to go.
+    stop: Option<&'static str>,
+    /// Whether a wall of the pocket was moved in to make it deeper.
+    eased: bool,
     /// Seams of other joints between these two parts.
     others: Vec<Arc<Seam>>,
     /// The cut face as it is now, for placing keys on it.
@@ -183,7 +189,7 @@ pub struct Joinery {
     epoch: u64,
 }
 
-const MOVING: &str = "Moving the wall in both parts";
+const MOVING: &str = "Changing the pocket in both parts";
 const NOTHING_HERE: &str = "The keys here were made too close to something else.";
 
 /// The joints between parts that can be opened.
@@ -237,8 +243,8 @@ fn plain(l: &[Arc<Seam>]) -> Vec<&Seam> {
     l.iter().map(|s| s.as_ref()).collect()
 }
 
-fn walls(f: &CutFace) -> Vec<Rim> {
-    f.sunk.as_ref().map_or(vec![], |s| s.walls.clone())
+fn form(f: &CutFace) -> Option<Form> {
+    f.sunk.as_ref().map(|s| s.form.clone())
 }
 
 fn open(a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<Box<Open>, String> {
@@ -267,8 +273,10 @@ fn open(a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch: u64) -> Result<B
         wished: c.joints.clone(),
         grab: DVec2::ZERO,
         held: None,
-        walls: walls(&c.face),
+        form: form(&c.face),
         limits: bench.limits().map(Arc::new),
+        stop: None,
+        eased: false,
         others,
         room: Default::default(),
         made: vec![now.clone()],
@@ -293,14 +301,14 @@ struct Change {
     t: Vec<f64>,
     joints: Vec<Joint>,
     settings: Settings,
-    walls: Vec<Rim>,
+    form: Option<Form>,
     others: Vec<Arc<Seam>>,
 }
 
 /// Both parts with a new shape and keys, from the ones that are there now.
 fn build(mut c: Change, old: &Link, [a, b]: [&Part; 2]) -> Result<Box<Pair>, String> {
-    if c.walls != walls(&c.bench.contact.face) {
-        let (next, t) = c.bench.walled(&c.walls, &c.t, &plain(&c.others))?;
+    if let Some(f) = c.form.as_ref().filter(|f| Some(*f) != form(&c.bench.contact.face).as_ref()) {
+        let (next, t) = c.bench.walled(f, &c.t, &plain(&c.others))?;
         let face = next.face(&next.settled(&t));
         c.joints = joints::fitted(&next.whole, &next.tree, std::slice::from_ref(&face), &c.joints, &c.settings);
         c.bare = [0, 1].map(|i| Arc::new(Shown::new(next.bare(i), i, &next, &next.start.t, c.settings.gap, &c.look)));
@@ -338,7 +346,7 @@ fn build(mut c: Change, old: &Link, [a, b]: [&Part; 2]) -> Result<Box<Pair>, Str
 }
 
 /// Changes every joint of finished parts as a person might: strokes that raise, carve and smooth,
-/// then a key that is moved, turned and reshaped, then the walls of the pocket. Twice, with the joint closed in between. For
+/// then a key that is moved, turned and reshaped, then the pocket. Twice, with the joint closed in between. For
 /// `--review` and tests. Says what couldn't be done.
 pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
     let mut said = Vec::new();
@@ -394,31 +402,48 @@ pub fn tried(mut parts: Vec<Part>, seed: usize) -> (Vec<Part>, Vec<String>) {
                 o.wished = o.joints.clone();
                 o.reshape();
             }
-            // Two points of a key, then two of the walls of the pocket.
+            // Two points of a key, then the pocket's numbers and two of its points.
             let mut pulled = (0, 0);
+            if let Some(j) = o.joints.first_mut().filter(|j| j.rail == 0.0) {
+                (j.lean, j.corner) = (Some(dice() * 20.0), dice() * j.width * 0.3);
+                o.wished = o.joints.clone();
+                o.reshape();
+            }
+            if let Some(f) = o.form.clone() {
+                let (long, wide) = f.size();
+                let (deep, lean, corner) = (f.deep * (0.6 + 2.0 * dice()), dice() * 30.0, dice() * 0.3 * wide);
+                let by = (0.8 + 0.3 * dice(), 0.8 + 0.3 * dice());
+                o.deepen(deep);
+                let f = o.form.clone().unwrap();
+                o.reform(|k| f.sized(long * (1.0 + (by.0 - 1.0) * k), wide * (1.0 + (by.1 - 1.0) * k)));
+                let f = o.form.clone().unwrap();
+                o.reform(|k| Form { corner: corner * k, ..f.leaning(lean * k) });
+                let f = o.form.as_ref().unwrap();
+                said.push(format!("pocket {:.2} deep, {:.0} degrees, {:.2} round, {:.1} by {:.1} of {long:.1} by {wide:.1}", f.deep, f.lean(), f.corner, f.size().0, f.size().1));
+            }
             for i in 0..4 {
                 let k = (dice() * 97.0) as usize;
                 let way = DVec2::from_angle(dice() * 6.3) * size * (0.03 + 0.12 * dice());
+                let (edge, alone) = (if dice() < 0.5 { Edge::Base } else { Edge::Top }, dice() < 0.3);
                 let g = if i < 2 {
-                    let Some(l) = o.joints.first().filter(|j| j.problem.is_none()).and_then(|j| j.line(&o.settings)) else { continue };
-                    let h = l.holds();
-                    Grip::Key(0, h[k % h.len()].0)
+                    let Some(b) = o.joints.first().filter(|j| j.problem.is_none()).and_then(|j| j.band(&o.settings)) else { continue };
+                    let edge = if o.settings.kind == Kind::Peg { edge } else { Edge::Base };
+                    let h = b.holds(edge);
+                    Grip::Key(0, edge, h[k % h.len()].0)
                 } else {
-                    if o.limits.is_none() || o.walls.is_empty() {
-                        continue;
-                    }
-                    let w = k % o.walls.len();
-                    let h = o.walls[w].holds();
-                    Grip::Wall(w, h[k % h.len()].0)
+                    let Some(f) = &o.form else { continue };
+                    let w = k % f.walls.len();
+                    let h = f.walls[w].holds(edge);
+                    Grip::Wall(w, edge, h[k % h.len()].0)
                 };
-                let was = (o.joints.clone(), o.walls.clone());
+                let was = (o.joints.clone(), o.form.clone());
                 o.hold(g, DVec2::ZERO);
-                o.pull(g, way);
+                o.pull(g, way, alone);
                 o.held = None;
                 pulled.0 += (was.0 != o.joints) as usize;
-                pulled.1 += (was.1 != o.walls) as usize;
+                pulled.1 += (was.1 != o.form) as usize;
             }
-            said.push(format!("pulled {} on the key, {} on the walls{}", pulled.0, pulled.1, if o.limits.is_none() { ", no walls" } else { "" }));
+            said.push(format!("pulled {} on the key, {} on the walls{}", pulled.0, pulled.1, if o.form.is_none() { ", no walls" } else { "" }));
             let t = std::time::Instant::now();
             match build(o.change(), &s.link, [&a, &b]) {
                 Err(e) => said.push(format!("NOT BUILT {e}")),
@@ -462,8 +487,32 @@ impl Open {
         self.joints != self.now.joints || self.settings != self.now.settings
     }
 
-    fn walls_moved(&self) -> bool {
-        self.walls != walls(&self.bench.contact.face)
+    fn pocket_changed(&self) -> bool {
+        self.form != form(&self.bench.contact.face)
+    }
+
+    /// Another depth. Where a wall would get too thin for it, that wall moves in.
+    fn deepen(&mut self, deep: f64) {
+        let (Some(limits), Some(f)) = (self.limits.clone(), self.form.clone()) else { return };
+        let to = f.as_deep(deep);
+        if limits.allow(&to).is_err() {
+            if let Some(f) = limits.eased(&to) {
+                (self.form, self.stop) = (Some(f), None);
+                self.eased = true;
+                return;
+            }
+        }
+        self.reform(|k| f.toward(&to, k));
+    }
+
+    /// Changes the pocket as far as that goes, all of it at 1.
+    fn reform(&mut self, to: impl Fn(f64) -> Form) {
+        let Some(limits) = self.limits.clone() else { return };
+        self.eased = false;
+        self.stop = limits.allow(&to(1.0)).err();
+        if let Some(f) = furthest(|k| Some(to(k)).filter(|f| limits.allow(f).is_ok())) {
+            self.form = Some(f);
+        }
     }
 
     fn change(&self) -> Change {
@@ -474,48 +523,65 @@ impl Open {
             t: self.t.clone(),
             joints: self.joints.clone(),
             settings: self.settings.clone(),
-            walls: self.walls.clone(),
+            form: self.form.clone(),
             others: self.others.clone(),
         }
     }
 
     /// Takes hold of a point.
     fn hold(&mut self, g: Grip, from: DVec2) {
-        let joint = if let Grip::Key(i, _) = g { self.joints.get(i).cloned() } else { None };
-        self.held = Some(Held { from, joint, walls: self.walls.clone() });
+        let joint = if let Grip::Key(i, ..) = g { self.joints.get(i).cloned() } else { None };
+        self.held = Some(Held { from, joint, form: self.form.clone() });
+        self.stop = None;
     }
 
-    /// Moves the point that is held as far this way as the walls round it allow.
-    fn pull(&mut self, g: Grip, to: DVec2) {
+    /// Moves the point that is held as far this way as there is room. At the foot of a key and at
+    /// the rim of a pocket that takes the whole side along, unless only the edge is to move.
+    fn pull(&mut self, g: Grip, to: DVec2, alone: bool) {
         let Some(h) = &self.held else { return };
         let by = to - h.from;
         match g {
-            Grip::Key(i, hold) => {
-                let Some(j) = &h.joint else { return };
-                let Some(line) = j.line(&self.settings) else { return };
+            Grip::Key(i, edge, hold) => {
+                let Some(j) = h.joint.clone() else { return };
+                let Some(band) = j.band(&self.settings) else { return };
                 let turn = DVec2::from_angle(-j.angle);
-                let at = |k: f64| {
+                // A tip that was never touched goes on following the foot.
+                let plain = edge == Edge::Base && j.tip.is_none() && (!alone || self.settings.kind != Kind::Peg);
+                let made = |k: f64| {
+                    let b = band.pulled(edge, hold, turn.rotate(by * k), alone && !plain)?;
+                    let new = if plain { j.with_line(&b.base, &self.settings) } else { j.with_band(&b, &self.settings) }?;
                     let mut all = self.joints.clone();
-                    all[i] = j.with_line(&line.pulled(hold, turn.rotate(by * k)), &self.settings)?;
+                    all[i] = new;
                     joints::check_all(&self.bench.whole, &self.bench.tree, std::slice::from_ref(&self.face), &mut all, &self.settings);
-                    (all[i].problem.is_none() || j.problem.is_some()).then_some(all)
+                    Some(all)
                 };
-                if let Some(all) = furthest(at) {
+                let good = |all: &Vec<Joint>| all[i].problem.is_none() || j.problem.is_some();
+                let stop = match made(1.0) {
+                    None => Some("the key would get too thin or too sharp"),
+                    Some(all) if !good(&all) => Some(match all[i].problem {
+                        Some("Overlaps another key") => "it would touch another key",
+                        _ => "a wall would get too thin",
+                    }),
+                    _ => None,
+                };
+                if let Some(all) = furthest(|k| made(k).filter(good)) {
                     self.joints = all;
                     self.wished = self.joints.clone();
                     self.meshes = None;
                 }
+                self.stop = stop;
             }
-            Grip::Wall(k, hold) => {
-                let Some(limits) = &self.limits else { return };
-                let at = |by_k: f64| {
-                    let mut all = h.walls.clone();
-                    all[k] = all[k].pulled(hold, by * by_k);
-                    limits.allow(&all).then_some(all)
-                };
-                if let Some(all) = furthest(at) {
-                    self.walls = all;
-                }
+            Grip::Wall(w, edge, hold) => {
+                let Some(f) = h.form.clone() else { return };
+                self.reform(|k| {
+                    let mut f = f.clone();
+                    // One that can't be made is nowhere allowed.
+                    match f.walls[w].pulled(edge, hold, by * k, alone) {
+                        Some(b) => f.walls[w] = b,
+                        None => f.deep = 0.0,
+                    }
+                    f
+                });
             }
         }
     }
@@ -523,16 +589,64 @@ impl Open {
     /// Every point to drag: where it is on the plane of the face and how high.
     fn points(&self) -> Vec<(Grip, DVec2, f64)> {
         let mut out = Vec::new();
-        if let Some(i) = self.picked.filter(|i| *i < self.joints.len()) {
+        if let Some(i) = self.picked.filter(|i| self.mode == Mode::Keys && *i < self.joints.len()) {
             let j = &self.joints[i];
             let turn = DVec2::from_angle(j.angle);
-            let line = j.line(&self.settings).map_or(vec![], |l| l.holds());
-            out.extend(line.into_iter().map(|(h, p)| (Grip::Key(i, h), j.at + turn.rotate(p), self.face.height(j.at + turn.rotate(p)))));
+            if let Some(b) = j.band(&self.settings) {
+                let at = |p: DVec2| j.at + turn.rotate(p);
+                out.extend(b.holds(Edge::Base).into_iter().map(|(h, p)| (Grip::Key(i, Edge::Base, h), at(p), self.face.height(at(p)))));
+                if self.settings.kind == Kind::Peg {
+                    let end = joints::end_of(&self.face, j, &self.settings);
+                    out.extend(b.holds(Edge::Top).into_iter().map(|(h, p)| (Grip::Key(i, Edge::Top, h), at(p), end)));
+                }
+            }
         }
-        if let Some(s) = &self.face.sunk {
-            out.extend(self.walls.iter().enumerate().flat_map(|(k, l)| l.holds().into_iter().map(move |(h, p)| (Grip::Wall(k, h), p, s.ledge(p)))));
+        if let (Mode::Pocket, Some(s), Some(f)) = (self.mode, &self.face.sunk, &self.form) {
+            for (k, b) in f.walls.iter().enumerate() {
+                out.extend(b.holds(Edge::Base).into_iter().map(|(h, p)| (Grip::Wall(k, Edge::Base, h), p, s.ledge(p))));
+                out.extend(b.holds(Edge::Top).into_iter().map(|(h, p)| (Grip::Wall(k, Edge::Top, h), p, s.floor(p, f.deep))));
+            }
         }
         out
+    }
+
+    /// Where a ray meets the parts as they are shown, keys and all: the side, the spot on the
+    /// plane of the face, and how far away it is.
+    fn struck(&self, o: DVec3, d: DVec3) -> Option<(usize, DVec2, f64)> {
+        let back = self.look.turn.inverse();
+        let one = |side: usize| {
+            let (o, d) = if side == 0 { (o, d) } else { (back.transform_point3(o), back.transform_vector3(d)) };
+            let s = &self.now.surfs[side];
+            // Only what is near the joint is shown.
+            let (mut from, size) = (0.0, self.look.size);
+            for _ in 0..8 {
+                let h = s.tree.ray(&s.m, o, d, from, f64::MAX)?;
+                let q = self.look.frame.to_2d(h.p) - self.look.frame.to_2d(self.look.mid);
+                if q.length() < self.look.half.length() && self.look.frame.height(h.p).abs() < size * 2.0 + 10.0 {
+                    return Some((side, self.look.frame.to_2d(h.p), h.t));
+                }
+                from = h.t + 1e-4;
+            }
+            None
+        };
+        match (one(0), one(1)) {
+            (Some(a), Some(b)) => Some(if a.2 < b.2 { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether a part hides a spot from the viewer.
+    fn hidden(&self, eye: DVec3, p: DVec3) -> bool {
+        let away = eye.distance(p);
+        let slack = (self.look.size * 0.006).max(0.12);
+        self.struck(eye, (p - eye) / away).is_some_and(|h| h.2 < away - slack)
+    }
+
+    /// Whether a spot is on the wall of the pocket or on the ledge round it.
+    fn at_wall(&self, p: DVec2) -> bool {
+        let Some(f) = &self.form else { return false };
+        let rim: Vec<Vec<DVec2>> = f.walls.iter().map(|b| b.base.at.clone()).collect();
+        cap::clearance(p, &rim) > -self.look.size * 0.02 && cap::clearance(p, &self.face.outline) <= 0.0
     }
 
     /// The spot under a ray on a plane along the face, this high over it.
@@ -572,7 +686,7 @@ impl Open {
         self.joints = m.joints.clone();
         self.settings = m.settings.clone();
         self.bench = m.bench.clone();
-        self.walls = walls(&self.bench.contact.face);
+        self.form = form(&self.bench.contact.face);
         self.held = None;
         self.wished = self.joints.clone();
         self.face = self.bench.face(&self.t);
@@ -644,7 +758,7 @@ impl Open {
 impl Dot {
     /// Between two points, where a new one can come.
     fn between(&self) -> bool {
-        matches!(self.grip, Grip::Key(_, Hold::After(_)) | Grip::Wall(_, Hold::After(_)))
+        matches!(self.grip, Grip::Key(_, _, Hold::After(_)) | Grip::Wall(_, _, Hold::After(_)))
     }
 }
 
@@ -794,7 +908,7 @@ impl App {
         o.working = true;
         let ticket = Ticket { epoch: o.epoch, want: o.want };
         let change = o.change();
-        if o.walls_moved() {
+        if o.pocket_changed() {
             // The grid that is shaped goes with the walls, so the brush waits for it.
             self.busy = Some(MOVING);
         }
@@ -914,10 +1028,29 @@ impl App {
         }
     }
 
-    pub fn joint_mode(&mut self, keys: bool) {
+    pub fn joint_mode(&mut self, name: &str) {
         if let Some(o) = &mut self.joinery.open {
-            o.enter(if keys { Mode::Keys } else { Mode::Face });
+            o.enter(match name {
+                "keys" => Mode::Keys,
+                "pocket" if o.form.is_some() => Mode::Pocket,
+                _ => Mode::Face,
+            });
         }
+    }
+
+    /// One number of the pocket or of the chosen key, for scripts.
+    pub fn joint_number(&mut self, what: &str, v: f64) {
+        let Some(o) = &mut self.joinery.open else { return };
+        match (what, o.form.clone(), o.picked) {
+            ("depth", ..) => o.deepen(v),
+            ("taper", Some(f), _) => o.reform(|k| f.leaning(v * k)),
+            ("corners", Some(f), _) => o.reform(|k| Form { corner: v * k, ..f.clone() }),
+            ("gap", Some(f), _) => o.reform(|k| Form { gap: f.gap + (v - f.gap) * k, ..f.clone() }),
+            ("key-taper", _, Some(i)) => self.change_joint(|o| (o.joints[i].lean, o.joints[i].tip) = (Some(v), None)),
+            ("key-corners", _, Some(i)) => self.change_joint(|o| o.joints[i].corner = v),
+            _ => return,
+        }
+        self.joint_changed();
     }
 
     /// Where a spot of a cut face is on the screen, for scripts.
@@ -929,8 +1062,9 @@ impl App {
     }
 
     /// Where a point of the chosen key or the pocket is on the screen, for scripts.
-    pub fn joint_point(&self, side: usize, wall: bool, n: usize) -> Option<Pos2> {
-        self.joint_points(self.view).into_iter().filter(|d| d.side == side && matches!(d.grip, Grip::Wall(..)) == wall).nth(n).map(|d| d.at)
+    pub fn joint_point(&self, side: usize, far: bool, n: usize) -> Option<Pos2> {
+        let on = |g: Grip| matches!(g, Grip::Key(_, e, _) | Grip::Wall(_, e, _) if (e == Edge::Top) == far);
+        self.joint_points(self.view).into_iter().filter(|d| d.side == side && on(d.grip)).nth(n).map(|d| d.at)
     }
 
     /// The joint in numbers, for scripts.
@@ -1070,10 +1204,15 @@ impl App {
     fn key_at(&self, rect: Rect, p: Pos2) -> Option<(usize, usize)> {
         self.joint_dot(rect, p).or_else(|| {
             let o = self.joinery.open.as_ref().filter(|o| o.mode == Mode::Keys)?;
-            let (a, d) = self.cam.ray(rect, p);
-            let (side, at) = o.hit(a, d)?;
-            Some((self.key_under(at)?, side))
+            self.key_there(o, rect, p)
         })
+    }
+
+    /// The key whose body or hole is under the pointer.
+    fn key_there(&self, o: &Open, rect: Rect, p: Pos2) -> Option<(usize, usize)> {
+        let (a, d) = self.cam.ray(rect, p);
+        let (side, at) = o.struck(a, d).map(|h| (h.0, h.1)).or_else(|| o.hit(a, d))?;
+        Some((self.key_under(at)?, side))
     }
 
     /// Handles of the chosen key: for turning it and for its width, on each side.
@@ -1103,14 +1242,23 @@ impl App {
         out
     }
 
-    /// Points to drag on the outline of the chosen key and on the walls of the pocket.
+    /// Points to drag on both edges of the chosen key, or of the wall of the pocket. Those behind
+    /// something are left out: without their lines nobody could tell what they belong to.
     fn joint_points(&self, rect: Rect) -> Vec<Dot> {
-        let Some(o) = self.joinery.open.as_ref().filter(|o| o.mode == Mode::Keys) else { return vec![] };
+        let Some(o) = self.joinery.open.as_ref() else { return vec![] };
         let all = o.points();
+        let eye = self.cam.eye();
+        let held = if let Drag::JointPoint(g, side) = self.drag { Some((g.now(), side)) } else { None };
         let mut out = Vec::new();
         for side in 0..2 {
-            let on = |p: DVec2, h: f64| self.cam.project(rect, o.look.seen(side, o.look.frame.at(p, h + if side == 0 { 0.05 } else { -0.05 })));
-            let dots: Vec<Dot> = all.iter().filter_map(|(grip, p, h)| Some(Dot { grip: *grip, side, at: on(*p, *h)? })).collect();
+            let on = |p: DVec2, h: f64| o.look.seen(side, o.look.frame.at(p, h + if side == 0 { 0.05 } else { -0.05 }));
+            // While one is moved, the others would only be in the way.
+            let shown = |g: Grip, p: DVec3| if let Some(h) = held { h == (g, side) } else { !o.hidden(eye, p) };
+            let dot = |(grip, p, h): &(Grip, DVec2, f64)| {
+                let p = on(*p, *h);
+                Some(Dot { grip: *grip, side, at: self.cam.project(rect, p).filter(|_| shown(*grip, p))? })
+            };
+            let dots: Vec<Dot> = all.iter().filter_map(dot).collect();
             let main: Vec<Pos2> = dots.iter().filter(|d| !d.between()).map(|d| d.at).collect();
             // Where they would crowd the others, the ones in between stay away.
             out.extend(dots.into_iter().filter(|d| !d.between() || main.iter().all(|m| m.distance(d.at) > 17.0)));
@@ -1127,18 +1275,20 @@ impl App {
     fn drop_point(&mut self, g: Grip) {
         let Some(o) = &mut self.joinery.open else { return };
         match g {
-            Grip::Key(i, Hold::Point(k)) => {
-                let new = o.joints[i].line(&o.settings).and_then(|l| l.without(k)).and_then(|l| o.joints[i].with_line(&l, &o.settings));
+            Grip::Key(i, _, Hold::Point(k)) => {
+                let j = &o.joints[i];
+                let new = j.band(&o.settings).and_then(|b| b.without(k));
+                let new = new.and_then(|b| if j.tip.is_some() { j.with_band(&b, &o.settings) } else { j.with_line(&b.base, &o.settings) });
                 let Some(new) = new else { return self.say("This point has to stay, or the key gets too thin.", false) };
                 self.change_joint(|o| o.joints[i] = new);
             }
-            Grip::Wall(i, Hold::Point(k)) => {
-                let mut all = o.walls.clone();
-                let new = all[i].without(k).map(|l| all[i] = l);
-                if new.is_none() || !o.limits.as_ref().is_some_and(|l| l.allow(&all)) {
+            Grip::Wall(i, _, Hold::Point(k)) => {
+                let Some(mut f) = o.form.clone() else { return };
+                let new = f.walls[i].without(k).map(|b| f.walls[i] = b);
+                if new.is_none() || !o.limits.as_ref().is_some_and(|l| l.allow(&f).is_ok()) {
                     return self.say("This point has to stay, or a wall gets too thin.", false);
                 }
-                o.walls = all;
+                o.form = Some(f);
             }
             _ => return,
         }
@@ -1264,7 +1414,7 @@ impl App {
                 let (a, d) = self.cam.ray(rect, pos);
                 if let Some(o) = &mut self.joinery.open {
                     if let Some(at) = o.on_plane(a, d, side, o.grab.x) {
-                        o.pull(g, at);
+                        o.pull(g, at, mods.shift);
                     }
                 }
             }
@@ -1280,7 +1430,7 @@ impl App {
                 }
                 Drag::JointKey(..) | Drag::JointTurn(..) | Drag::JointWide(..) => self.joint_changed(),
                 Drag::JointPoint(..) => {
-                    if self.joinery.open.as_mut().is_some_and(|o| o.held.take().is_some() && (o.keys_moved() || o.walls_moved())) {
+                    if self.joinery.open.as_mut().is_some_and(|o| o.held.take().is_some() && (o.keys_moved() || o.pocket_changed())) {
                         self.joint_changed();
                     }
                 }
@@ -1288,10 +1438,22 @@ impl App {
             }
         }
         let press = self.press.take();
-        if (press.is_some() || resp.clicked()) && idle && mode == Mode::Keys {
+        if (press.is_some() || resp.clicked()) && idle && mode == Mode::Pocket && self.point_at(rect, pos).is_none() {
+            // A key that is clicked is the one to change.
+            let o = self.joinery.open.as_ref().unwrap();
+            if let Some((i, _)) = self.key_there(o, rect, pos) {
+                let o = self.joinery.open.as_mut().unwrap();
+                o.enter(Mode::Keys);
+                o.picked = Some(i);
+            }
+        } else if (press.is_some() || resp.clicked()) && idle && mode == Mode::Keys {
             let on_handle = self.point_at(rect, pos).is_some() || self.joint_handles(rect).iter().any(|h| h.4.distance(pos) < 11.0);
             if let Some((i, _)) = self.joint_dot(rect, pos) {
                 self.joinery.open.as_mut().unwrap().picked = Some(i);
+            } else if let Some((i, _)) = self.key_at(rect, pos).filter(|_| !on_handle) {
+                self.joinery.open.as_mut().unwrap().picked = Some(i);
+            } else if self.wall_at(rect, pos) && !on_handle {
+                self.joinery.open.as_mut().unwrap().enter(Mode::Pocket);
             } else if let Some((_, at)) = under.filter(|_| !on_handle) {
                 match self.key_under(at) {
                     Some(i) => self.joinery.open.as_mut().unwrap().picked = Some(i),
@@ -1320,12 +1482,20 @@ impl App {
         }
     }
 
+    /// Whether the wall of the pocket is under the pointer.
+    fn wall_at(&self, rect: Rect, p: Pos2) -> bool {
+        let Some(o) = self.joinery.open.as_ref().filter(|o| o.form.is_some()) else { return false };
+        let (a, d) = self.cam.ray(rect, p);
+        o.struck(a, d).is_some_and(|h| o.at_wall(h.1))
+    }
+
     /// The key whose outline a spot of the face is in.
     fn key_under(&self, at: DVec2) -> Option<usize> {
         let o = self.joinery.open.as_ref()?;
         (0..o.joints.len()).find(|&i| {
             let rim: Vec<DVec2> = joints::footprint(&o.face, &o.joints[i], &o.settings).iter().map(|p| o.look.frame.to_2d(*p)).collect();
-            cap::inside(at, &rim)
+            // Its sides are right on that line.
+            cap::clearance(at, &[rim]) > -0.1
         })
     }
 
@@ -1382,22 +1552,31 @@ impl App {
             items.push(Item { mesh: g, offset: DVec3::ZERO, color: rgba(if *bad { pal.bad } else { pal.key }), paint: rgba(pal.accent), glow: 0.0, kind: ItemKind::Key, until: None, act: Act::Still, tint: 0.0 });
         }
         let mut seams = Vec::new();
-        for (i, j) in o.joints.iter().enumerate().filter(|_| o.mode == Mode::Keys || bare) {
-            let col = if j.problem.is_some() { pal.bad } else if o.picked == Some(i) { pal.accent } else { pal.key };
-            let rim = joints::footprint(&o.face, j, &o.settings);
+        // A line round an edge on both sides, a little over the face.
+        let mut round = |l: &[DVec3], col: Color32, thick: f32| {
             for side in 0..2 {
                 let up = o.look.frame.n * if side == 0 { 0.03 } else { -0.03 };
-                let at = |k: usize| o.look.seen(side, rim[k % rim.len()] + up);
-                seams.extend((0..rim.len()).map(|k| Line::new(at(k), at(k + 1), col, if o.picked == Some(i) { 3.4 } else { 2.4 })));
+                let at = |k: usize| o.look.seen(side, l[k % l.len()] + up);
+                seams.extend((0..l.len()).map(|k| Line::new(at(k), at(k + 1), col, thick)));
+            }
+        };
+        for (i, j) in o.joints.iter().enumerate().filter(|_| o.mode == Mode::Keys || bare) {
+            let on = o.picked == Some(i) && o.mode == Mode::Keys;
+            let col = if j.problem.is_some() { pal.bad } else { pal.key };
+            round(&joints::footprint(&o.face, j, &o.settings), col, if on { 3.4 } else { 2.0 });
+            if on && joints::kind_of(j, &o.settings) == Kind::Peg {
+                round(&joints::crown(&o.face, j, &o.settings), col, 2.4);
             }
         }
-        if let Some(s) = o.face.sunk.as_ref().filter(|_| o.mode == Mode::Keys) {
-            for l in &o.walls {
-                for side in 0..2 {
-                    let up = if side == 0 { 0.04 } else { -0.04 };
-                    let at = |k: usize| o.look.seen(side, o.look.frame.at(l.at[k % l.at.len()], s.ledge(l.at[k % l.at.len()]) + up));
-                    seams.extend((0..l.at.len()).map(|k| Line::new(at(k), at(k + 1), pal.accent, 2.6)));
-                }
+        if let (Some(s), Some(f)) = (o.face.sunk.as_ref().filter(|_| o.mode != Mode::Face), &o.form) {
+            let on = o.mode == Mode::Pocket;
+            let col = if on { pal.accent } else { pal.accent.gamma_multiply(0.55) };
+            let [rim, floor] = f.loops();
+            for l in &rim {
+                round(&l.iter().map(|p| o.look.frame.at(*p, s.ledge(*p))).collect::<Vec<_>>(), col, if on { 3.2 } else { 1.6 });
+            }
+            for l in floor.iter().filter(|_| on) {
+                round(&l.iter().map(|p| o.look.frame.at(*p, s.floor(*p, f.deep))).collect::<Vec<_>>(), col, 2.4);
             }
         }
         let ppp = ui.ctx().pixels_per_point();
@@ -1458,7 +1637,7 @@ impl App {
         // Handles of the keys.
         for (turn, _, _, a, b) in self.joint_handles(rect) {
             let hot = self.hover.is_some_and(|h| h.distance(b) < 11.0);
-            let col = if hot { pal.text } else { pal.accent };
+            let col = if hot { pal.text } else { pal.key };
             if turn {
                 paint.line_segment([a, b], Stroke::new(4.0, pal.bg));
                 paint.line_segment([a, b], Stroke::new(2.0, col));
@@ -1472,10 +1651,17 @@ impl App {
         for d in self.joint_points(rect) {
             let hot = held(d.grip) || on == Some((d.grip, d.side));
             let r = if hot { 7.0 } else if d.between() { 3.2 } else { 5.0 };
+            // Keys in their own color, and the far edge the other way round than the near one.
+            let (col, edge) = match d.grip {
+                Grip::Key(_, e, _) => (pal.key, e),
+                Grip::Wall(_, e, _) => (pal.accent, e),
+            };
             if d.between() && !hot {
-                paint.circle(d.at, r, pal.accent.gamma_multiply(0.75), Stroke::new(1.0, pal.bg));
+                paint.circle(d.at, r, col.gamma_multiply(0.75), Stroke::new(1.0, pal.bg));
+            } else if hot || edge == Edge::Top {
+                paint.circle(d.at, r, col, Stroke::new(2.0, pal.text));
             } else {
-                paint.circle(d.at, r, if hot { pal.accent } else { pal.text }, Stroke::new(2.0, if hot { pal.text } else { pal.accent }));
+                paint.circle(d.at, r, pal.text, Stroke::new(2.0, col));
             }
         }
         if o.mode == Mode::Keys {
@@ -1534,31 +1720,43 @@ impl App {
             tag(paint, h, &words, col, pal);
         } else if self.drag == Drag::None {
             let handle = self.joint_handles(rect).into_iter().find(|k| k.4.distance(h) < 11.0);
-            let words = if let Some(p) = self.point_at(rect, h) {
+            let keys = o.mode == Mode::Keys;
+            let (words, col) = if let Some(p) = self.point_at(rect, h) {
                 match (p.between(), p.grip) {
-                    (true, _) => "Drag to add a point here",
-                    (false, Grip::Key(..)) => "Drag to reshape this key. Right-click to take the point out",
-                    (false, Grip::Wall(..)) => "Drag to move the wall. Right-click to take the point out",
+                    (true, Grip::Key(..)) => ("Drag to add a point here", pal.key),
+                    (true, Grip::Wall(..)) => ("Drag to add a point here", pal.accent),
+                    (false, Grip::Key(_, Edge::Base, _)) => ("Base of the key. Drag to move this side, Shift: only this edge. Right-click removes it", pal.key),
+                    (false, Grip::Key(_, Edge::Top, _)) => ("Top of the key. Drag to change the slope. Right-click removes the point", pal.key),
+                    (false, Grip::Wall(_, Edge::Base, _)) => ("Rim of the pocket. Drag to move this wall, Shift: only this edge. Right-click removes it", pal.accent),
+                    (false, Grip::Wall(_, Edge::Top, _)) => ("Floor of the pocket. Drag to change the slope. Right-click removes the point", pal.accent),
                 }
             } else if let Some(k) = handle {
-                if k.0 { "Drag to turn this key" } else { "Drag to make it larger or smaller" }
-            } else if self.key_at(rect, h).is_some() {
-                "Drag to move. Right-click to remove"
-            } else if under.is_some() {
-                "Click to add a key"
+                (if k.0 { "Drag to turn this key" } else { "Drag to make it larger or smaller" }, pal.key)
+            } else if keys && self.key_at(rect, h).is_some() {
+                ("Drag to move this key. Right-click to remove it", pal.key)
+            } else if !keys && self.key_there(o, rect, h).is_some() {
+                ("Click to change this key", pal.key)
+            } else if keys && self.wall_at(rect, h) {
+                ("Click to change the pocket", pal.accent)
+            } else if keys && under.is_some() {
+                ("Click to add a key", pal.key)
             } else {
                 return;
             };
-            tag(paint, h, words, pal.key, pal);
-        } else if let Drag::JointPoint(g, side) = self.drag {
-            // It stops where a wall would get too thin, while the pointer goes on.
-            let at = self.joint_points(rect).into_iter().find(|d| d.side == side && d.grip == g.now()).map(|d| d.at);
-            let words = match g {
-                _ if at.is_some_and(|p| p.distance(h) > 14.0) => "No further: a wall would get too thin",
-                Grip::Key(..) => "Reshaping both parts",
-                Grip::Wall(..) => "Moving the wall in both parts",
+            tag(paint, h, words, col, pal);
+        } else if let Drag::JointPoint(g, _) = self.drag {
+            let alone = paint.ctx().input(|i| i.modifiers.shift);
+            let (words, col) = match (o.stop, g) {
+                // The pointer goes on where the point can't.
+                (Some(w), _) => (format!("No further: {w}"), pal.bad),
+                (_, Grip::Key(_, Edge::Top, _)) => ("Changing the slope of the key".into(), pal.key),
+                (_, Grip::Key(..)) if alone => ("Moving only the base".into(), pal.key),
+                (_, Grip::Key(..)) => ("Reshaping both parts".into(), pal.key),
+                (_, Grip::Wall(_, Edge::Top, _)) => ("Changing the slope of the wall".into(), pal.accent),
+                (_, Grip::Wall(..)) if alone => ("Moving only the rim".into(), pal.accent),
+                (_, Grip::Wall(..)) => ("Moving the wall in both parts".into(), pal.accent),
             };
-            tag(paint, h, words, pal.accent, pal);
+            tag(paint, h, &words, col, pal);
         } else if let Drag::JointKey(i, _) | Drag::JointTurn(i, _) | Drag::JointWide(i, _) = self.drag {
             if let Some(w) = o.joints.get(i).and_then(|j| j.problem) {
                 tag(paint, h, w, pal.bad, pal);
@@ -1620,12 +1818,14 @@ impl App {
             return self.joint_list(ui);
         }
         let o = self.joinery.open.as_ref().unwrap();
-        let (mut mode, keys) = (o.mode, if o.walls.is_empty() { "Keys" } else { "Keys and pocket" });
-        if segmented(ui, "joint-mode", &mut mode, &[(Mode::Face, "Shape the cut"), (Mode::Keys, keys)]) {
+        let mut mode = o.mode;
+        let all: &[(Mode, &str)] = if o.form.is_some() { &[(Mode::Face, "Cut"), (Mode::Pocket, "Pocket"), (Mode::Keys, "Keys")] } else { &[(Mode::Face, "Shape the cut"), (Mode::Keys, "Keys")] };
+        if segmented(ui, "joint-mode", &mut mode, all) {
             self.joinery.open.as_mut().unwrap().enter(mode);
         }
         match mode {
             Mode::Face => self.face_tools(ui),
+            Mode::Pocket => self.pocket_tools(ui),
             Mode::Keys => self.key_tools(ui),
         }
         ui.separator();
@@ -1706,13 +1906,64 @@ impl App {
         hint(ui, "The brush stops where a wall would get too thin to print, and slopes stay gentle enough for the parts to slide together.");
     }
 
+    fn pocket_tools(&mut self, ui: &mut Ui) {
+        let Some(o) = &self.joinery.open else { return };
+        let (Some(s), Some(f)) = (o.face.sunk.clone(), o.form.clone()) else { return };
+        hint(ui, "White points move a wall of the pocket, filled ones its floor, which gives the wall a slope. The small dots add a point. What goes into the pocket follows.");
+        let ((long, wide), mut to, mut deeper) = (f.size(), None, None);
+        let half = long.min(wide) / 2.0;
+        let (mut deep, mut lean, mut l, mut w, mut corner, mut gap) = (f.deep, f.lean(), long, wide, f.corner, f.gap);
+        if row(ui, "Depth", "From the rim to the floor", |ui| number(ui, &mut deep, SHALLOW..=200.0, 0.05, "mm").changed()) {
+            deeper = Some(deep);
+        }
+        if row(ui, "Taper", "How much the walls lean in. 0 is straight down. This also takes back what was changed at the floor.", |ui| number(ui, &mut lean, 0.0..=60.0, 0.5, "°").changed()) {
+            to = Some(f.leaning(lean));
+        }
+        if row(ui, "Length", "Along its longest side", |ui| number(ui, &mut l, 0.5..=500.0, 0.1, "mm").changed()) {
+            to = Some(f.sized(l, wide));
+        }
+        if row(ui, "Width", "", |ui| number(ui, &mut w, 0.5..=500.0, 0.1, "mm").changed()) {
+            to = Some(f.sized(long, w));
+        }
+        if row(ui, "Round corners", "0 leaves them as they are", |ui| number(ui, &mut corner, 0.0..=half.max(f.corner), 0.1, "mm").changed()) {
+            to = Some(Form { corner, ..f.clone() });
+        }
+        if row(ui, "Gap", "Space on every side of what goes in", |ui| number(ui, &mut gap, 0.0..=2.0, 0.01, "mm").changed()) {
+            to = Some(Form { gap, ..f.clone() });
+        }
+        if let Some(w) = o.stop.filter(|_| self.drag == Drag::None) {
+            let bad = theme::of(ui).bad;
+            ui.add(Label::new(RichText::new(format!("That is as far as it goes: {w}.")).small().color(bad)).wrap());
+        } else if o.eased {
+            hint(ui, "It got a little narrower, so that every wall stays thick enough for this depth.");
+        }
+        let first = Button::new(format!("{}  As it was cut", icon::ARROW_COUNTER_CLOCKWISE)).min_size(vec2(ui.available_width(), 28.0));
+        let back = ui.add_enabled(f != s.first, first).on_hover_text("The pocket the way the cut made it").clicked();
+        if back || to.is_some() || deeper.is_some() {
+            if let Some(o) = &mut self.joinery.open {
+                if back {
+                    (o.form, o.stop, o.eased) = (Some(s.first.clone()), None, false);
+                } else if let Some(d) = deeper {
+                    o.deepen(d);
+                } else if let Some(to) = to {
+                    o.reform(|k| f.toward(&to, k));
+                }
+                o.want += 1;
+            }
+        }
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.work_joint();
+        }
+    }
+
     fn key_tools(&mut self, ui: &mut Ui) {
         let Some(o) = &self.joinery.open else { return };
-        let points = if o.settings.kind == Kind::Magnet { "" } else { ", or a point on its outline to reshape it" };
+        let points = match o.settings.kind {
+            Kind::Magnet => "",
+            Kind::Peg => ". White points move its sides, filled ones its top, which gives them a slope",
+            _ => ", or a point on its outline to reshape it",
+        };
         hint(ui, &format!("Drag a key to move it{points}. Click the cut to add a key, right-click one to remove it. The other part follows."));
-        if !o.walls.is_empty() {
-            hint(ui, "The yellow line is the wall of the pocket. Drag its points to move it. The small dots add a point.");
-        }
         let (mut s, picked, mut j) = (o.settings.clone(), o.picked, o.picked.and_then(|i| o.joints.get(i).cloned()));
         let was = s.clone();
         segmented(ui, "joint-kind", &mut s.kind, &[(Kind::Peg, "Pegs"), (Kind::Dowel, "Dowels"), (Kind::Magnet, "Magnets")]);
@@ -1734,9 +1985,6 @@ impl App {
             // A key in the shape of the cut takes the place of all others, and the other way round.
             again |= s.shape != was.shape && [s.shape, was.shape].contains(&joints::Shape::Cut);
             fresh = s.shape != was.shape;
-            if s.shape == joints::Shape::Cut && s.kind == Kind::Peg {
-                row(ui, "Taper angle", "How much the sides lean in", |ui| number(ui, &mut s.plug_lean, 0.0..=45.0, 0.5, "°"));
-            }
         }
         row(ui, "Gap", "Space on every side of the keys and of what you shape", |ui| number(ui, &mut s.gap, 0.0..=2.0, 0.01, "mm"));
         ui.separator();
@@ -1766,6 +2014,17 @@ impl App {
                         key = true;
                     }
                 }
+                if s.kind == Kind::Peg && j.rail == 0.0 {
+                    let mut lean = j.leans(&s);
+                    if row(ui, "Taper", "How much its sides lean in toward the top, as far as enough of that is left", |ui| number(ui, &mut lean, 0.0..=60.0, 0.5, "°").changed()) {
+                        (j.lean, j.tip) = (Some(lean), None);
+                        key = true;
+                    }
+                }
+                if s.kind != Kind::Magnet && j.rail == 0.0 {
+                    let most = (j.width / 2.0).max(j.corner);
+                    key |= row(ui, "Round corners", "0 leaves them as they are", |ui| number(ui, &mut j.corner, 0.0..=most, 0.05, "mm").changed());
+                }
                 let mut turn = j.angle.to_degrees();
                 if row(ui, "Turn", "", |ui| ui.add_sized(vec2(86.0, 28.0), DragValue::new(&mut turn).speed(1.0).max_decimals(1).suffix("°")).changed()) {
                     j.angle = turn.to_radians();
@@ -1778,7 +2037,7 @@ impl App {
                         key = true;
                     }
                 }
-                if j.grips.is_some() && s.kind != Kind::Magnet {
+                if j.own_shape() && s.kind != Kind::Magnet {
                     undone = ui.add(Button::new(format!("{}  Undo its reshaping", icon::ARROW_COUNTER_CLOCKWISE)).min_size(vec2(ui.available_width(), 28.0))).on_hover_text("The plain shape again").clicked();
                 }
                 remove = ui.add(Button::new(format!("{}  Remove this key", icon::TRASH)).min_size(vec2(ui.available_width(), 28.0))).on_hover_text("Delete").clicked();
@@ -1794,8 +2053,8 @@ impl App {
                     o.joints[i] = j;
                 }
                 for (i, j) in o.joints.iter_mut().enumerate() {
-                    if j.grips.is_some() && (fresh || undone && picked == Some(i)) {
-                        (j.plug, j.grips) = (None, None);
+                    if j.own_shape() && (fresh || undone && picked == Some(i)) {
+                        j.plain();
                         again |= o.settings.shape == joints::Shape::Cut;
                     }
                 }

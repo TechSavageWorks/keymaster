@@ -327,7 +327,10 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         }
         // One of the joints in the list, then what to do there, the brush and its size.
         "joint" => a.open_joint(n(1) as usize),
-        "joint-mode" => a.joint_mode(w.get(1) == Some(&"keys")),
+        "joint-mode" => a.joint_mode(w.get(1).unwrap_or(&"")),
+        // A number of the pocket or of the chosen key: depth, taper, corners, gap, key-taper or
+        // key-corners.
+        "joint-set" => a.joint_number(w.get(1).unwrap_or(&""), n(2)),
         "hand" => {
             use crate::joint::Hand::*;
             a.prefs.hand = [Raise, Carve, Smooth, Flatten, Restore][(n(1) as usize).min(4)];
@@ -345,9 +348,10 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
                 s.mouse = p;
             }
         }
-        // A point of the chosen key or of the pocket, on a side, and how many pixels beside it.
+        // A point of the chosen key or of the pocket, on a side, `near` at its foot or rim or `far` at
+        // its tip or floor, and how many pixels beside it.
         "on-point" => {
-            if let Some(p) = a.joint_point(n(1) as usize, w.get(2) == Some(&"wall"), n(3) as usize) {
+            if let Some(p) = a.joint_point(n(1) as usize, w.get(2) == Some(&"far"), n(3) as usize) {
                 let p = p + eframe::egui::vec2(n(4) as f32, n(5) as f32);
                 a.feed.0.push(eframe::egui::Event::PointerMoved(p));
                 s.mouse = p;

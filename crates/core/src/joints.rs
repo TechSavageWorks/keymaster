@@ -5,7 +5,7 @@ use crate::cap::{self, Frame};
 use crate::cut::{CutFace, Pieces};
 use crate::hinge::{self, Mover, Moving};
 use crate::mesh::TriMesh;
-use crate::grips::{self, Line};
+use crate::grips::{self, Band, Line};
 use crate::plug;
 use crate::rails;
 use crate::shells::tolerance;
@@ -149,6 +149,12 @@ pub struct Joint {
     pub plug: Option<Arc<Vec<DVec2>>>,
     /// Which corners of that a person can drag, once one was.
     pub grips: Option<Arc<Vec<usize>>>,
+    /// Outline of the tip, corner for corner like `plug`, once it was changed by hand.
+    pub tip: Option<Arc<Vec<DVec2>>>,
+    /// How much its sides lean in, in degrees, if that was chosen for this key alone.
+    pub lean: Option<f64>,
+    /// How round its corners are made, mm.
+    pub corner: f64,
     /// A rail on the other part than usual, because only this way round there is room for it.
     pub flip: bool,
     /// How far it reaches past the cut face.
@@ -164,6 +170,8 @@ pub struct Joint {
 const ROOT: f64 = 0.6;
 /// How far every side of a key reshaped by hand has to run past its middle, against half its width.
 const SEEN: f64 = 0.4;
+/// How thin a key may get toward its tip, against the thinnest a key may be at all.
+const POINTED: f64 = 0.4;
 
 /// Outline of a key, `grow` wider on every side. The number of points depends only on the shape.
 pub fn outline(shape: Shape, width: f64, grow: f64) -> Vec<DVec2> {
@@ -213,11 +221,49 @@ pub fn outline(shape: Shape, width: f64, grow: f64) -> Vec<DVec2> {
     }
 }
 
+/// Outline of a key that isn't just one of the plain shapes, before its corners are rounded.
+fn own(j: &Joint, s: &Settings) -> Option<Vec<DVec2>> {
+    match &j.plug {
+        Some(own) => Some(own.iter().map(|p| *p * j.width).collect()),
+        None if j.rail == 0.0 && j.corner > 0.0 && s.kind != Kind::Magnet => Some(Line::new(&outline(shape_of(s), j.width, 0.0)).at),
+        None => None,
+    }
+}
+
+/// How round the corners can be on a key this wide.
+fn round(j: &Joint) -> f64 {
+    j.corner.min(j.width / 2.0)
+}
+
+/// How much narrower the tip of a peg is than its foot, on each side. One reshaped by hand has a
+/// tip of its own instead.
+fn narrower(j: &Joint, s: &Settings) -> f64 {
+    let width = j.width / 2.0;
+    match j.lean {
+        Some(a) => {
+            let least = own(j, s).map_or(width, |l| l.iter().map(|p| p.length()).fold(f64::INFINITY, f64::min));
+            (j.length * a.clamp(0.0, 60.0).to_radians().tan()).min(least * plug::LEANS)
+        }
+        None if j.large(s) => plug::lean(j, s),
+        None => width * s.taper / 100.0,
+    }
+}
+
+/// Outline of the tip of a peg, `grow` wider on every side.
+fn tip(j: &Joint, s: &Settings, grow: f64) -> Vec<DVec2> {
+    match (&j.tip, own(j, s)) {
+        (Some(t), Some(own)) => {
+            let t: Vec<DVec2> = t.iter().map(|p| *p * j.width).collect();
+            plug::offset(&grips::rounded(&own, round(j), &t), grow)
+        }
+        _ => form(j, s, j.width - 2.0 * narrower(j, s), grow),
+    }
+}
+
 /// Outline of this key, `width` wide at the height in question.
 pub(crate) fn form(j: &Joint, s: &Settings, width: f64, grow: f64) -> Vec<DVec2> {
-    if let Some(own) = &j.plug {
-        let own: Vec<DVec2> = own.iter().map(|p| *p * j.width).collect();
-        return plug::offset(&own, (width - j.width) / 2.0 + grow);
+    if let Some(own) = own(j, s) {
+        return plug::offset(&grips::rounded(&own, round(j), &own), (width - j.width) / 2.0 + grow);
     }
     if j.rail == 0.0 {
         return outline(shape_of(s), width, grow);
@@ -245,7 +291,7 @@ pub fn kind_of(j: &Joint, s: &Settings) -> Kind {
 impl Joint {
     /// An ordinary key, not checked yet.
     pub(crate) fn new(face: usize, at: DVec2, angle: f64, width: f64) -> Joint {
-        Joint { face, at, angle, width, rail: 0.0, plug: None, grips: None, flip: false, length: 0.0, long: None, mover: None, problem: None }
+        Joint { face, at, angle, width, rail: 0.0, plug: None, grips: None, tip: None, lean: None, corner: 0.0, flip: false, length: 0.0, long: None, mover: None, problem: None }
     }
 
     /// The outline with the points a person can drag, round `at` and along its own directions.
@@ -256,30 +302,88 @@ impl Joint {
         }
         Some(match (&self.plug, &self.grips) {
             (Some(l), Some(g)) => Line { at: l.iter().map(|p| *p * self.width).collect(), grips: g.to_vec() },
-            _ => Line::new(&form(self, s, self.width, 0.0)),
+            (Some(l), None) => Line::new(&l.iter().map(|p| *p * self.width).collect::<Vec<_>>()),
+            _ => Line::new(&outline(shape_of(s), self.width, 0.0)),
         })
     }
 
-    /// The same key with this outline instead, or `None` if no key can have it.
+    /// The outlines of its foot and its tip, with those points. A dowel is the same all along.
+    pub fn band(&self, s: &Settings) -> Option<Band> {
+        let base = self.line(s)?;
+        if s.kind != Kind::Peg {
+            return Some(Band::straight(base));
+        }
+        let top = match &self.tip {
+            Some(t) => t.iter().map(|p| *p * self.width).collect(),
+            None => plug::offset(&base.at, -narrower(self, s)),
+        };
+        Some(Band { base, top })
+    }
+
+    /// The same key with this outline instead, or `None` if no key can have it. Its sides lean as
+    /// before.
     pub fn with_line(&self, l: &Line, s: &Settings) -> Option<Joint> {
+        self.remade(l, None, s)
+    }
+
+    /// The same key with these outlines of its foot and its tip.
+    pub fn with_band(&self, b: &Band, s: &Settings) -> Option<Joint> {
+        b.slides().then(|| self.remade(&b.base, Some(&b.top), s))?
+    }
+
+    fn remade(&self, l: &Line, top: Option<&[DVec2]>, s: &Settings) -> Option<Joint> {
         // Seen from its middle all round, a key that gets narrower toward the tip can't catch.
-        let (c, past) = grips::seen_from(&l.at);
+        let (c, past) = grips::seen_from(&l.at, top.unwrap_or_default());
         let l = l.moved(-c);
-        let n = l.at.len();
-        let half = (0..n).map(|i| cap::seg_dist(DVec2::ZERO, l.at[i], l.at[(i + 1) % n])).fold(f64::INFINITY, f64::min);
-        if past < half * SEEN || half * 2.0 < s.smallest || !l.good(s.smallest.min(half)) {
+        let narrow = |l: &[DVec2]| (0..l.len()).map(|i| cap::seg_dist(DVec2::ZERO, l[i], l[(i + 1) % l.len()])).fold(f64::INFINITY, f64::min);
+        let half = narrow(&l.at);
+        if past < if top.is_some() { half.min(s.smallest / 2.0) } else { half } * SEEN || half * 2.0 < s.smallest || !l.good(s.smallest.min(half)) {
             return None;
         }
+        let top = match top {
+            Some(t) => {
+                let t = Line { at: t.iter().map(|p| *p - c).collect(), grips: l.grips.clone() };
+                let thin = s.thinnest.max(s.smallest * POINTED);
+                if narrow(&t.at) * 2.0 < thin || !t.good(thin.min(narrow(&t.at))) {
+                    return None;
+                }
+                Some(Arc::new(t.scaled(0.5 / half).at))
+            }
+            None => None,
+        };
         let own = l.scaled(0.5 / half);
         Some(Joint {
             at: self.at + DVec2::from_angle(self.angle).rotate(c),
             width: half * 2.0,
             plug: Some(Arc::new(own.at)),
             grips: Some(Arc::new(own.grips)),
+            tip: top,
             // The height stays what it was, however wide it gets.
             long: self.long.or(Some(self.length)),
             ..self.clone()
         })
+    }
+
+    /// How much its sides lean in, in degrees. On average, where that differs from side to side.
+    pub fn leans(&self, s: &Settings) -> f64 {
+        let by = match (&self.tip, self.band(s)) {
+            (Some(_), Some(b)) => b.lean(),
+            _ => narrower(self, s),
+        };
+        by.atan2(self.length.max(1e-6)).to_degrees()
+    }
+
+    /// Whether anything about its shape was changed for this key alone.
+    pub fn own_shape(&self) -> bool {
+        self.grips.is_some() || self.lean.is_some() || self.corner > 0.0
+    }
+
+    /// The plain shape again.
+    pub fn plain(&mut self) {
+        if self.grips.is_some() {
+            self.plug = None;
+        }
+        (self.grips, self.tip, self.lean, self.corner) = (None, None, None, 0.0);
     }
 
     /// Whether the sides lean by an angle and the height is its own, as on a key in the shape of
@@ -787,7 +891,7 @@ pub fn again(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &[Joint], s:
             continue;
         }
         let j = at_spot(skin, tree, faces, old.face, old.at, &out, s);
-        out.push(Joint { angle: if j.rail > 0.0 || j.plug.is_some() || old.plug.is_some() { j.angle } else { old.angle }, ..j });
+        out.push(Joint { angle: if j.rail > 0.0 || j.plug.is_some() || old.plug.is_some() { j.angle } else { old.angle }, lean: old.lean, corner: old.corner, ..j });
     }
     out
 }
@@ -852,46 +956,52 @@ fn footing(face: &CutFace, j: &Joint, s: &Settings, grow: f64) -> (f64, f64) {
         .fold((f64::INFINITY, f64::NEG_INFINITY), |a, h| (a.0.min(h), a.1.max(h)))
 }
 
-/// Body of a key: from `from` below the face to `length` above it, tapered, with a lead-in
-/// at the tip. A socket is the same body `grow` larger on every side.
-fn body(face: &CutFace, j: &Joint, s: &Settings, up: bool, from: f64, grow: f64, taper: f64) -> TriMesh {
+/// Height of the edge round the tip of a peg over the frame of its face.
+pub fn end_of(face: &CutFace, j: &Joint, s: &Settings) -> f64 {
+    let end = j.length - lead(j, s, true);
+    face.height(j.at) + if j.swapped(s) { -end } else { end }
+}
+
+/// How far below its end a key starts to get narrower, so it finds its way in.
+fn lead(j: &Joint, s: &Settings, peg: bool) -> f64 {
+    let wide = match &j.tip {
+        Some(_) if peg => tip(j, s, 0.0).iter().map(|p| p.length()).fold(f64::INFINITY, f64::min) * 2.0,
+        _ if peg => j.width - 2.0 * narrower(j, s),
+        _ => j.width,
+    };
+    if kind_of(j, s) == Kind::Magnet { 0.0 } else { (j.length * 0.12).min(wide * 0.12) }
+}
+
+/// Body of a key: from `from` below the face to `length` above it, with a lead-in at the tip. A
+/// `peg` gets narrower toward it. A socket is the same body `grow` larger on every side.
+fn body(face: &CutFace, j: &Joint, s: &Settings, up: bool, from: f64, grow: f64, peg: bool) -> TriMesh {
     let (lo, hi) = footing(face, j, s, grow);
     let sign = if up { 1.0 } else { -1.0 };
     let (base, foot) = if up { (hi, lo) } else { (-lo, -hi) };
     let f = Frame { n: face.frame.n * sign, v: face.frame.v * sign, ..face.frame };
     let at = DVec2::new(j.at.x, j.at.y * sign);
-    let tip = match &j.plug {
-        Some(_) if taper > 0.0 && j.large(s) => j.width - 2.0 * plug::lean(j, s),
-        Some(_) if taper > 0.0 => j.width * (1.0 - taper / 100.0),
-        Some(_) => j.width,
-        None => j.width * (1.0 - taper / 100.0),
-    };
-    let lead = if kind_of(j, s) == Kind::Magnet { 0.0 } else { (j.length * 0.12).min(tip * 0.12) };
+    let lead = lead(j, s, peg);
     let end = face.height(j.at) * sign + j.length + grow;
     let base = base.min(end - lead - 0.05);
     // Seen from below, an outline that isn't even runs the other way round.
-    let o = |w: f64| {
-        let mut l = form(j, s, w, grow);
-        if j.plug.is_some() && !up {
+    let o = |mut l: Vec<DVec2>| {
+        if (j.plug.is_some() || j.corner > 0.0) && !up {
             l.reverse();
             l.iter_mut().for_each(|p| p.y = -p.y);
         }
         l
     };
-    let mut rings = vec![(foot - from, o(j.width))];
+    let foot_line = || o(form(j, s, j.width, grow));
+    let tip_line = |by: f64| o(if peg { tip(j, s, grow - by) } else { form(j, s, j.width, grow - by) });
+    let mut rings = vec![(foot - from, foot_line())];
     if base > foot - from + 1e-6 {
-        rings.push((base, o(j.width)));
+        rings.push((base, foot_line()));
     }
     if lead > 0.0 {
-        rings.push((end - lead, o(tip)));
+        rings.push((end - lead, tip_line(0.0)));
     }
-    rings.push((end, o(tip - 2.0 * lead)));
+    rings.push((end, tip_line(lead)));
     loft(&f, at, j.angle * sign, &rings)
-}
-
-/// Percent for ordinary keys. One in the shape of the cut leans by an angle of its own.
-fn taper_of(j: &Joint, s: &Settings) -> f64 {
-    if j.large(s) { s.plug_lean } else { s.taper }
 }
 
 /// The line a key makes on the cut face.
@@ -901,15 +1011,22 @@ pub fn footprint(face: &CutFace, j: &Joint, s: &Settings) -> Vec<DVec3> {
     rim.into_iter().map(|p| j.at + turn.rotate(p)).map(|p| face.frame.at(p, face.height(p))).collect()
 }
 
+/// The edge round the tip of a peg.
+pub fn crown(face: &CutFace, j: &Joint, s: &Settings) -> Vec<DVec3> {
+    let turn = DVec2::from_angle(j.angle);
+    let high = end_of(face, j, s);
+    tip(j, s, 0.0).into_iter().map(|p| face.frame.at(j.at + turn.rotate(p), high)).collect()
+}
+
 /// The key as it will be built, for drawing before the cut.
 pub fn preview(face: &CutFace, j: &Joint, s: &Settings) -> TriMesh {
     match kind_of(j, s) {
         Kind::None => TriMesh::default(),
         Kind::Moving => j.mover.as_ref().map_or_else(TriMesh::default, |m| m.preview()),
-        Kind::Peg => body(face, j, s, !j.swapped(s), 0.0, 0.0, taper_of(j, s)),
+        Kind::Peg => body(face, j, s, !j.swapped(s), 0.0, 0.0, true),
         _ => {
-            let mut m = body(face, j, s, true, 0.0, 0.0, 0.0);
-            m.append(&body(face, j, s, false, 0.0, 0.0, 0.0));
+            let mut m = body(face, j, s, true, 0.0, 0.0, false);
+            m.append(&body(face, j, s, false, 0.0, 0.0, false));
             m
         }
     }
@@ -971,16 +1088,16 @@ pub fn build(p: &Pieces, joints: &[Joint], s: &Settings) -> Built {
             Kind::None | Kind::Moving => {}
             Kind::Peg => {
                 let up = !j.swapped(s);
-                seams[j.face].keys.push(body(f, j, s, up, 0.6, s.gap + 0.05, taper_of(j, s)));
+                seams[j.face].keys.push(body(f, j, s, up, 0.6, s.gap + 0.05, true));
                 let (own, other) = if up { (f.a, f.b) } else { (f.b, f.a) };
-                add[own].push(body(f, j, s, up, ROOT * 0.8, 0.0, taper_of(j, s)));
-                sub[other].push(body(f, j, s, up, 0.5, s.gap, taper_of(j, s)));
+                add[own].push(body(f, j, s, up, ROOT * 0.8, 0.0, true));
+                sub[other].push(body(f, j, s, up, 0.5, s.gap, true));
             }
             Kind::Dowel | Kind::Magnet => {
                 let grow = s.gap + 0.05;
-                seams[j.face].keys.push(body(f, j, s, true, j.length + grow, grow, 0.0));
-                sub[f.b].push(body(f, j, s, true, 0.5, s.gap, 0.0));
-                sub[f.a].push(body(f, j, s, false, 0.5, s.gap, 0.0));
+                seams[j.face].keys.push(body(f, j, s, true, j.length + grow, grow, false));
+                sub[f.b].push(body(f, j, s, true, 0.5, s.gap, false));
+                sub[f.a].push(body(f, j, s, false, 0.5, s.gap, false));
                 if s.kind == Kind::Dowel {
                     let w = j.width;
                     let l = 2.0 * j.length;

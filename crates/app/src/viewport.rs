@@ -1224,6 +1224,7 @@ pub fn tag(paint: &Painter, at: Pos2, text: &str, col: Color32, pal: &theme::Pal
     let all = paint.clip_rect();
     // On the other side of the pointer where there is no room.
     let x = if at.x + 18.0 + size.x > all.max.x { at.x - 14.0 - size.x } else { at.x + 18.0 };
+    let x = x.max(all.min.x + 6.0);
     let r = Rect::from_min_size(pos2(x, (at.y + 18.0).min(all.max.y - size.y)), size);
     paint.rect(r, 7.0, pal.panel, Stroke::new(1.0, col), StrokeKind::Inside);
     paint.circle_filled(pos2(r.min.x + 12.0, r.center().y), 4.0, col);
