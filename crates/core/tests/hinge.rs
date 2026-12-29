@@ -3,6 +3,7 @@
 
 mod common;
 use common::*;
+use keymaster_core::cap::Frame;
 use keymaster_core::cut::{self, Pieces};
 use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::hinge::{self, Moving, Style};
@@ -168,5 +169,19 @@ fn a_part_let_into_the_model_gets_none() {
     for style in [Style::Ball, Style::Hinge, Style::Turn] {
         let j = joints::place(&s.m, &s.tree, &p.faces, &settings(true, style, 30.0, false));
         assert!(j[0].problem.is_some_and(|w| w.contains("inside the model")), "{:?}", j[0].problem);
+    }
+}
+
+#[test]
+fn a_part_that_comes_off_at_a_slant_gets_none() {
+    // Keys follow the way off, and then the frame of the face no longer lies on the cut.
+    let (s, mut p) = sliced(limb(9.0), DVec3::Z * 0.123, DVec3::Z);
+    let f = &mut p.faces[0];
+    let turned = Frame::new(f.frame.o, (f.frame.n + DVec3::X * 0.4).normalize());
+    f.outline.iter_mut().flatten().for_each(|q| *q = turned.to_2d(f.frame.at(*q, 0.0)));
+    f.frame = turned;
+    for style in [Style::Ball, Style::Hinge, Style::Turn] {
+        let j = joints::place(&s.m, &s.tree, &p.faces, &settings(true, style, 30.0, false));
+        assert!(j[0].problem.is_some_and(|w| w.contains("slant")), "{:?}", j[0].problem);
     }
 }

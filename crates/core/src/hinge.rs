@@ -462,6 +462,11 @@ impl Spot<'_> {
             // Walls all round would hold it still, or keep it from going in at all.
             return Err(SUNK);
         }
+        // Keys can point along a slanted way off (`slide::aligned`), but a joint turns on the cut.
+        let up: DVec3 = (0..self.face.skin.t.len()).map(|t| self.face.skin.cross(t)).sum();
+        if up.normalize_or_zero().dot(self.face.frame.n).abs() < 0.996 {
+            return Err(SLANT);
+        }
         if cap::clearance(at, &self.face.outline) <= 0.0 {
             return Err("Too close to the edge");
         }
@@ -642,6 +647,7 @@ impl Spot<'_> {
 }
 
 const SUNK: &str = "This part sits inside the model, so it couldn't move";
+const SLANT: &str = "This part only comes off at a slant, which no joint allows";
 const TWICE: &str = "These parts meet in more than one place, so nothing could move";
 
 /// One joint between every two parts, where they meet in one place only.
