@@ -85,7 +85,7 @@ impl Map {
                 if edge < -more.x {
                     return nothing;
                 }
-                let h = height(face, p, edge);
+                let Some(h) = (if edge > 0.0 { face.covered(p) } else { Some(height(face, p)) }) else { return nothing };
                 let o = f.at(p, h) - f.n * (into * far);
                 // The solid along this line, as stretches.
                 let mut deep = 0;
@@ -304,13 +304,10 @@ fn depths(width: f64) -> [f64; 3] {
     [most, (most * 0.75).max(REACH.0), REACH.0]
 }
 
-/// Height of the cut face, also a little past its edge.
-fn height(face: &CutFace, p: DVec2, edge: f64) -> f64 {
+/// Height of the cut face a little past its edge.
+fn height(face: &CutFace, p: DVec2) -> f64 {
     if face.flat {
         return 0.0;
-    }
-    if edge > 0.0 {
-        return face.height(p);
     }
     let l = face.outline.iter().flat_map(|l| (0..l.len()).map(move |i| (l[i], l[(i + 1) % l.len()])));
     let near = l

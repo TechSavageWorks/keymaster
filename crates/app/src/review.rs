@@ -35,6 +35,7 @@ struct Seen {
     volume: f64,
     /// Shells smaller than anything worth printing that the model didn't have.
     flecks: usize,
+    loose: usize,
     /// Parts smaller than anything worth printing.
     crumbs: usize,
     /// How deep finished parts lie in each other, mm, and how much of the surface does.
@@ -203,6 +204,9 @@ fn measure(whole: &Surface, plan: &Plan, parts: &[Part], warnings: Vec<String>) 
     s.keys = plan.joints.iter().filter(|j| j.problem.is_none()).count();
     s.refused = plan.joints.len() - s.keys;
     s.bare = plan.unkeyed();
+    // A key that stands on nothing is a loose piece inside its neighbor.
+    let loose = |p: &&Part| p.mesh().shells(&p.surf.nb).1;
+    s.loose = if s.shells { 0 } else { real.iter().map(loose).sum::<usize>().saturating_sub(plan.pieces.parts.iter().map(|m| m.shells(&m.neighbors()).1).sum()) };
     let solids: Vec<Solid> = real.iter().map(|p| Solid::new(p.mesh())).collect();
     let before = Solid { m: &whole.m, tree: Bvh::new(&whole.m) };
 
@@ -596,6 +600,7 @@ fn line(model: &str, tool: &str, what: &str, set: &str, r: &Result<Seen, String>
             if s.open > 0 { flags.push("OPEN") }
             if s.volume.abs() > 0.02 && !s.holes && !s.shells { flags.push("VOLUME") }
             if s.flecks > 0 { flags.push("FLECKS") }
+            if s.loose > 0 { flags.push("LOOSE") }
             if s.crumbs > 0 { flags.push("CRUMBS") }
             if s.overlap > 0.1 && s.overlap_share > 0.002 { flags.push("OVERLAP") }
             if s.stuck > 0.01 && s.stuck_deep > 0.3 { flags.push(if s.fit == Some(Fit::Stuck) { "STUCK-SAID" } else { "CATCHES" }) }
