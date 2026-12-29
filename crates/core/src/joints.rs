@@ -859,21 +859,20 @@ pub const LOOSE: &str = "Nothing there to hold it";
 /// The parts may have been trimmed since the keys were placed, and a loose peg inside the other
 /// part keeps both from going together.
 pub fn rooted(p: &Pieces, joints: &mut [Joint], s: &Settings) {
-    /// Share of the foot that has to be in the part.
-    const FOOT: f64 = 0.6;
+    /// Share of the foot that has to be on the part.
+    const FOOT: f64 = 0.5;
     let trees: Vec<OnceLock<Bvh>> = p.parts.iter().map(|_| OnceLock::new()).collect();
     for j in joints.iter_mut().filter(|j| j.problem.is_none() && kind_of(j, s) == Kind::Peg) {
         let f = &p.faces[j.face];
         let up = !j.swapped(s);
         let own = if up { f.a } else { f.b };
-        let (lo, hi) = footing(f, j, s, 0.0);
-        // Halfway down the root, below the lowest spot of the face.
-        let h = if up { lo - ROOT * 0.4 } else { hi + ROOT * 0.4 };
+        // Just under the face, wherever the foot goes. On a slope each spot has its own height.
+        let by = ROOT * if up { -0.3 } else { 0.3 };
         let turn = DVec2::from_angle(j.angle);
         let rim = dense(&form(j, s, j.width, 0.0), j.width / 6.0);
-        let foot: Vec<DVec3> = [0.3, 0.6, 0.9].iter().flat_map(|by| rim.iter().map(move |q| *q * *by)).map(|q| f.frame.at(j.at + turn.rotate(q), h)).collect();
+        let foot: Vec<DVec2> = [0.3, 0.6, 0.9].iter().flat_map(|k| rim.iter().map(move |q| *q * *k)).map(|q| j.at + turn.rotate(q)).collect();
         let tree = trees[own].get_or_init(|| Bvh::new(&p.parts[own]));
-        let held = foot.iter().filter(|q| tree.winding(&p.parts[own], **q) > 0).count();
+        let held = foot.iter().filter(|q| f.covered(**q).is_some_and(|h| tree.winding(&p.parts[own], f.frame.at(**q, h + by)) > 0)).count();
         if (held as f64) < foot.len() as f64 * FOOT {
             j.problem = Some(LOOSE);
         }
