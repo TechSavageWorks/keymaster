@@ -343,7 +343,7 @@ pub fn moved(e: &Edge, pull: &Pull, [a, b]: [&Part; 2], open: &joint::Kept, besi
         return Err("The edge can't go there: the parts would run into each other.".into());
     }
     if was[0].contact.face.sunk.is_some() && !open.sinks() {
-        note.get_or_insert("The edge isn't level enough for a pocket now. The keys still line the parts up.".into());
+        note.get_or_insert("The pocket doesn't fit the new edge, so its settings are gone. The keys still line the parts up.".into());
     } else if !kept {
         note.get_or_insert("The pocket has a new outline, to fit the new edge.".into());
     }

@@ -9,12 +9,14 @@
 use crate::bvh::Bvh;
 use crate::cap;
 use crate::cut::{CutFace, Pieces};
+use crate::dent;
 use crate::mesh::{TriMesh, NONE};
 use crate::pocket::pocket;
 use crate::shells::tolerance;
 use glam::DVec3;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// How deep a recess is, and how much room is left in it, in millimeters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -429,7 +431,7 @@ fn dig(e: &Edge, r: &Recess, even: bool) -> Option<(CutFace, TriMesh, TriMesh)> 
             give[k] *= if round > 2 { 0.5 } else { 1.0 };
         }
     }
-    build(f, e.parts, e.caps, &Shape { rim, moved, hole, plug, tris, inward, way, a_goes: e.a_goes })
+    build(f, e.parts, e.caps, &Shape { rim, moved, hole, plug, tris, inward, way, a_goes: e.a_goes, by: *r, level: false })
 }
 
 /// The stretches of a closed line where all are `what`.
@@ -476,6 +478,9 @@ pub(crate) struct Shape {
     pub inward: Vec<DVec3>,
     pub way: DVec3,
     pub a_goes: bool,
+    pub by: Recess,
+    /// Whether the floor is level, rather than following the face.
+    pub level: bool,
 }
 
 /// The wall from the seam down, then the floor.
@@ -539,7 +544,7 @@ pub(crate) fn build(f: &CutFace, (pa, pb): (&TriMesh, &TriMesh), caps: (&[bool],
     }
     let edge = (0..n as usize).map(|i| if s.moved[i] { s.plug[i] } else { s.rim[i] });
     let outline = vec![edge.map(|p| f.frame.to_2d(p)).collect()];
-    Some((CutFace { outline, skin: hole, fill: Some(fill), sunk: None, ..f.clone() }, a, b))
+    Some((CutFace { outline, skin: hole, fill: Some(fill), sunk: dent::kept(f, s).map(Arc::new), ..f.clone() }, a, b))
 }
 
 /// The corners where a surface runs through itself, unless it is by less than anyone can see.

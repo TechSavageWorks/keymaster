@@ -40,6 +40,11 @@ pub struct Line {
 impl Line {
     /// Finds good points to offer on an outline.
     pub fn new(l: &[DVec2]) -> Line {
+        Line::with(l, &[]).0
+    }
+
+    /// The same with another line that has as many corners, and gets the same new ones.
+    fn with(l: &[DVec2], other: &[DVec2]) -> (Line, Vec<DVec2>) {
         let (lo, hi) = l.iter().fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |a, p| (a.0.min(*p), a.1.max(*p)));
         let size = (hi - lo).max_element();
         let round: f64 = (0..l.len()).map(|i| l[i].distance(l[(i + 1) % l.len()])).sum();
@@ -47,23 +52,26 @@ impl Line {
         loop {
             let grips = simple(l, near);
             if grips.len() <= MOST {
-                return Line { at: l.to_vec(), grips }.finer(round / FINE);
+                return Line { at: l.to_vec(), grips }.finer(round / FINE, other);
             }
             near *= 1.25;
         }
     }
 
     /// The same with corners no further apart than `step`.
-    fn finer(&self, step: f64) -> Line {
-        let mut at = Vec::new();
+    fn finer(&self, step: f64, other: &[DVec2]) -> (Line, Vec<DVec2>) {
+        let (mut at, mut along) = (Vec::new(), Vec::new());
         let mut is = vec![0; self.at.len()];
         for i in 0..self.at.len() {
             is[i] = at.len();
             let (a, b) = (self.at[i], self.at[(i + 1) % self.at.len()]);
             let n = (a.distance(b) / step.max(1e-6)).ceil().max(1.0) as usize;
             at.extend((0..n).map(|k| a.lerp(b, k as f64 / n as f64)));
+            if let Some(a) = other.get(i) {
+                along.extend((0..n).map(|k| a.lerp(other[(i + 1) % other.len()], k as f64 / n as f64)));
+            }
         }
-        Line { at, grips: self.grips.iter().map(|g| is[*g]).collect() }
+        (Line { at, grips: self.grips.iter().map(|g| is[*g]).collect() }, along)
     }
 
     /// The corners from one point to the next, both with them.
@@ -144,15 +152,22 @@ impl Line {
     /// Whether it is an outline that can be made: it doesn't cross itself, nowhere is it
     /// narrower than `least`, and no corner is too sharp.
     pub fn good(&self, least: f64) -> bool {
-        let n = self.at.len();
+        self.sharpest() >= SHARPEST && self.wide(least)
+    }
+
+    /// How sharp the sharpest corner at a point is, in radians.
+    fn sharpest(&self) -> f64 {
         let g = self.grips.len();
-        let sharp = (0..g).any(|k| {
+        let corner = |k: usize| {
             let (a, p, b) = (self.at[self.grips[(k + g - 1) % g]], self.at[self.grips[k]], self.at[self.grips[(k + 1) % g]]);
-            (a - p).angle_to(b - p).abs() < SHARPEST
-        });
-        if sharp {
-            return false;
-        }
+            (a - p).angle_to(b - p).abs()
+        };
+        (0..g).map(corner).fold(f64::INFINITY, f64::min)
+    }
+
+    /// Whether it is nowhere narrower than this and doesn't cross itself.
+    fn wide(&self, least: f64) -> bool {
+        let n = self.at.len();
         let along = self.along(&(0..=n).map(|i| i % n).collect::<Vec<_>>());
         let round = along[n];
         for i in 0..n {
@@ -247,6 +262,12 @@ pub struct Band {
 }
 
 impl Band {
+    /// Between two outlines with a corner of one for every one of the other.
+    pub(crate) fn between(base: &[DVec2], top: &[DVec2]) -> Band {
+        let (base, top) = Line::with(base, top);
+        Band { base, top }
+    }
+
     pub fn straight(base: Line) -> Band {
         Band { top: base.at.clone(), base }
     }
@@ -340,7 +361,17 @@ impl Band {
 
     /// Both edges can be made, and the parts still come off each other.
     pub fn good(&self, least: f64) -> bool {
-        self.slides() && self.base.good(least) && (self.upright() || self.edge(Edge::Top).good(least))
+        self.as_good(least, SHARPEST)
+    }
+
+    /// The same where corners may be as sharp as this.
+    pub(crate) fn as_good(&self, least: f64, sharp: f64) -> bool {
+        self.slides() && self.sharpest() >= sharp.min(SHARPEST) && self.base.wide(least) && (self.upright() || self.edge(Edge::Top).wide(least))
+    }
+
+    /// The sharpest corner of the two edges.
+    pub(crate) fn sharpest(&self) -> f64 {
+        self.base.sharpest().min(self.edge(Edge::Top).sharpest())
     }
 
     /// The same with something done to every corner.

@@ -300,7 +300,7 @@ fn dig(rim: &[DVec3], way: DVec3, part: &TriMesh, shown: &[usize], m: &TriMesh, 
         let plug: Vec<DVec3> = hole.iter().enumerate().map(|(k, p)| *p - way * r.gap + if k < n { inward[k] * aside[k] } else { DVec3::ZERO }).collect();
         let bad = crossings(&TriMesh { v: [rim, &plug[..]].concat(), t: tris.clone() });
         if bad.is_empty() {
-            return Some(Shape { rim: rim.to_vec(), moved: vec![true; n], hole, plug, tris, inward, way, a_goes });
+            return Some(Shape { rim: rim.to_vec(), moved: vec![true; n], hole, plug, tris, inward, way, a_goes, by: *r, level: true });
         }
         let less: HashSet<usize> = bad.into_iter().map(|k| k as usize).filter(|k| *k < 2 * n).flat_map(|k| line.near(k % n, r.depth * 0.5)).collect();
         less.into_iter().for_each(|k| aside[k] *= 0.5);

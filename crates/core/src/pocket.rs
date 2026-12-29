@@ -8,6 +8,7 @@
 use crate::bvh::Bvh;
 use crate::cap::{self, Frame};
 use crate::cut::{CutFace, Pieces};
+use crate::dent::{placed, Dent, FLAT};
 use crate::grips::{Band, Line};
 use crate::mesh::TriMesh;
 use crate::recess::{larger, Recess, SMALL};
@@ -22,7 +23,7 @@ use std::sync::Arc;
 const DEPTHS: [f64; 2] = [1.0, 0.6];
 /// How far inside the seam the pocket starts. Nobody sees that little, and the two parts still
 /// share their edge.
-const INSET: f64 = 0.05;
+pub(crate) const INSET: f64 = 0.05;
 /// The part goes on from this far above the cut face, so both make one solid.
 const ROOT: f64 = 0.1;
 /// How uneven a face may be for a flat floor, against the depth.
@@ -62,9 +63,9 @@ const HAIR: f64 = 1e-3;
 
 /// The plane of a floor: its height over the middle of the frame, and how it slopes.
 #[derive(Clone, Copy, Debug)]
-struct Plane {
-    z: f64,
-    by: DVec2,
+pub(crate) struct Plane {
+    pub z: f64,
+    pub by: DVec2,
 }
 
 impl Plane {
@@ -99,6 +100,11 @@ fn longest(l: &Line) -> DVec2 {
 }
 
 impl Form {
+    pub(crate) fn new(walls: Vec<Band>, deep: f64, gap: f64) -> Form {
+        let along = longest(&walls[0].base);
+        Form { walls, along, deep, corner: 0.0, gap }
+    }
+
     /// The outlines of the rim and of the floor.
     pub fn loops(&self) -> [Vec<Vec<DVec2>>; 2] {
         let round = self.corner.min(self.half() * 0.9);
@@ -182,14 +188,18 @@ pub struct Sunk {
     /// As it was cut.
     pub first: Form,
     /// The outline of the whole cut.
-    seam: Vec<Vec<DVec2>>,
-    plane: Plane,
-    into: f64,
+    pub(crate) seam: Vec<Vec<DVec2>>,
+    pub(crate) plane: Plane,
+    pub(crate) into: f64,
     /// How far over the ledge the parts were apart before, and the ledge itself.
-    top: f64,
-    off: f64,
+    pub(crate) top: f64,
+    pub(crate) off: f64,
     /// Thinnest wall that may be left beside it.
-    wall: f64,
+    pub(crate) wall: f64,
+    /// The face it follows where that isn't level. The plane says nothing then.
+    pub(crate) dent: Option<Dent>,
+    /// As `recess` made it, which is only nearly this pocket.
+    pub(crate) raw: bool,
 }
 
 /// Which side of the gap: what goes into the pocket, or the hole.
@@ -211,6 +221,8 @@ impl Sunk {
             top: self.top * by,
             off: self.off * by,
             wall: self.wall * by,
+            dent: self.dent.as_ref().map(|d| d.scaled(by)),
+            raw: self.raw,
         }
     }
 
@@ -219,9 +231,30 @@ impl Sunk {
         self.into
     }
 
+    /// Whether it still has to be made as a pocket before anything in it is changed.
+    pub fn raw(&self) -> bool {
+        self.raw
+    }
+
+    /// Where solids for it are worked out, before `there` takes them to the face.
+    fn frame(&self, f: &Frame) -> Frame {
+        if self.dent.is_some() { FLAT } else { *f }
+    }
+
+    fn there(&self, f: &Frame, m: TriMesh, form: &Form) -> TriMesh {
+        match &self.dent {
+            Some(d) => d.bent(m, form, self.into).transformed(&placed(f)),
+            None => m,
+        }
+    }
+
     /// Everything inside the walls of the hole or of what goes in, `by` larger all round, to keep
     /// what is changed in there. `outline` is the end of what goes in.
     pub(crate) fn within(&self, f: &Frame, outline: &[Vec<DVec2>], half: Half, by: f64) -> Option<TriMesh> {
+        self.inside(&self.frame(f), outline, half, by).map(|m| self.there(f, m, &self.form))
+    }
+
+    fn inside(&self, f: &Frame, outline: &[Vec<DVec2>], half: Half, by: f64) -> Option<TriMesh> {
         let far = self.seam[0].iter().map(|p| p.distance(self.seam[0][0])).fold(self.form.deep, f64::max) * 4.0;
         let [rim, floor] = self.form.loops();
         if self.form.upright() {
@@ -240,21 +273,27 @@ impl Sunk {
 
     /// Height of the ledge round the hole over the frame.
     pub fn ledge(&self, p: DVec2) -> f64 {
-        (self.plane.at(p) + self.off) * self.into
+        self.dent.as_ref().map_or_else(|| (self.plane.at(p) + self.off) * self.into, |d| d.height(p))
     }
 
     /// Height of the floor of the hole.
     pub fn floor(&self, p: DVec2, deep: f64) -> f64 {
-        (self.plane.at(p) + self.off + deep) * self.into
+        self.dent.as_ref().map_or_else(|| self.ledge(p) + deep * self.into, |d| d.floor(p, deep, self.into))
     }
 }
 
 /// How far a pocket may go.
 pub struct Limits {
     sunk: Arc<Sunk>,
-    /// Spots all over the cut, and how deep below the ledge a pocket may be there.
-    spots: Vec<(DVec2, f64)>,
+    /// Spots all over the cut, how deep below the ledge a pocket may be there, and how much less
+    /// deep it is there than it is called, which is only with a level floor under a curved face.
+    spots: Vec<(DVec2, f64, f64)>,
     cell: f64,
+    /// How far the rim has to stay from the seam.
+    edge: f64,
+    /// How narrow it may get and how sharp its corners, where it was cut with less than usual.
+    least: f64,
+    sharp: f64,
 }
 
 /// Why a pocket can't be like that.
@@ -280,16 +319,26 @@ impl Limits {
             .map(|i| lo + DVec2::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5) * cell)
             .filter(|p| cap::clearance(*p, &s.seam) > 0.0)
             // What is there already is fine, however it was judged then.
-            .map(|p| (p, beside.deepest(&f.frame, s.plane, s.into, p, s.off, s.wall, most).max(depth(p, &there[0].0, there[0].1)).max(depth(p, &there[1].0, there[1].1))))
+            .map(|p| {
+                let less = s.form.deep - (s.floor(p, s.form.deep) - s.ledge(p)) * s.into;
+                let was = there.iter().map(|(l, deep)| depth(p, l, *deep, less)).fold(0.0, f64::max);
+                (p, beside.deepest(&f.frame, s.ledge(p), s.into, p, s.wall, most).max(was), less)
+            })
             .collect();
-        Some(Limits { sunk: s, spots, cell })
+        let near = s.form.loops()[0].iter().flatten().map(|p| cap::clearance(*p, &s.seam)).fold(INSET, f64::min);
+        // It must be possible to change what the cut made narrow or pointed.
+        let sharp = s.form.walls.iter().map(|b| b.sharpest() * 0.98).fold(f64::INFINITY, f64::min);
+        let wide = s.wall.max(0.4) + s.form.gap;
+        let good = |by: &f64| s.form.walls.iter().all(|b| b.as_good(wide * by, sharp));
+        let least = [1.0, 0.75, 0.5, 0.25, 0.1].into_iter().find(good).map_or(0.0, |by| if by < 1.0 { wide * by } else { f64::INFINITY });
+        Some(Limits { sunk: s, spots, cell, edge: near - INSET * 0.1, least, sharp })
     }
 
     /// Whether the pocket can be like this: inside the cut, nowhere too thin on either part, and
     /// so that they still come off each other.
     pub fn allow(&self, form: &Form) -> Result<(), &'static str> {
         let s = &self.sunk;
-        let wide = s.wall.max(0.4) + form.gap;
+        let wide = (s.wall.max(0.4) + form.gap).min(self.least);
         let loops = form.loops();
         let same = |(k, b): (usize, &Band)| cap::signed_area(&b.base.at) * cap::signed_area(&s.form.walls[k].base.at) > 0.0;
         let apart = |l: &[Vec<DVec2>]| {
@@ -304,15 +353,19 @@ impl Limits {
         if !form.walls.iter().all(|b| b.slides()) {
             return Err(HANGS);
         }
-        if !form.walls.iter().enumerate().all(same) || !form.walls.iter().all(|b| b.good(wide)) || !loops.iter().all(|l| apart(l)) {
+        if !form.walls.iter().enumerate().all(same) || !form.walls.iter().all(|b| b.as_good(wide, self.sharp)) || !loops.iter().all(|l| apart(l)) {
             return Err(NARROW);
         }
-        if !loops[0].iter().flatten().all(|p| cap::clearance(*p, &s.seam) > INSET * 0.9) {
+        if !loops[0].iter().flatten().all(|p| cap::clearance(*p, &s.seam) > self.edge) {
             return Err(OUT);
         }
         // A spot right at the wall says nothing: it may belong to what is behind it.
-        let fits = |(p, most): &(DVec2, f64)| {
-            let need = depth(*p, &loops, form.deep);
+        let low = |(p, _, less): &(DVec2, f64, f64)| form.deep - less < SHALLOW && cap::clearance(*p, &loops[0]) > 0.0;
+        if self.spots.par_iter().any(low) {
+            return Err(LOW);
+        }
+        let fits = |(p, most, less): &(DVec2, f64, f64)| {
+            let need = depth(*p, &loops, form.deep, *less);
             need <= most + 1e-6 || cap::clearance(*p, &loops[0]) < self.cell * 0.5
         };
         if self.spots.par_iter().all(fits) { Ok(()) } else { Err(THIN) }
@@ -342,9 +395,9 @@ impl Limits {
             }
             let loops = f.loops();
             let mut more = vec![(0usize, 0.0f64); sides];
-            for (p, most) in &self.spots {
+            for (p, most, less) in &self.spots {
                 let r = cap::clearance(*p, &loops[0][..1]);
-                if r > 0.0 && depth(*p, &loops, f.deep) > most + 1e-6 {
+                if r > 0.0 && depth(*p, &loops, f.deep, *less) > most + 1e-6 {
                     let (k, r) = f.walls[0].base.side(*p);
                     more[k] = (more[k].0 + 1, more[k].1.max(r + self.cell * 0.3));
                 }
@@ -360,8 +413,9 @@ impl Limits {
     }
 }
 
-/// How deep a pocket between these outlines is at a spot.
-fn depth(p: DVec2, [rim, floor]: &[Vec<Vec<DVec2>>; 2], deep: f64) -> f64 {
+/// How deep a pocket between these outlines is at a spot, where its floor lies `less` deep.
+fn depth(p: DVec2, [rim, floor]: &[Vec<Vec<DVec2>>; 2], deep: f64, less: f64) -> f64 {
+    let deep = deep - less;
     let r = cap::clearance(p, rim);
     if r <= 0.0 {
         return 0.0;
@@ -402,11 +456,10 @@ impl Beside<'_> {
 impl Beside<'_> {
     /// How deep a pocket may be here at most: as far as solid goes on below its floor and, below
     /// its rim, on every side.
-    #[allow(clippy::too_many_arguments)]
-    fn deepest(&self, f: &Frame, plane: Plane, into: f64, p: DVec2, off: f64, wall: f64, most: f64) -> f64 {
+    fn deepest(&self, f: &Frame, ledge: f64, into: f64, p: DVec2, wall: f64, most: f64) -> f64 {
         const STEPS: usize = 10;
         let (m, tree, tol) = (self.m, self.tree, self.tol);
-        let at = |z: f64| f.at(p, (plane.at(p) + off + z) * into);
+        let at = |z: f64| f.at(p, ledge + z * into);
         let first = SHALLOW * 0.5;
         if tree.winding(m, at(first)) <= 0 {
             return 0.0;
@@ -435,10 +488,12 @@ pub(crate) fn walled(f: &CutFace, [a, b]: [&TriMesh; 2], m: &TriMesh, form: &For
     const INTO: f64 = 0.02;
     let s = f.sunk.as_ref()?;
     let one = std::slice::from_ref;
+    let own = s.frame(&f.frame);
+    let there = |m: TriMesh| s.there(&f.frame, m, form);
     let ([was, _], [rim, floor]) = (s.form.loops(), form.loops());
     let (deep, end) = (s.off + s.form.deep, s.off + form.deep);
     let outline = inner(&floor, form.gap)?;
-    let block = |l: &[Vec<DVec2>], top: f64, low: f64| block(&f.frame, s.plane, s.into, l, top, low).map(|b| b.0);
+    let block = |l: &[Vec<DVec2>], top: f64, low: f64| block(&own, s.plane, s.into, l, top, low).map(|b| b.0);
     // The hole from this far over the ledge.
     let hole = |top: f64, low: f64| {
         if form.upright() {
@@ -448,29 +503,42 @@ pub(crate) fn walled(f: &CutFace, [a, b]: [&TriMesh; 2], m: &TriMesh, form: &For
         if low > 0.0 {
             l.push((end + low, floor.clone()));
         }
-        pit(&f.frame, s.plane, s.into, &l).map(|p| p.0)
+        pit(&own, s.plane, s.into, &l).map(|p| p.0)
     };
     // Something that was shaped may have been larger than the room there is elsewhere.
-    let within = |b: TriMesh| if low < 0.0 || high > 0.0 { solid::common(&b, m).ok() } else { Some(b) };
+    // Under a slanted face it would come out beside the edge, where the part is thin.
+    let within = |b: TriMesh| if s.dent.is_some() || low < 0.0 || high > 0.0 { solid::common(&b, m).ok() } else { Some(b) };
     let (goes, takes) = if s.into > 0.0 { (a, b) } else { (b, a) };
-    let around = grown(&was, INTO);
+    // All that the pocket was in, or the whole of what is below a face that isn't level.
+    let mut over = None;
+    let old = match &s.dent {
+        Some(d) => {
+            let to = placed(&f.frame);
+            let skin = f.skin.transformed(&to.inverse());
+            over = d.over(&skin, s.into, s.form.gap + INTO).map(|m| m.transformed(&to));
+            d.under(&skin, s.into, high + INTO * 5.0).transformed(&to)
+        }
+        None => block(&grown(&was, INTO), s.off, deep + high + INTO)?,
+    };
     let plug = || {
         let top = -s.off - ROOT + low;
         if form.upright() {
             return block(&outline, top, end - form.gap);
         }
-        let all = shrunk(&hole(top - 1.0, 1.0)?, &f.frame, s.plane, s.into, form.gap)?;
+        let all = shrunk(&hole(top - 1.0, 1.0)?, &own, s.plane, s.into, form.gap)?;
         solid::common(&all, &block(&grown(&rim, 0.5), top, end - form.gap)?).ok()
     };
+
     let (goes, takes) = rayon::join(
         || {
-            let off = block(&around, s.off, deep + high + INTO)?;
-            let level = solid::combine(goes, &[], one(&off)).ok()?;
-            solid::combine(&level, &[within(plug()?)?], &[]).ok()
+            let more = over.clone().map_or(Some(vec![]), |o| within(o).map(|o| vec![o]))?;
+            let level = solid::combine(goes, &more, one(&old)).ok()?;
+            solid::combine(&level, &[within(there(plug()?))?], &[]).ok()
         },
         || {
-            let full = solid::combine(takes, &[within(block(&around, s.off, deep + high + INTO)?)?], &[]).ok()?;
-            solid::combine(&full, &[], &[hole(-s.top + low, 0.0)?]).ok()
+            let old = within(old.clone())?;
+            let full = solid::combine(takes, &[old], over.as_slice()).ok()?;
+            solid::combine(&full, &[], &[there(hole(-s.top + low, 0.0)?)]).ok()
         },
     );
     let (goes, takes) = (goes?, takes?);
@@ -478,9 +546,15 @@ pub(crate) fn walled(f: &CutFace, [a, b]: [&TriMesh; 2], m: &TriMesh, form: &For
     if !good(&goes) || !good(&takes) {
         return None;
     }
-    let fill = solid::combine(f.fill.as_ref()?, &[swollen(&hole(s.off - ROOT, 0.0)?)], &[]).ok()?;
-    let skin = dish(&f.frame, s.plane, s.into, &s.seam, &[(s.off, rim), (end, floor)])?;
-    let sunk = Sunk { form: form.clone(), ..(**s).clone() };
+    let shut = match &s.dent {
+        Some(d) => solid::bridge(&d.face().transformed(&placed(&f.frame)), f.frame.n),
+        None => f.fill.clone()?,
+    };
+    let room = swollen(&there(hole(s.off - ROOT, 0.0)?));
+    let room = if s.dent.is_some() { within(room)? } else { room };
+    let fill = solid::combine(&shut, &[room], &[]).ok()?;
+    let skin = there(dish(&own, s.plane, s.into, &s.seam, &[(s.off, rim), (end, floor)])?);
+    let sunk = Sunk { form: form.clone(), raw: false, ..(**s).clone() };
     let face = CutFace { outline, skin, flat: false, fill: Some(fill), relief: None, sunk: Some(Arc::new(sunk)), ..f.clone() };
     Some(if s.into > 0.0 { (face, goes, takes) } else { (face, takes, goes) })
 }
@@ -742,9 +816,8 @@ fn planned(f: &CutFace, goes: (&TriMesh, &Bvh), takes: (&TriMesh, &Bvh), r: &Rec
     let (hole_block, _) = block(&hole, -top, deep)?;
     let skin = dish(&f.frame, plane, into, &f.outline, &[(off, hole.clone()), (deep, hole.clone())])?;
     let walls: Vec<Band> = hole.iter().map(|l| Band::straight(Line::new(l))).collect();
-    let along = longest(&walls[0].base);
-    let form = Form { walls, along, deep: d, corner: 0.0, gap: r.gap };
-    let sunk = Sunk { first: form.clone(), form, seam: f.outline.clone(), plane, into, top, off, wall: r.wall };
+    let form = Form::new(walls, d, r.gap);
+    let sunk = Sunk { first: form.clone(), form, seam: f.outline.clone(), plane, into, top, off, wall: r.wall, dent: None, raw: false };
     Some(Plan { hole: hole_block, plug: plug_block, slab, outline: plug, skin, share, sunk })
 }
 

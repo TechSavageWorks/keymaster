@@ -6,6 +6,7 @@ pub mod cap;
 pub mod chips;
 pub mod color;
 pub mod cut;
+mod dent;
 pub mod fit;
 pub mod flatten;
 pub mod gaps;
