@@ -657,7 +657,18 @@ pub fn run(args: &[String]) {
         };
         let model::Done::Loaded { parts, errors, .. } = loaded else { continue };
         errors.iter().for_each(|e| say(format!("{f}\tload\t\t\tNOTE\t{e}")));
-        for part in parts.into_iter().take(1) {
+        for mut part in parts.into_iter().take(1) {
+            if std::env::var("PULL").is_ok() {
+                // The app makes the triangles finer round a drag, or the line couldn't bend.
+                let fine = part.surf.m.bounds().size().length() * 0.012;
+                let long = |m: &TriMesh, t: usize| {
+                    let [a, b, c] = m.tri(t);
+                    if a.distance(b).max(b.distance(c)).max(c.distance(a)) > fine { fine } else { f64::INFINITY }
+                };
+                if let Some(s) = part.surf.refined(long, &mut vec![false; part.surf.m.t.len()]) {
+                    part = Part::new(part.name.clone(), 0, s.m);
+                }
+            }
             let name: String = if f.starts_with("random:") { part.name.clone() } else { Path::new(f).file_stem().map_or("model".into(), |n| n.to_string_lossy().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect()) };
             let s = &part.surf;
             say(format!("{name}\tload\t\t\tNOTE\t{} triangles, {} shells, {:.0} mm, closed {}", s.m.t.len(), s.shells().count, s.m.bounds().size(), s.m.health().closed()));
