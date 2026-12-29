@@ -7,7 +7,7 @@
 //! Everything is measured on the finished parts, keys included, with code of its own, so that it
 //! doesn't repeat what the cut believed while it was planned.
 
-use crate::model::{self, Beside, Fit, Part, Plan, Spec};
+use crate::model::{self, Beside, Dragged, Fit, Part, Plan, Spec};
 use keymaster_core::bvh::Bvh;
 use keymaster_core::cap;
 use keymaster_core::fit;
@@ -16,7 +16,7 @@ use keymaster_core::joints::{Kind, Settings, Shape, FILAMENT, RESIN};
 use keymaster_core::mesh::TriMesh;
 use keymaster_core::parts::Natural;
 use keymaster_core::picks::Picks;
-use keymaster_core::select::Surface;
+use keymaster_core::select::{Shift, Surface};
 use keymaster_core::slide;
 use keymaster_core::thin;
 use rayon::prelude::*;
@@ -513,7 +513,7 @@ fn cases(s: &Arc<Surface>, kinds: &[&str], most: usize) -> Vec<Case> {
                     tris[j].iter().for_each(|&t| mask[t as usize] = true);
                     Spec::Joint { o: k.at(), n: k.n, only: k.spots.clone(), mask: Arc::new(mask), smooth: 14 }
                 }
-                None => Spec::Painted { mask: Arc::new(picks.triangles(s, i)), smooth: 14, flat: false, shift: 0.0 },
+                None => Spec::Painted { mask: Arc::new(picks.triangles(s, i)), smooth: 14, flat: false, shift: Shift::default() },
             };
             out.push(Case { tool: "part", what: format!("{i} {}", if all[i].neck.is_some() { "joint" } else { "area" }), spec });
         }
@@ -533,7 +533,7 @@ fn cases(s: &Arc<Surface>, kinds: &[&str], most: usize) -> Vec<Case> {
             for i in 0..m {
                 let a = order[i * order.len() / m] as u32;
                 let mask: Vec<bool> = of.iter().map(|x| *x == a).collect();
-                out.push(Case { tool: "area", what: format!("level {li} area {a}"), spec: Spec::Painted { mask: Arc::new(mask), smooth: if li == 0 { 1 } else { 14 }, flat: false, shift: 0.0 } });
+                out.push(Case { tool: "area", what: format!("level {li} area {a}"), spec: Spec::Painted { mask: Arc::new(mask), smooth: if li == 0 { 1 } else { 14 }, flat: false, shift: Shift::default() } });
             }
         }
     }
@@ -545,10 +545,33 @@ fn cases(s: &Arc<Surface>, kinds: &[&str], most: usize) -> Vec<Case> {
             let c = s.m.centroid(t);
             let r = size * [0.06, 0.1, 0.16][i % 3];
             let mask: Vec<bool> = (0..s.m.t.len()).map(|u| s.m.centroid(u).distance(c) < r).collect();
-            out.push(Case { tool: "blob", what: format!("{i} r {r:.1}"), spec: Spec::Painted { mask: Arc::new(mask), smooth: 14, flat: i % 2 == 1, shift: 0.0 } });
+            out.push(Case { tool: "blob", what: format!("{i} r {r:.1}"), spec: Spec::Painted { mask: Arc::new(mask), smooth: 14, flat: i % 2 == 1, shift: Shift::default() } });
         }
     }
+    if std::env::var("PULL").is_ok() {
+        out.iter_mut().for_each(|c| pulled(s, c));
+    }
     out
+}
+
+/// The same cut with its seam dragged at two places, once to each side.
+fn pulled(s: &Arc<Surface>, c: &mut Case) {
+    let Spec::Painted { mask, smooth, flat, shift } = &mut c.spec else { return };
+    let size = s.m.bounds().size().length();
+    let reach = size * 0.05;
+    *flat = false;
+    for (k, side) in [(0.2, true), (0.7, false)] {
+        let seam = Dragged::new(s, mask, *smooth, shift, 0.4, size * 0.3);
+        let Some(ring) = seam.rings().into_iter().max_by_key(|r| r.len()) else { return };
+        let from = ring[(ring.len() as f64 * k) as usize];
+        // A painted or bare triangle about as far away as a person would drag.
+        let off = |t: &usize| (s.m.centroid(*t).distance(from) - reach * 0.6).abs();
+        let to = (0..s.m.t.len()).filter(|&t| mask[t] == side).min_by(|a, b| off(a).total_cmp(&off(b)));
+        if let Some((pull, _)) = to.and_then(|t| seam.to(s.m.centroid(t), reach)) {
+            c.what += &format!(" pull {:.1}", pull.by);
+            shift.pulls.push(pull);
+        }
+    }
 }
 
 pub(crate) fn settings(i: usize) -> (Settings, String) {
@@ -634,7 +657,18 @@ pub fn run(args: &[String]) {
         };
         let model::Done::Loaded { parts, errors, .. } = loaded else { continue };
         errors.iter().for_each(|e| say(format!("{f}\tload\t\t\tNOTE\t{e}")));
-        for part in parts.into_iter().take(1) {
+        for mut part in parts.into_iter().take(1) {
+            if std::env::var("PULL").is_ok() {
+                // The app makes the triangles finer round a drag, or the line couldn't bend.
+                let fine = part.surf.m.bounds().size().length() * 0.012;
+                let long = |m: &TriMesh, t: usize| {
+                    let [a, b, c] = m.tri(t);
+                    if a.distance(b).max(b.distance(c)).max(c.distance(a)) > fine { fine } else { f64::INFINITY }
+                };
+                if let Some(s) = part.surf.refined(long, &mut vec![false; part.surf.m.t.len()]) {
+                    part = Part::new(part.name.clone(), 0, s.m);
+                }
+            }
             let name: String = if f.starts_with("random:") { part.name.clone() } else { Path::new(f).file_stem().map_or("model".into(), |n| n.to_string_lossy().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect()) };
             let s = &part.surf;
             say(format!("{name}\tload\t\t\tNOTE\t{} triangles, {} shells, {:.0} mm, closed {}", s.m.t.len(), s.shells().count, s.m.bounds().size(), s.m.health().closed()));
@@ -655,6 +689,7 @@ pub fn run(args: &[String]) {
                 }
                 let (mut k, set) = settings(count);
                 if std::env::var("RECESS").as_deref() == Ok("0") { k.recess = 0.0 }
+                if std::env::var("SHAPE").as_deref() == Ok("cut") { k.shape = Shape::Cut }
                 if std::env::var("KEYS").as_deref() == Ok("0") { k.kind = Kind::None }
                 if let Ok(style) = std::env::var("MOVING") {
                     use keymaster_core::hinge::Style;

@@ -7,7 +7,9 @@ use keymaster_core::cut::{self, Pieces};
 use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::hinge::{self, Moving, Style};
 use keymaster_core::joints::{self, Joint, Kind, Settings, FILAMENT, RESIN};
+use keymaster_core::inlay::inlay;
 use keymaster_core::mesh::TriMesh;
+use keymaster_core::recess::Recess;
 use keymaster_core::select::Surface;
 use keymaster_core::solid;
 
@@ -147,5 +149,24 @@ fn what_is_too_thin_says_so() {
         let b = joints::build(&p, &j, &settings(true, style, 30.0, false));
         assert!(b.pins.is_empty());
         b.parts.iter().for_each(|m| assert_solid(m, "without a joint"));
+    }
+}
+
+#[test]
+fn a_part_let_into_the_model_gets_none() {
+    // A painted patch becomes a solid part that sits in a hole, which nothing could turn in.
+    let cube = Surface::new(keymaster_core::mesh::box_mesh(DVec3::splat(-1.0), DVec3::splat(1.0)));
+    let mut m = cube.refine(|_, _| 0.09, &mut vec![false; cube.m.t.len()]).unwrap();
+    m.v.iter_mut().for_each(|p| *p = p.normalize() * 30.0);
+    let s = Surface::new(m);
+    let mask: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t).z > 24.0).collect();
+    let (mut p, _) = cut::cut_painted(&s, &s.seam_moved(&mask, 1, 0.0)).unwrap();
+    p.faces.iter_mut().for_each(|f| f.flat = true);
+    let small = usize::from(p.parts[1].volume() < p.parts[0].volume());
+    let r = Recess { depth: 8.0, gap: 0.1, wall: 1.2 };
+    assert!(inlay(&mut p, small, &s.m, &s.tree, &r).is_some());
+    for style in [Style::Ball, Style::Hinge, Style::Turn] {
+        let j = joints::place(&s.m, &s.tree, &p.faces, &settings(true, style, 30.0, false));
+        assert!(j[0].problem.is_some_and(|w| w.contains("inside the model")), "{:?}", j[0].problem);
     }
 }

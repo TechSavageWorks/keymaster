@@ -458,6 +458,10 @@ impl Spot<'_> {
         if !self.face.flat {
             return Err("It needs a flat cut face");
         }
+        if self.face.fill.is_some() {
+            // Walls all round would hold it still, or keep it from going in at all.
+            return Err(SUNK);
+        }
         if cap::clearance(at, &self.face.outline) <= 0.0 {
             return Err("Too close to the edge");
         }
@@ -624,7 +628,7 @@ impl Spot<'_> {
 
     fn joint(&self, face: usize, at: DVec2, angle: f64, flip: bool) -> Joint {
         let swapped = self.s.swap != flip;
-        let blank = Joint { face, at, angle, width: self.s.moving.size.unwrap_or(4.0), rail: 0.0, flip, length: 0.0, long: None, mover: None, problem: None };
+        let blank = Joint { flip, ..Joint::new(face, at, angle, self.s.moving.size.unwrap_or(4.0)) };
         match self.solve(at, angle, swapped) {
             Ok(m) => {
                 let r = match m.build {
@@ -637,6 +641,7 @@ impl Spot<'_> {
     }
 }
 
+const SUNK: &str = "This part sits inside the model, so it couldn't move";
 const TWICE: &str = "These parts meet in more than one place, so nothing could move";
 
 /// One joint between every two parts, where they meet in one place only.
