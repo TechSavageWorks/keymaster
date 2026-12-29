@@ -92,7 +92,7 @@ impl App {
                 self.remove(&ids);
             }
         }
-        for (k, t) in [(Key::Num1, Tool::Part), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer), (Key::Num7, Tool::Joint)] {
+        for (k, t) in [(Key::Num1, Tool::Part), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer), (Key::Num7, Tool::Joint), (Key::Num8, Tool::Color)] {
             if hit(Modifiers::NONE, k) {
                 self.use_tool(t);
             }
@@ -109,12 +109,12 @@ impl App {
             }
             match self.tool {
                 Tool::Part => self.resize_part(by > 1.0),
-                Tool::Paint if self.prefs.brush == BrushKind::Fill => self.resize_area(by > 1.0),
+                Tool::Paint | Tool::Color if self.prefs.brush == BrushKind::Fill => self.resize_area(by > 1.0),
                 Tool::Joint => self.prefs.hand_size = (self.prefs.hand_size * by).clamp(0.2, 200.0),
                 _ => self.prefs.brush_size = (self.prefs.brush_size * by).clamp(0.2, 60.0),
             }
         }
-        if self.tool == Tool::Paint && hit(Modifiers::NONE, Key::E) {
+        if self.brushing() && hit(Modifiers::NONE, Key::E) {
             self.erase ^= true;
         }
     }
@@ -147,7 +147,7 @@ impl App {
             ui.add_space(8.0);
             let idle = self.busy.is_none();
             ui.add_enabled_ui(idle, |ui| {
-                if ui.button(format!("{}  Open model", icon::FOLDER_OPEN)).on_hover_text("STL, OBJ or 3MF  (Ctrl+O)").clicked() {
+                if ui.button(format!("{}  Open model", icon::FOLDER_OPEN)).on_hover_text("STL, OBJ, 3MF or GLB  (Ctrl+O)").clicked() {
                     self.open_dialog();
                 }
             });
@@ -418,6 +418,7 @@ impl App {
                 if ui.add(wide).on_hover_text("Shape a cut or move its keys after cutting. The other part follows.  (7)").clicked() {
                     self.use_tool(Tool::Joint);
                 }
+                self.color_button(ui);
                 ui.add_space(2.0);
                 match self.tool {
                     Tool::Part => {
@@ -442,6 +443,7 @@ impl App {
                     }
                     Tool::Printer => self.printer_settings(ui),
                     Tool::Joint => return self.joint_settings(ui),
+                    Tool::Color => return self.color_settings(ui),
                 }
                 ui.separator();
                 self.key_settings(ui);
@@ -551,6 +553,13 @@ impl App {
             self.erase ^= true;
         }
         hint(ui, "Hold Shift to switch to the other one for a moment, or press E.");
+        self.brush_settings(ui);
+        self.gap_settings(ui);
+        self.seam_settings(ui);
+    }
+
+    /// Which brush, and its size. The tools that paint share it.
+    pub fn brush_settings(&mut self, ui: &mut Ui) {
         segmented(ui, "brush", &mut self.prefs.brush, &[(BrushKind::Surface, "Surface"), (BrushKind::Ball, "Through"), (BrushKind::Fill, "Fill"), (BrushKind::Box, "Box"), (BrushKind::Lasso, "Lasso")]);
         match self.prefs.brush {
             BrushKind::Fill => {
@@ -581,8 +590,6 @@ impl App {
                 });
             }
         }
-        self.gap_settings(ui);
-        self.seam_settings(ui);
     }
 
     fn gap_settings(&mut self, ui: &mut Ui) {
@@ -813,6 +820,9 @@ impl App {
         if self.tool == Tool::Joint && !self.parts.is_empty() && self.also.is_empty() {
             return self.joint_go(ui);
         }
+        if self.tool == Tool::Color && !self.parts.is_empty() && self.also.is_empty() {
+            return self.color_go(ui);
+        }
         let pal = theme::of(ui);
         // A whole part has no gaps: what looks like one is where it ends.
         let missed = self.paint.as_ref().filter(|_| self.tool != Tool::Part).map_or(0, |p| p.missed.1);
@@ -965,17 +975,20 @@ impl App {
 
     fn view_bar(&mut self, ui: &mut Ui, rect: Rect) {
         let pal = theme::of(ui);
-        let width = 830.0f32.min(rect.width() - 20.0);
+        // The Color tool always shows them.
+        let colored = self.any_color() && self.tool != Tool::Color;
+        let more = if colored { 98.0 } else { 0.0 };
+        let width = (830.0f32 + more).min(rect.width() - 20.0);
         let place = |ui: &mut Ui, up: f32| {
             let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 34.0 - up), vec2(width, 44.0));
             ui.painter().rect(r, 10.0, pal.panel.gamma_multiply(0.94), Stroke::new(1.0, pal.line), StrokeKind::Inside);
             UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(Layout::left_to_right(Align::Center))
         };
-        let wide = width > 760.0;
+        let wide = width > 760.0 + more;
         let b = place(ui, 0.0);
         ui.scope_builder(b, |ui| {
             ui.label("Together");
-            ui.spacing_mut().slider_width = (ui.available_width() - if wide { 604.0 } else { 312.0 }).max(40.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - if wide { 604.0 + more } else { 312.0 + more * 0.42 }).max(40.0);
             let s = ui.add(Slider::new(&mut self.spread, 0.0..=1.0).show_value(false));
             self.peek |= s.changed();
             s.on_hover_text("Moves the pieces apart. The parts themselves don't change.");
@@ -994,6 +1007,9 @@ impl App {
             let tip = format!("Marks walls with less than {:.1} mm between their two sides, too thin to print {}  (T)", self.prefs.material().thinnest, if self.prefs.resin { "in resin" } else { "with your nozzle" });
             if theme::toggle(ui, &name(icon::ARROWS_IN_LINE_HORIZONTAL, "Thin spots"), "Thin spots", self.thin.on, &tip).clicked() {
                 self.thin.on ^= true;
+            }
+            if colored && theme::toggle(ui, &name(icon::PALETTE, "Colors"), "Colors", self.colors, "Shows the model in its own colors").clicked() {
+                self.colors ^= true;
             }
             ui.separator();
             if icon_button(ui, icon::CORNERS_OUT, "Show everything  (F)").clicked() {
@@ -1062,7 +1078,7 @@ impl App {
             logo(ui.painter(), l);
             ui.add_space(6.0);
             ui.label(bold(if hovering { "Drop it here" } else { "Cut a model into parts that fit together" }).size(17.0));
-            ui.label(RichText::new("Drop an STL, OBJ or 3MF file here, or open one.").color(pal.muted));
+            ui.label(RichText::new("Drop an STL, OBJ, 3MF or GLB file here, or open one.").color(pal.muted));
             ui.add_space(8.0);
             ui.scope(|ui| {
                 ui.set_max_width(200.0);

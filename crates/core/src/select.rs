@@ -88,9 +88,9 @@ impl Surface {
     }
 
     /// `refine`, with a new surface as the answer.
-    pub fn refined(&self, longest: impl Fn(&TriMesh, usize) -> f64, painted: &mut Vec<bool>) -> Option<Surface> {
+    pub fn refined<T: Copy>(&self, longest: impl Fn(&TriMesh, usize) -> f64, painted: &mut Vec<T>) -> Option<Surface> {
         let Some(a) = self.areas.get() else { return self.refine(longest, painted).map(Surface::new) };
-        let mut both: Vec<(bool, u32)> = painted.iter().copied().zip(a.patch.iter().copied()).collect();
+        let mut both: Vec<(T, u32)> = painted.iter().copied().zip(a.patch.iter().copied()).collect();
         let s = Surface::new(self.refine(longest, &mut both)?);
         *painted = both.iter().map(|b| b.0).collect();
         let _ = s.areas.set(a.on(both.into_iter().map(|b| b.1).collect()));

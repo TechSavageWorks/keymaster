@@ -262,8 +262,14 @@ pub struct Coat {
 }
 
 impl Coat {
-    pub fn plain(n: usize, i: Ink) -> Coat {
-        Coat { now: vec![i; n], was: vec![by_hand(i); n] }
+    /// The same all over, given as `main` says it.
+    pub fn all(n: usize, (now, was): (Ink, Ink)) -> Coat {
+        Coat { now: vec![now; n], was: vec![was; n] }
+    }
+
+    /// How many colors came from a file, however many of them are left.
+    pub fn from_file(&self) -> std::collections::HashSet<Ink> {
+        self.was.iter().copied().filter(|i| *i != BARE && !is_by_hand(*i)).collect()
     }
 
     /// Colors some triangles by hand.
@@ -339,12 +345,21 @@ impl<'a> Finder<'a> {
 /// Colors a new mesh made from other ones: by place, wherever it still has their surface. What
 /// wasn't there before, such as a cut face, gets the color most of it has.
 pub fn carried(from: &[(&Surface, Option<&Coat>)], to: TriMesh) -> (TriMesh, Option<Coat>) {
-    /// How far a surface may have been moved, such as beside a seam that was cleaned, mm.
-    const MOVED: f64 = 0.15;
-    if to.t.is_empty() || !from.iter().any(|f| f.1.is_some_and(|c| c.any())) {
+    if !from.iter().any(|f| f.1.is_some_and(|c| c.any())) {
         return (to, None);
     }
     let to = from.iter().filter_map(|f| Some((f.0, f.1?))).fold(to, |m, (s, c)| bordered(s, c, m));
+    let c = matched(from, &to);
+    (to, c)
+}
+
+/// The same for a mesh that stays as it is. Large triangles across a border get one color.
+pub fn matched(from: &[(&Surface, Option<&Coat>)], to: &TriMesh) -> Option<Coat> {
+    /// How far a surface may have been moved, such as beside a seam that was cleaned, mm.
+    const MOVED: f64 = 0.15;
+    if to.t.is_empty() || !from.iter().any(|f| f.1.is_some_and(|c| c.any())) {
+        return None;
+    }
     let finders: Vec<Finder> = from.iter().map(|f| Finder::new(&f.0.m, &f.0.tree)).collect();
     let found: Vec<Option<(Ink, Ink)>> = (0..to.t.len())
         .into_par_iter()
@@ -357,7 +372,13 @@ pub fn carried(from: &[(&Surface, Option<&Coat>)], to: TriMesh) -> (TriMesh, Opt
         .collect();
     let main = most(found.iter().enumerate().filter_map(|(t, f)| f.map(|f| (f, to.cross(t).length())))).unwrap_or((BARE, BARE));
     let (now, was) = found.into_iter().map(|f| f.unwrap_or(main)).unzip();
-    (to, Some(Coat { now, was }))
+    Some(Coat { now, was })
+}
+
+/// What is known for each triangle of a surface, on another mesh of the same surface.
+pub fn by_place<T: Copy + Send + Sync>(from: &Surface, what: &[T], to: &TriMesh, or: T) -> Vec<T> {
+    let f = Finder::new(&from.m, &from.tree);
+    (0..to.t.len()).into_par_iter().map(|t| f.at(to.centroid(t), to.normal(t), 0.0).map_or(or, |k| what[k])).collect()
 }
 
 /// Puts back the borders between colors that run across a flat face. Booleans make few large

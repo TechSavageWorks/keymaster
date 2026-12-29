@@ -663,6 +663,11 @@ pub fn write_3mf(w: impl Write + Seek, parts: &[(String, &TriMesh)]) -> Result<(
     write_3mf_colored(w, &parts.iter().map(|p| (p.0.clone(), p.1, None)).collect::<Vec<_>>(), false)
 }
 
+/// The same with the parts side by side on the floor, see [`write_3mf_colored`].
+pub fn write_3mf_apart(w: impl Write + Seek, parts: &[(String, &TriMesh)]) -> Result<(), String> {
+    write_3mf_colored(w, &parts.iter().map(|p| (p.0.clone(), p.1, None)).collect::<Vec<_>>(), true)
+}
+
 /// Colors for a 3MF, in the order of the filaments they get. Parts and places without a color come
 /// first, as the filament slicers use where nothing is said.
 pub fn filaments(parts: &[(String, &TriMesh, Option<&Coat>)]) -> Vec<Ink> {

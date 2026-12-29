@@ -81,6 +81,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             "outline" => Tool::Outline,
             "printer" => Tool::Printer,
             "joint" => Tool::Joint,
+            "color" => Tool::Color,
             _ => Tool::Plane,
         }),
         // Rays: from a point, along a direction, in model space.
@@ -301,6 +302,30 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         "move-cut" => a.leave_joint(crate::joint::Next::Recut),
         "joint-done" => a.leave_joint(crate::joint::Next::List),
         "erase" => a.erase = n(1) > 0.0,
+        // The color to paint with, as RRGGBB, then what to give it to.
+        "ink" => {
+            if let Some(i) = w.get(1).and_then(|c| keymaster_core::color::from_hex(c)) {
+                a.prefs.ink = keymaster_core::color::rgb(i);
+            }
+        }
+        "color-whole" => a.color_whole(),
+        "color-selection" => a.color_selection(),
+        "color-cut" => a.cut_off_ink(a.ink()),
+        "color-to" => {
+            let to = w.get(1).and_then(|c| keymaster_core::color::from_hex(c)).unwrap_or(0);
+            a.swap_ink(a.ink(), to);
+        }
+        "fewer-colors" => a.fewer_inks(n(1) as usize),
+        "show-colors" => a.colors = n(1) > 0.0,
+        "colors" => {
+            a.count_inks();
+            let l: Vec<String> = a.inks_used().iter().map(|(i, area)| format!("{} {area:.0} mm2", keymaster_core::color::hex(*i))).collect();
+            s.note(&format!("  {} colors: {}", l.len(), l.join(", ")));
+        }
+        "some-color" => {
+            let bare = a.parts.iter().filter(|p| !p.pin && p.coat.is_none()).count();
+            s.note(&if bare == 0 { "  every part has color".into() } else { format!("  Err({bare} parts without color)") });
+        }
         // The nozzle, for filament.
         "nozzle" => {
             a.prefs.suit(false);

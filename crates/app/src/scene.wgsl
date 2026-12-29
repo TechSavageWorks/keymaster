@@ -26,7 +26,7 @@ struct Item {
     // paint isn't shown.
     until: vec4<f32>,
     // 1 where the frame being drawn picks, 1 to show nothing but painted triangles, 1 to show
-    // nothing from behind.
+    // nothing from behind, and how strongly the model's own colors show.
     act: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -39,10 +39,12 @@ struct MeshOut {
     @location(2) paint: f32,
     // Which corner of its triangle: how far from the side across from each.
     @location(3) corner: vec3<f32>,
+    // The model's own color, clear where it has none.
+    @location(4) tint: vec4<f32>,
 }
 
 @vertex
-fn mesh_vs(@builtin(vertex_index) i: u32, @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) paint: f32) -> MeshOut {
+fn mesh_vs(@builtin(vertex_index) i: u32, @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) paint: f32, @location(4) tint: vec4<f32>) -> MeshOut {
     var o: MeshOut;
     let k = i % 3u;
     o.corner = vec3(f32(k == 0u), f32(k == 1u), f32(k == 2u));
@@ -51,6 +53,7 @@ fn mesh_vs(@builtin(vertex_index) i: u32, @location(0) p: vec3<f32>, @location(1
     o.clip.z -= item.look.y * o.clip.w;
     o.normal = n;
     o.paint = paint;
+    o.tint = tint;
     return o;
 }
 
@@ -105,7 +108,8 @@ fn shade(i: MeshOut, front: bool) -> vec3<f32> {
     // Missed spots stand out from the paint round them.
     let missed = i.paint > 1.5 && i.paint < 2.5;
     let tint = select(item.paint.rgb, vec3(0.90, 0.10, 0.12), missed);
-    var c = mix(item.color.rgb, tint, select(0.0, item.paint.a, (on || missed) && reached(i)));
+    let own = mix(item.color.rgb, i.tint.rgb, i.tint.a * item.act.w);
+    var c = mix(own, tint, select(0.0, item.paint.a, (on || missed) && reached(i)));
     let erase = frame.aim.w > 0.5;
     if (on == erase && ((i.paint > 2.5 && i.paint < 4.5) || (item.act.x > 0.5 && front && framed(i.clip.xy)))) {
         // Stripes tell what is only pointed at from what is painted already.
