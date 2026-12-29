@@ -115,6 +115,20 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 </details>
 
 <details>
+<summary>Dragging the seam to where the cut should run</summary>
+
+<img src="docs/images/seam.png" alt="The sample dragon's head in blue. The yellow line at the neck follows the mouse, with a label saying Moving the seam and a dashed ring that shows how much of the line comes along">
+
+</details>
+
+<details>
+<summary>A key in the shape of the cut</summary>
+
+<img src="docs/images/key-like-cut.png" alt="The cut faces of the sample dragon's head and neck side by side, one with a large peg that follows the outline of the neck and the other with its hole">
+
+</details>
+
+<details>
 <summary>Changing a joint by hand, both parts at once</summary>
 
 <img src="docs/images/joint.png" alt="The cut faces of the sample dragon's head and neck side by side. A brush raises the face of the head, and a dashed ring shows the same spot on the neck, which makes room">
