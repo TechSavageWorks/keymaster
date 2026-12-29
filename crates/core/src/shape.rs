@@ -12,9 +12,8 @@ use crate::bvh::Bvh;
 use crate::cap::{self, Frame};
 use crate::cut::{CutFace, Pieces};
 use crate::joints::{self, Joint, Kind, Settings};
-use crate::grips::Line;
 use crate::mesh::TriMesh;
-use crate::pocket::{self, Limits};
+use crate::pocket::{self, Form, Half, Limits};
 use crate::solid::{self, Seam};
 use glam::{DAffine3, DVec2, DVec3};
 use rayon::prelude::*;
@@ -245,7 +244,7 @@ impl Contact {
             sunk: f.sunk.as_ref().map(|s| Arc::new(s.scaled(by))),
             ..f.clone()
         };
-        let joints = self.joints.iter().map(|j| Joint { at: j.at * by, width: j.width * by, rail: j.rail * by, length: j.length * by, long: j.long.map(|l| l * by), ..j.clone() }).collect();
+        let joints = self.joints.iter().map(|j| Joint { at: j.at * by, width: j.width * by, rail: j.rail * by, length: j.length * by, long: j.long.map(|l| l * by), corner: j.corner * by, ..j.clone() }).collect();
         let s = &self.settings;
         let settings = Settings { gap: s.gap * by, plug_height: s.plug_height * by, magnet_width: s.magnet_width * by, magnet_height: s.magnet_height * by, ..s.clone() };
         Contact { id: self.id, face, joints, settings }
@@ -358,7 +357,8 @@ impl Bench {
         // The end of a part in a pocket has solid all round it, so it can be shaped right up to
         // the wall, and the brush reaches a little further to do that evenly.
         let sunk = face.sunk.as_deref();
-        let brink = |k: usize| sunk.is_some() && !on[k] && rim[k] > -(s.gap + 2.0 * start.step);
+        let gap = sunk.map_or(s.gap, |k| s.gap.max(k.form.gap));
+        let brink = |k: usize| sunk.is_some() && !on[k] && rim[k] > -(gap + 2.0 * start.step);
         let past: Vec<bool> = (0..n).map(|k| sunk.is_some() && !on[k] && !brink(k)).collect();
         let mut cap: Vec<f64> = (0..n)
             .into_par_iter()
@@ -403,7 +403,7 @@ impl Bench {
                             inside += if enters { 1 } else { -1 };
                             let edge = if i == 0 { was > 0 && inside <= 0 } else { was <= 0 && inside > 0 };
                             let off = t + from - near;
-                            if edge && off.abs() < s.gap + FROM && !(off.abs() >= best.abs()) {
+                            if edge && off.abs() < gap + FROM && !(off.abs() >= best.abs()) {
                                 best = off;
                             }
                         }
@@ -654,10 +654,9 @@ impl Bench {
         let to = [0, 1].map(|i| self.level(i, &next.t, s.gap));
         // In a pocket all of it ends at the walls: what goes on the part a hair inside its own
         // side, and the rest where the other part is solid or where there is the gap.
-        let hole = face.sunk.as_ref().map(|s| s.hole());
-        let clip = |m: Option<TriMesh>, l: Option<&[Vec<DVec2>]>, by: f64| -> Result<Option<TriMesh>, String> {
-            let (Some(m), Some(l), Some(s)) = (m.as_ref(), l, face.sunk.as_ref()) else { return Ok(m) };
-            let over = s.over(f, l, by).ok_or("The wall of the pocket could not be followed.")?;
+        let clip = |m: Option<TriMesh>, half: Half, by: f64| -> Result<Option<TriMesh>, String> {
+            let (Some(m), Some(s)) = (m.as_ref(), face.sunk.as_ref()) else { return Ok(m) };
+            let over = s.within(f, &face.outline, half, by).ok_or("The wall of the pocket could not be followed.")?;
             Ok(Some(solid::common(m, &over)?).filter(|m| !m.t.is_empty()))
         };
         let sides: Vec<Result<TriMesh, String>> = (0..2)
@@ -676,9 +675,9 @@ impl Bench {
                 let down = prism(f, g, &lowered, &(0..now.len()).map(down).collect::<Vec<_>>());
                 let (add, cut) = if i == 0 { (up, down) } else { (down, up) };
                 let goes = face.sunk.as_ref().is_some_and(|s| (s.ways() > 0.0) == (i == 0));
-                let line = if goes { Some(&face.outline[..]) } else { hole.as_deref() };
+                let half = if goes { Half::Plug } else { Half::Hole };
                 let (more, less) = if goes { (-OFF, (s.gap / 2.0).max(0.01)) } else { (0.02, OFF) };
-                let (add, cut) = (clip(add, line, more)?, clip(cut, line, less)?);
+                let (add, cut) = (clip(add, half, more)?, clip(cut, half, less)?);
                 let some = |m: Option<TriMesh>| m.into_iter().collect::<Vec<_>>();
                 let (add, cut) = (some(add), some(cut));
                 if add.is_empty() && cut.is_empty() {
@@ -695,14 +694,15 @@ impl Bench {
         let shaped = grown(g, |k| next.t[k].abs() > SAME || now[k].abs() > SAME || g.touched[k] || (to[0][k] - self.ends[0][k]).abs() > SAME);
         // Between both parts, a hair into each, wherever they aren't as they were cut.
         // Along the wall of a pocket that has to reach from the old floor to the new one.
-        let wall = |k: usize| face.sunk.is_some() && self.rim[k] < s.gap + 2.0 * g.step;
+        let gap = face.sunk.as_ref().map_or(s.gap, |k| s.gap.max(k.form.gap));
+        let wall = |k: usize| face.sunk.is_some() && self.rim[k] < gap + 2.0 * g.step;
         let room = |k: usize| {
             let (a, b) = (to[0][k], to[1][k]);
-            let (a, b) = if wall(k) { (a.min(self.cap[k]), b.max(self.cap[k] + s.gap)) } else { (a, b) };
+            let (a, b) = if wall(k) { (a.min(self.cap[k]), b.max(self.cap[k] + gap)) } else { (a, b) };
             (a - 1.5 * CLEAR, b + 1.5 * CLEAR)
         };
         let sheet = prism(f, g, &shaped, &(0..now.len()).map(room).collect::<Vec<_>>());
-        let sheet = clip(sheet, hole.as_deref(), 0.02)?;
+        let sheet = clip(sheet, Half::Hole, 0.02)?;
 
         let pieces = Pieces { parts: vec![a, b], positive: vec![false, true], faces: vec![face.clone()], ..Pieces::default() };
         let mut built = joints::build(&pieces, &joints, s);
@@ -723,14 +723,14 @@ impl Bench {
         Ok(Shaped { parts: [a, b], seam, contact: Contact { face, joints, settings: s.clone(), id: self.contact.id }, keys, pins: built.pins })
     }
 
-    /// Where the walls of the pocket may go. None where there is no pocket.
+    /// How far the pocket may go. None where there is no pocket.
     pub fn limits(&self) -> Option<Limits> {
         Limits::new(&self.contact.face, &self.whole, &self.tree)
     }
 
-    /// The same joint with the walls of its pocket moved, and what was shaped on its floor carried
+    /// The same joint with its pocket changed, and what was shaped on its floor carried
     /// over. `others` as in `open`.
-    pub fn walled(&self, walls: &[Line], t: &[f64], others: &[&Seam]) -> Result<(Bench, Vec<f64>), String> {
+    pub fn walled(&self, form: &Form, t: &[f64], others: &[&Seam]) -> Result<(Bench, Vec<f64>), String> {
         const SORRY: &str = "The pocket could not be made like this.";
         let s = &self.contact.settings;
         // Both parts with an even floor and no keys, as they were first cut.
@@ -741,7 +741,7 @@ impl Bench {
         let sink = self.contact.face.sunk.as_ref().map_or(1.0, |s| s.ways());
         let left = if sink > 0.0 { left } else { (-left.1, -left.0) };
         let face = CutFace { relief: None, ..self.contact.face.clone() };
-        let (face, a, b) = pocket::walled(&face, [a, b], &self.whole, walls, left).ok_or(SORRY)?;
+        let (face, a, b) = pocket::walled(&face, [a, b], &self.whole, form, left).ok_or(SORRY)?;
         let contact = Contact { face: face.clone(), joints: vec![], settings: s.clone(), id: self.contact.id };
         let seam = Seam { keys: vec![], sheet: None, bridge: face.fill.clone().ok_or(SORRY)?, mends: self.old.mends.clone(), between: None };
         let next = Bench::open(&a, &b, &contact, &seam, others)?;

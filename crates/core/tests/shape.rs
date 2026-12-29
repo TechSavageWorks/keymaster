@@ -6,9 +6,10 @@ use keymaster_core::bvh::Bvh;
 use keymaster_core::cap;
 use keymaster_core::cut::{cut, plane_field, Pieces};
 use keymaster_core::glam::{DAffine3, DVec2, DVec3};
-use keymaster_core::grips::Hold;
+use keymaster_core::grips::{Band, Edge, Hold};
 use keymaster_core::joints::{self, Joint, Kind, Settings, Shape, FILAMENT, RESIN};
 use keymaster_core::mesh::{box_mesh, TriMesh};
+use keymaster_core::pocket::{self, Form};
 use keymaster_core::recess::{recess, Recess};
 use keymaster_core::select::Surface;
 use keymaster_core::shape::{Bench, Brush, Contact, Shaped};
@@ -326,7 +327,6 @@ fn the_other_joint_of_two_parts_is_closed_while_one_is_open() {
 /// Every key shape can be pulled at every point, and both parts still match.
 #[test]
 fn keys_can_be_reshaped_by_their_points() {
-    use keymaster_core::joints::{Kind, Shape};
     for kind in [Kind::Peg, Kind::Dowel] {
         for shape in [Shape::Square, Shape::Round, Shape::Hex, Shape::DShape, Shape::Slot, Shape::Cross, Shape::Cut] {
             let s = Settings { kind, shape, ..Settings::default() };
@@ -371,7 +371,7 @@ fn the_floor_of_a_pocket_can_be_shaped_up_to_its_wall() {
         let whole = solid::combine(&wall, &[box_mesh(DVec3::new(-6.0, -5.0, -2.0), DVec3::new(6.0, 5.0, 24.0))], &[]).unwrap();
         let o = open(whole, DVec3::Z * 0.02, DVec3::Z, &s, true);
         let b = bench(&o);
-        let walls = o.contact.face.sunk.as_ref().expect("no pocket").walls[0].at.clone();
+        let walls = o.contact.face.sunk.as_ref().expect("no pocket").form.walls[0].top.clone();
         for by in [0.3, -0.3] {
             let mut t = b.start.t.clone();
             for i in 0..12 {
@@ -408,16 +408,17 @@ fn the_walls_of_a_pocket_can_be_moved() {
             let o = open(whole.transformed(&turn), turn.transform_point3(DVec3::Z * 0.02), turn.transform_vector3(up), &s, true);
             let b = bench(&o);
             let limits = b.limits().expect("no pocket");
-            let was = o.contact.face.sunk.as_ref().unwrap().walls.clone();
-            assert!(limits.allow(&was));
+            let was = o.contact.face.sunk.as_ref().unwrap().form.clone();
+            assert!(limits.allow(&was).is_ok());
             let area = |l: &[DVec2]| cap::signed_area(l).abs();
+            let with = |b: Band| Form { walls: vec![b], ..was.clone() };
             for shaped in [false, true] {
                 let t = if shaped { b.settled(&strokes(&b, 3.0)) } else { b.start.t.clone() };
                 let mut done = 0;
-                for (i, (hold, at)) in was[0].holds().into_iter().enumerate() {
+                for (i, (hold, at)) in was.walls[0].holds(Edge::Base).into_iter().enumerate() {
                     let in_or_out = if i % 2 == 0 { -1.2 } else { 0.5 };
-                    let new = vec![was[0].pulled(hold, (at - DVec2::ZERO).normalize_or_zero() * in_or_out)];
-                    if !limits.allow(&new) || shaped && i > 2 {
+                    let new = with(was.walls[0].pulled(Edge::Base, hold, at.normalize_or_zero() * in_or_out, false).unwrap());
+                    if limits.allow(&new).is_err() || shaped && i > 2 {
                         continue;
                     }
                     let (next, t) = b.walled(&new, &t, &[]).unwrap();
@@ -425,17 +426,146 @@ fn the_walls_of_a_pocket_can_be_moved() {
                     assert!(next.room() > 0.9, "{}", next.room());
                     let n = next.build(&t, &o.contact.joints, &s).unwrap();
                     right(&o.whole, &n, &format!("{x} {tilt} {shaped} {hold:?}"));
-                    let now = &n.contact.face.sunk.as_ref().unwrap().walls[0].at;
-                    assert!(area(now) < area(&was[0].at) || in_or_out > 0.0);
+                    let now = &n.contact.face.sunk.as_ref().unwrap().form.walls[0].base.at;
+                    assert!(area(now) < area(&was.walls[0].base.at) || in_or_out > 0.0);
                     assert_eq!(n.contact.joints.len(), o.contact.joints.len());
                     done += 1;
                 }
                 assert!(done > 0, "nothing could be moved");
             }
             // Not out of the cut, and not through itself.
-            let far = was[0].at[was[0].grips[0]];
-            assert!(!limits.allow(&[was[0].pulled(Hold::Point(0), far.normalize() * 3.0)]));
-            assert!(!limits.allow(&[was[0].pulled(Hold::Point(0), far * -2.0)]));
+            let pulled = |by: DVec2| was.walls[0].pulled(Edge::Base, Hold::Point(0), by, false).unwrap();
+            let far = was.walls[0].base.at[was.walls[0].base.grips[0]];
+            assert_eq!(limits.allow(&with(pulled(far.normalize() * 3.0))), Err(pocket::OUT));
+            assert_eq!(limits.allow(&with(pulled(far * -2.0))), Err(pocket::NARROW));
+        }
+    }
+}
+
+/// A pocket gets deeper, slanted, rounder, larger or looser, and either edge of its wall moves by
+/// itself. Whatever is allowed fits, slides and closes again.
+#[test]
+fn everything_about_a_pocket_can_be_changed() {
+    let [resin, filament] = materials();
+    for (s, l) in [(resin, &[(4, 0.0), (6, 0.4)][..]), (filament, &[(40, 0.0)][..])] {
+        for &(sides, tilt) in l {
+            let wall = box_mesh(DVec3::new(-14.0, -14.0, -10.0), DVec3::new(14.0, 14.0, 0.0));
+            let arm = tube(&[(DVec3::new(0.0, 0.0, -2.0), 6.0), (DVec3::new(0.0, 0.0, 24.0), 6.0)], sides);
+            let whole = solid::combine(&wall, &[arm], &[]).unwrap();
+            let turn = DAffine3::from_rotation_x(tilt) * DAffine3::from_rotation_y(tilt);
+            let up = if tilt > 0.0 { -DVec3::Z } else { DVec3::Z };
+            let o = open(whole.transformed(&turn), turn.transform_point3(DVec3::Z * 0.02), turn.transform_vector3(up), &s, true);
+            let b = bench(&o);
+            let limits = b.limits().unwrap();
+            let was = o.contact.face.sunk.as_ref().unwrap().form.clone();
+            let (long, wide) = was.size();
+            let first = &was.walls[0];
+            let at = |k: usize| first.base.at[first.base.grips[k]];
+            let top = |k: usize, by: f64| Form { walls: vec![first.pulled(Edge::Top, Hold::Point(k), at(k).normalize() * by, false).unwrap()], ..was.clone() };
+            let base = first.pulled(Edge::Base, Hold::After(1), at(1).lerp(at(2), 0.5).normalize() * -1.0, true).unwrap();
+            let deep = was.as_deep(4.0);
+            let forms = [
+                ("deeper", deep.clone()),
+                ("shallower", was.as_deep(0.7)),
+                ("slanted", deep.leaning(20.0)),
+                ("round", Form { corner: 1.5, ..was.clone() }),
+                ("round and slanted", Form { corner: 1.5, ..deep.leaning(12.0) }),
+                ("smaller", was.sized(long * 0.7, wide * 0.8)),
+                ("loose", Form { gap: 0.4, ..deep.leaning(8.0) }),
+                ("floor in", top(0, -1.5)),
+                ("rim in alone", Form { walls: vec![base], ..was.clone() }),
+            ];
+            for (i, (what, f)) in forms.iter().enumerate() {
+                let what = format!("{what}, {sides} sides, gap {}", s.gap);
+                assert_eq!(limits.allow(f), Ok(()), "{what}");
+                assert!(f.walls[0].slides());
+                let t = if i % 2 == 0 { b.settled(&strokes(&b, 2.0)) } else { b.start.t.clone() };
+                let (next, t) = b.walled(f, &t, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+                near(next.whole.volume(), o.whole.volume(), 0.3, &what);
+                let n = next.build(&t, &o.contact.joints, &s).unwrap();
+                right(&o.whole, &n, &what);
+                // And once more from the parts as they are now, all the way back.
+                let again = Bench::open(&n.parts[0], &n.parts[1], &n.contact, &n.seam, &[]).unwrap();
+                near(again.whole.volume(), o.whole.volume(), 0.4, &what);
+                let (back, t) = again.walled(&was, &vec![0.0; again.start.t.len()], &[]).unwrap_or_else(|e| panic!("{what}, back: {e}"));
+                right(&o.whole, &back.build(&t, &o.contact.joints, &s).unwrap(), &format!("{what}, back"));
+            }
+            assert!((deep.leaning(20.0).lean() - 20.0).abs() < 1.5, "{}", deep.leaning(20.0).lean());
+            let (l, w) = forms[5].1.size();
+            assert!((l - long * 0.7).abs() < 1e-6 && (w - wide * 0.8).abs() < 1e-6);
+            // It ends before the other side of the wall.
+            assert_eq!(limits.allow(&was.as_deep(9.9)), Err(pocket::THIN));
+            assert_eq!(limits.allow(&was.as_deep(0.1)), Err(pocket::LOW));
+            assert_eq!(limits.allow(&was.sized(long * 1.3, wide * 1.3)), Err(pocket::OUT));
+            // A pocket all of whose walls would have to move a lot stays as it is.
+            assert!(limits.eased(&was.as_deep(9.9)).is_none() && limits.eased(&was.as_deep(4.0)).as_ref() == Some(&was.as_deep(4.0)));
+            // The floor can't get past the rim: that comes along.
+            let out = first.pulled(Edge::Top, Hold::Point(0), at(0).normalize() * 0.02, false).unwrap();
+            assert!(out.slides() && out.base.at[out.base.grips[0]].length() > at(0).length());
+        }
+    }
+}
+
+/// Beside a notch in the model only the wall there moves in, and the pocket gets as deep as asked.
+#[test]
+fn a_wall_moves_in_where_a_deeper_pocket_would_leave_it_thin() {
+    let s = materials()[0].clone();
+    let wall = box_mesh(DVec3::new(-14.0, -14.0, -10.0), DVec3::new(14.0, 14.0, 0.0));
+    let arm = box_mesh(DVec3::new(-6.0, -5.0, -2.0), DVec3::new(6.0, 5.0, 24.0));
+    let notch = box_mesh(DVec3::new(6.0, -15.0, -20.0), DVec3::new(15.0, 15.0, -2.0));
+    let whole = solid::combine(&wall, &[arm], &[notch]).unwrap();
+    let o = open(whole, DVec3::Z * 0.02, DVec3::Z, &s, true);
+    let b = bench(&o);
+    let (limits, was) = (b.limits().unwrap(), o.contact.face.sunk.as_ref().unwrap().form.clone());
+    let to = was.as_deep(4.0);
+    assert_eq!(limits.allow(&to), Err(pocket::THIN));
+    let f = limits.eased(&to).expect("not eased");
+    let ((a, b0), (c, d)) = (was.size(), f.size());
+    assert!(f.deep == 4.0 && a - c > 0.2 && a - c < 1.0 && (b0 - d).abs() < 1e-6, "{a} {b0} to {c} {d}");
+    let (next, t) = b.walled(&f, &b.start.t, &[]).unwrap();
+    right(&o.whole, &next.build(&t, &o.contact.joints, &s).unwrap(), "eased");
+}
+
+/// The tip of a key is moved by itself, leans by its own angle and has rounder corners.
+#[test]
+fn the_tip_of_a_key_can_be_shaped() {
+    for shape in [Shape::Square, Shape::Round, Shape::Hex, Shape::DShape, Shape::Slot, Shape::Cross, Shape::Cut] {
+        for swap in [[Shape::Hex, Shape::Cross, Shape::Cut].contains(&shape)] {
+            let s = Settings { shape, swap, ..Settings::default() };
+            let o = open(box_mesh(DVec3::splat(-15.0), DVec3::new(15.0, 11.0, 15.0)), DVec3::Z * 0.02, DVec3::new(0.0, 0.2, 1.0).normalize(), &s, false);
+            let b = bench(&o);
+            let mut j = o.contact.joints[0].clone();
+            j.angle = if shape == Shape::Cut { j.angle } else { 0.4 };
+            let first = j.band(&s).unwrap();
+            let holds = first.holds(Edge::Top);
+            let mut keys = vec![
+                ("leans", Joint { lean: Some(15.0), ..j.clone() }),
+                ("round", Joint { corner: 1.0, ..j.clone() }),
+                ("round and leans", Joint { corner: 1.0, lean: Some(10.0), ..j.clone() }),
+            ];
+            // A long key ends with some of its tip left, so it may lean less than that.
+            let lean = |a: f64| Joint { lean: Some(a), ..j.clone() }.leans(&s);
+            assert!((lean(4.0) - 4.0).abs() < 1e-6 && lean(15.0) > lean(4.0) && lean(15.0) < 15.0 + 1e-6, "{shape:?} {}", lean(4.0));
+            for (i, by) in [(0, -0.6), (1, 0.9)] {
+                let (hold, at) = holds[i];
+                let to = first.pulled(Edge::Top, hold, at.normalize() * by, false).unwrap();
+                assert!(to.slides());
+                let k = j.with_band(&to, &s).unwrap_or_else(|| panic!("{shape:?} {hold:?} {by}"));
+                // It is where it was pulled to, and stays there when only the foot moves.
+                let l = k.band(&s).unwrap();
+                let world = |j: &Joint, p: DVec2| j.at + DVec2::from_angle(j.angle).rotate(p);
+                let near = |l: &[DVec2], p: DVec2| l.iter().map(|q| world(&k, *q).distance(p)).fold(f64::MAX, f64::min);
+                assert!(near(&l.top, world(&j, at + at.normalize() * by)) < 1e-6, "{shape:?} {hold:?}");
+                keys.push(("tip", Joint { corner: if i == 1 { 0.5 } else { 0.0 }, ..k }));
+            }
+            for (what, k) in keys {
+                let made = b.build(&b.start.t, &[k], &s).unwrap();
+                let what = format!("{shape:?} {what} {swap}");
+                assert_eq!(made.contact.joints[0].problem, None, "{what}");
+                right(&o.whole, &made, &what);
+                let again = Bench::open(&made.parts[0], &made.parts[1], &made.contact, &made.seam, &[]).unwrap();
+                near(again.whole.volume(), o.whole.volume(), 0.3, &what);
+            }
         }
     }
 }

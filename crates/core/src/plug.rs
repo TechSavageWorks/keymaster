@@ -38,7 +38,7 @@ const PAST: f64 = 0.75;
 /// Points that lie this close to a straight line are left out, mm.
 const STRAIGHT: f64 = 0.01;
 /// Most of its half width that a key may get narrower toward the tip.
-const LEANS: f64 = 0.6;
+pub(crate) const LEANS: f64 = 0.6;
 /// Looseness beyond the gap at which it still counts as fitting another way round, mm.
 const LOOSE: f64 = 0.15;
 
