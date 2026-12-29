@@ -45,7 +45,7 @@ fn open(whole: TriMesh, o: DVec3, n: DVec3, s: &Settings, sunk: bool) -> Open {
 }
 
 fn bench(o: &Open) -> Bench {
-    Bench::open(&o.parts[0], &o.parts[1], &o.contact, &o.seam).unwrap()
+    Bench::open(&o.parts[0], &o.parts[1], &o.contact, &o.seam, &[]).unwrap()
 }
 
 /// Closed, apart from each other, free to slide off, and one solid again when combined.
@@ -255,4 +255,68 @@ fn keys_shrink_to_the_room_there_is() {
     j[0].at = DVec2::new(0.0, 7.5);
     let less = joints::fitted(&o.whole, &tree, faces, &j, &k);
     assert!(less[0].problem.is_none() && less[0].width < 8.0 && less[0].width > 2.0, "{:?}", less[0]);
+}
+
+#[test]
+fn a_pocket_beside_an_edge_closes_again_and_can_be_shaped_all_over() {
+    // An arm on a wall, close to its edge, so the pocket leaves a ledge there and comes out at
+    // the seam elsewhere, in many small triangles.
+    for s in materials() {
+        for (x, sides) in [(0.0, 6), (6.5, 40), (8.0, 90)] {
+            let wall = box_mesh(DVec3::new(-14.0, -14.0, -10.0), DVec3::new(14.0, 14.0, 0.0));
+            let arm = tube(&[(DVec3::new(x, 0.0, -2.0), 5.0), (DVec3::new(x, 0.0, 24.0), 5.0)], sides);
+            let whole = solid::combine(&wall, &[arm], &[]).unwrap();
+            let o = open(whole, DVec3::Z * 0.02, DVec3::Z, &s, true);
+            assert!(o.contact.face.fill.is_some(), "{x}: no pocket");
+            let b = bench(&o);
+            near(b.whole.volume(), o.whole.volume(), 0.2, "opened");
+            assert!(b.room() > 0.95, "{x}: only {} can be shaped", b.room());
+            let mut l = o.contact.joints.clone();
+            assert!(!l.is_empty() && l[0].problem.is_none());
+            l[0].at += DVec2::new(0.7, 0.4);
+            l[0].width *= 0.6;
+            let n = b.build(&strokes(&b, 4.0), &l, &s).unwrap();
+            right(&o.whole, &n, "beside an edge");
+            // And from there once more.
+            let b = Bench::open(&n.parts[0], &n.parts[1], &n.contact, &n.seam, &[]).unwrap();
+            near(b.whole.volume(), o.whole.volume(), 0.2, "opened again");
+            assert!(b.room() > 0.9, "{x}: only {} can be shaped again", b.room());
+        }
+    }
+}
+
+#[test]
+fn a_face_that_tilted_a_little_closes_again() {
+    for s in materials() {
+        let o = open(box_mesh(DVec3::splat(-12.0), DVec3::splat(12.0)), DVec3::Z * 0.02, DVec3::new(0.0, 0.7, 1.0).normalize(), &s, false);
+        let mut far = o.parts[1].clone();
+        // One end by a hundredth, the other not at all.
+        far.v.iter_mut().for_each(|p| p.z += (p.x + 12.0) / 24.0 * 0.01);
+        let b = Bench::open(&o.parts[0], &far, &o.contact, &o.seam, &[]).unwrap();
+        near(b.whole.volume(), o.whole.volume(), 24.0 * 30.0 * 0.01, "opened");
+        assert!(b.room() > 0.95, "only {} can be shaped", b.room());
+    }
+}
+
+/// Two legs of one body, cut off together and joined by a bar below, meet it in two places.
+#[test]
+fn the_other_joint_of_two_parts_is_closed_while_one_is_open() {
+    let b3 = |a: [f64; 3], b: [f64; 3]| box_mesh(DVec3::from(a), DVec3::from(b));
+    let body = b3([-20.0, -8.0, 8.0], [20.0, 8.0, 20.0]);
+    let whole = solid::combine(&body, &[b3([-20.0, -8.0, -10.0], [-6.0, 8.0, 9.0]), b3([6.0, -8.0, -10.0], [20.0, 8.0, 9.0]), b3([-20.0, -8.0, -20.0], [20.0, 8.0, -9.0])], &[]).unwrap();
+    for s in materials() {
+        let from = Surface::new(whole.clone());
+        let p = cut(&from.m, &from.nb, &plane_field(&whole, DVec3::Z * 0.02, DVec3::Z), None, true).unwrap();
+        assert_eq!((p.parts.len(), p.faces.len()), (2, 2));
+        let joints = joints::place(&from.m, &from.tree, &p.faces, &s);
+        let built = joints::build(&p, &joints, &s);
+        for i in 0..2 {
+            let f = &p.faces[i];
+            let contact = Contact::new(f, joints.iter().filter(|j| j.face == i).cloned().collect(), &s);
+            let b = Bench::open(&built.parts[f.a], &built.parts[f.b], &contact, &built.seams[i], &[&built.seams[1 - i]]).unwrap();
+            near(b.whole.volume(), whole.volume(), 0.2, "opened");
+            assert_eq!(b.whole.shells(&b.whole.neighbors()).1, 1);
+            assert!(b.room() > 0.95, "only {} can be shaped", b.room());
+        }
+    }
 }

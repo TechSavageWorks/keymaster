@@ -29,9 +29,9 @@ const RISE: f64 = 1.2;
 /// A cap steeper than this is the wall of a pocket, which stays as it is.
 const WALL: f64 = 1.2;
 /// Changes smaller than this are none.
-const SAME: f64 = 0.004;
+const SAME: f64 = 0.002;
 /// How far a changed surface stays off one it doesn't change, so that none lie in one plane.
-const OFF: f64 = 0.002;
+const OFF: f64 = 0.001;
 /// How far the solids that change a part reach past its surface.
 const PAST: f64 = 0.1;
 /// Where a key was taken out, both surfaces are about this far from where they belong, the part
@@ -256,6 +256,17 @@ impl Contact {
         all.filter(|p| cap::clearance(*p, &self.face.outline) > 0.0).collect()
     }
 
+    /// Whether any spot of the face is far enough from its edge to be shaped.
+    pub fn roomy(&self) -> bool {
+        let (lo, hi) = extent(&self.face.outline);
+        let s = &self.settings;
+        let step = ((hi - lo).max_element() / ACROSS).clamp(CELL.0, CELL.1);
+        let need = (s.thinnest + s.gap).max(s.gap + 1.5 * step);
+        let n = ((hi - lo) / step).ceil();
+        let spot = |k: usize| lo + DVec2::new((k % n.x as usize) as f64 + 0.5, (k / n.x as usize) as f64 + 0.5) * step;
+        (0..(n.x * n.y) as usize).into_par_iter().any(|k| cap::clearance(spot(k), &self.face.outline) > need)
+    }
+
     /// Share of the cut face that a part has on its first or second side.
     pub fn share(&self, m: &TriMesh, tree: &Bvh, second: bool) -> f64 {
         let spots = self.spots();
@@ -317,8 +328,11 @@ pub struct Shaped {
 }
 
 impl Bench {
-    pub fn open(a: &TriMesh, b: &TriMesh, contact: &Contact, seam: &Seam) -> Result<Bench, String> {
-        let whole = solid::rejoin(&[a, b], &[seam]).map_err(|_| "These two no longer fit together here.".to_string())?;
+    /// `others` are the seams of further joints of these parts. Where the two meet in more than
+    /// one place those have to close too, or they are gaps in the solid that everything here is
+    /// measured in.
+    pub fn open(a: &TriMesh, b: &TriMesh, contact: &Contact, seam: &Seam, others: &[&Seam]) -> Result<Bench, String> {
+        let whole = solid::rejoin(&[a, b], &[&[seam], others].concat()).map_err(|_| "These two no longer fit together here.".to_string())?;
         let tree = Bvh::new(&whole);
         let face = &contact.face;
         let s = &contact.settings;
@@ -485,6 +499,19 @@ impl Bench {
             }
         }
         Ok(())
+    }
+
+    /// Share of what can be shaped, away from its edge, that really can go up or down. All of a
+    /// face too narrow to say.
+    pub fn room(&self) -> f64 {
+        let deep = self.start.away(|k| !self.free[k]);
+        let far = deep.iter().fold(0.0f64, |a, d| a.max(*d));
+        if far < 8.0 * self.start.step {
+            return 1.0;
+        }
+        let inner: Vec<usize> = (0..deep.len()).filter(|k| deep[*k] > far * 0.3).collect();
+        let any = |k: &&usize| self.range[**k].1 - self.range[**k].0 > 0.05;
+        inner.iter().filter(any).count() as f64 / inner.len().max(1) as f64
     }
 
     /// One of the parts without the keys of this joint.
