@@ -219,6 +219,26 @@ fn a_pocket_in_an_uneven_face_leaves_no_rim() {
             assert!(top(x, y) < 0.41, "a rim at {x} {y}: {}", top(x, y));
         }
     }
+    // `solid::bridge` leaves its film of a thousandth on the ledge beside the pocket, in both parts.
+    // Anything thicker than that is a part running into the other one.
+    let both = solid::common(&p.parts[0], &p.parts[1]).unwrap();
+    let area = (0..both.t.len()).map(|t| both.cross(t).length() / 2.0).sum::<f64>();
+    assert!(both.volume() < 3e-3 && both.volume() * 2.0 < area * 2e-3, "they run into each other: {} over {area}", both.volume());
+}
+
+/// Something small in the way near a corner takes that corner off the pocket, or moves a whole side
+/// in. A bite round it would look like damage on both parts.
+#[test]
+fn a_pocket_has_straight_sides() {
+    let hollow = block([3.2, 3.55, -6.0], [4.4, 5.0, -0.3]);
+    let whole = solid::combine(&block([-20.0, -20.0, -15.0], [20.0, 20.0, 0.0]), &[block([-5.0, -4.0, -1.0], [5.0, 4.0, 20.0])], &[hollow]).unwrap();
+    let (_, p) = posted(whole, |c| c.z > 0.01);
+    let l = &p.faces[0].outline;
+    assert!(p.faces[0].fill.is_some() && l.len() == 1 && l[0].len() <= 5, "{l:?}");
+    assert!((0..l[0].len()).all(|i| l[0][i].distance(l[0][(i + 1) % l[0].len()]) > 2.0), "{l:?}");
+    for m in &p.parts {
+        assert!(m.health().closed() && m.volume() > 0.0);
+    }
     assert!(shared(&p.parts[0], &p.parts[1]) < 1e-3, "they run into each other");
 }
 

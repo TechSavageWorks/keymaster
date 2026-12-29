@@ -33,6 +33,8 @@ pub enum Drag {
     JointKey(usize, usize),
     JointTurn(usize, usize),
     JointWide(usize, usize),
+    /// A point on the outline of a key or on the wall of a pocket, and the side.
+    JointPoint(crate::joint::Grip, usize),
 }
 
 const HANDLE: f32 = 74.0;
@@ -948,7 +950,7 @@ impl App {
                     self.move_tug(rect, pos);
                 }
             }
-            Drag::Slice(_) | Drag::Shape { .. } | Drag::JointKey(..) | Drag::JointTurn(..) | Drag::JointWide(..) => {}
+            Drag::Slice(_) | Drag::Shape { .. } | Drag::JointKey(..) | Drag::JointTurn(..) | Drag::JointWide(..) | Drag::JointPoint(..) => {}
             Drag::Frame { from, .. } => match self.prefs.brush {
                 BrushKind::Box => {
                     let r = Rect::from_two_pos(from, pos);

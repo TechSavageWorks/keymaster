@@ -308,6 +308,11 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             pressed: w[0] == "press",
             modifiers: a.feed.1,
         }),
+        "right-click" => {
+            for pressed in [true, false] {
+                a.feed.0.push(eframe::egui::Event::PointerButton { pos: s.mouse, button: eframe::egui::PointerButton::Secondary, pressed, modifiers: a.feed.1 });
+            }
+        }
         "hold" => {
             let m = eframe::egui::Modifiers { shift: rest.contains("shift"), ctrl: rest.contains("ctrl"), command: rest.contains("ctrl"), alt: rest.contains("alt"), ..Default::default() };
             a.feed.0.push(eframe::egui::Event::ModifiersChanged(m));
@@ -338,6 +343,16 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             if let Some(p) = a.joint_spot(n(1) as usize, n(2), n(3)) {
                 a.feed.0.push(eframe::egui::Event::PointerMoved(p));
                 s.mouse = p;
+            }
+        }
+        // A point of the chosen key or of the pocket, on a side, and how many pixels beside it.
+        "on-point" => {
+            if let Some(p) = a.joint_point(n(1) as usize, w.get(2) == Some(&"wall"), n(3) as usize) {
+                let p = p + eframe::egui::vec2(n(4) as f32, n(5) as f32);
+                a.feed.0.push(eframe::egui::Event::PointerMoved(p));
+                s.mouse = p;
+            } else {
+                s.note("  no such point");
             }
         }
         // Whether both parts fit: what the parts have in common, and what is missing between them.

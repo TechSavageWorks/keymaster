@@ -5,6 +5,7 @@ use crate::cap::{self, Frame};
 use crate::cut::{CutFace, Pieces};
 use crate::hinge::{self, Mover, Moving};
 use crate::mesh::TriMesh;
+use crate::grips::{self, Line};
 use crate::plug;
 use crate::rails;
 use crate::shells::tolerance;
@@ -146,6 +147,8 @@ pub struct Joint {
     /// Outline of a key in the shape of the cut, for a width of one, round `at`. Every point of it
     /// is seen from the middle.
     pub plug: Option<Arc<Vec<DVec2>>>,
+    /// Which corners of that a person can drag, once one was.
+    pub grips: Option<Arc<Vec<usize>>>,
     /// A rail on the other part than usual, because only this way round there is room for it.
     pub flip: bool,
     /// How far it reaches past the cut face.
@@ -159,6 +162,8 @@ pub struct Joint {
 }
 
 const ROOT: f64 = 0.6;
+/// How far every side of a key reshaped by hand has to run past its middle, against half its width.
+const SEEN: f64 = 0.4;
 
 /// Outline of a key, `grow` wider on every side. The number of points depends only on the shape.
 pub fn outline(shape: Shape, width: f64, grow: f64) -> Vec<DVec2> {
@@ -240,7 +245,47 @@ pub fn kind_of(j: &Joint, s: &Settings) -> Kind {
 impl Joint {
     /// An ordinary key, not checked yet.
     pub(crate) fn new(face: usize, at: DVec2, angle: f64, width: f64) -> Joint {
-        Joint { face, at, angle, width, rail: 0.0, plug: None, flip: false, length: 0.0, long: None, mover: None, problem: None }
+        Joint { face, at, angle, width, rail: 0.0, plug: None, grips: None, flip: false, length: 0.0, long: None, mover: None, problem: None }
+    }
+
+    /// The outline with the points a person can drag, round `at` and along its own directions.
+    /// None for what has a fixed shape: magnets, and the small rails.
+    pub fn line(&self, s: &Settings) -> Option<Line> {
+        if s.kind == Kind::Magnet || self.rail > 0.0 || self.mover.is_some() {
+            return None;
+        }
+        Some(match (&self.plug, &self.grips) {
+            (Some(l), Some(g)) => Line { at: l.iter().map(|p| *p * self.width).collect(), grips: g.to_vec() },
+            _ => Line::new(&form(self, s, self.width, 0.0)),
+        })
+    }
+
+    /// The same key with this outline instead, or `None` if no key can have it.
+    pub fn with_line(&self, l: &Line, s: &Settings) -> Option<Joint> {
+        // Seen from its middle all round, a key that gets narrower toward the tip can't catch.
+        let (c, past) = grips::seen_from(&l.at);
+        let l = l.moved(-c);
+        let n = l.at.len();
+        let half = (0..n).map(|i| cap::seg_dist(DVec2::ZERO, l.at[i], l.at[(i + 1) % n])).fold(f64::INFINITY, f64::min);
+        if past < half * SEEN || half * 2.0 < s.smallest || !l.good(s.smallest.min(half)) {
+            return None;
+        }
+        let own = l.scaled(0.5 / half);
+        Some(Joint {
+            at: self.at + DVec2::from_angle(self.angle).rotate(c),
+            width: half * 2.0,
+            plug: Some(Arc::new(own.at)),
+            grips: Some(Arc::new(own.grips)),
+            // The height stays what it was, however wide it gets.
+            long: self.long.or(Some(self.length)),
+            ..self.clone()
+        })
+    }
+
+    /// Whether the sides lean by an angle and the height is its own, as on a key in the shape of
+    /// the cut. One that was only reshaped by hand stays what it was.
+    fn large(&self, s: &Settings) -> bool {
+        self.plug.is_some() && (self.grips.is_none() || shape_of(s) == Shape::Cut)
     }
 
     /// Whether the peg of this key belongs to the second part of its face.
@@ -392,7 +437,7 @@ pub(crate) fn dense(l: &[DVec2], step: f64) -> Vec<DVec2> {
 fn lengths(s: &Settings, j: &Joint) -> (f64, f64) {
     if s.kind == Kind::Magnet {
         (s.magnet_height, s.magnet_height)
-    } else if j.plug.is_some() {
+    } else if j.large(s) {
         plug::lengths(s, j.width)
     } else {
         (j.width * s.length_ratio, j.width * s.length_ratio.min(STUBBY))
@@ -731,6 +776,12 @@ pub fn again(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], joints: &[Joint], s:
             }
             out.pop();
         }
+        // One reshaped by hand stays that way, as a loose dowel too.
+        if old.grips.is_some() && s.kind != Kind::Magnet {
+            out.push(old.clone());
+            check_all(skin, tree, faces, &mut out, s);
+            continue;
+        }
         // There is only one key in the shape of a cut.
         if out.iter().any(|j| j.plug.is_some() && j.face == old.face) {
             continue;
@@ -810,7 +861,8 @@ fn body(face: &CutFace, j: &Joint, s: &Settings, up: bool, from: f64, grow: f64,
     let f = Frame { n: face.frame.n * sign, v: face.frame.v * sign, ..face.frame };
     let at = DVec2::new(j.at.x, j.at.y * sign);
     let tip = match &j.plug {
-        Some(_) if taper > 0.0 => j.width - 2.0 * plug::lean(j, s),
+        Some(_) if taper > 0.0 && j.large(s) => j.width - 2.0 * plug::lean(j, s),
+        Some(_) if taper > 0.0 => j.width * (1.0 - taper / 100.0),
         Some(_) => j.width,
         None => j.width * (1.0 - taper / 100.0),
     };
@@ -839,7 +891,7 @@ fn body(face: &CutFace, j: &Joint, s: &Settings, up: bool, from: f64, grow: f64,
 
 /// Percent for ordinary keys. One in the shape of the cut leans by an angle of its own.
 fn taper_of(j: &Joint, s: &Settings) -> f64 {
-    if j.plug.is_some() { s.plug_lean } else { s.taper }
+    if j.large(s) { s.plug_lean } else { s.taper }
 }
 
 /// The line a key makes on the cut face.

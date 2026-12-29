@@ -3,8 +3,10 @@
 mod common;
 use common::*;
 use keymaster_core::bvh::Bvh;
+use keymaster_core::cap;
 use keymaster_core::cut::{cut, plane_field, Pieces};
 use keymaster_core::glam::{DAffine3, DVec2, DVec3};
+use keymaster_core::grips::Hold;
 use keymaster_core::joints::{self, Joint, Kind, Settings, Shape, FILAMENT, RESIN};
 use keymaster_core::mesh::{box_mesh, TriMesh};
 use keymaster_core::recess::{recess, Recess};
@@ -317,6 +319,123 @@ fn the_other_joint_of_two_parts_is_closed_while_one_is_open() {
             near(b.whole.volume(), whole.volume(), 0.2, "opened");
             assert_eq!(b.whole.shells(&b.whole.neighbors()).1, 1);
             assert!(b.room() > 0.95, "only {} can be shaped", b.room());
+        }
+    }
+}
+
+/// Every key shape can be pulled at every point, and both parts still match.
+#[test]
+fn keys_can_be_reshaped_by_their_points() {
+    use keymaster_core::joints::{Kind, Shape};
+    for kind in [Kind::Peg, Kind::Dowel] {
+        for shape in [Shape::Square, Shape::Round, Shape::Hex, Shape::DShape, Shape::Slot, Shape::Cross, Shape::Cut] {
+            let s = Settings { kind, shape, ..Settings::default() };
+            let o = open(box_mesh(DVec3::splat(-15.0), DVec3::new(15.0, 11.0, 15.0)), DVec3::Z * 0.02, DVec3::new(0.0, 0.2, 1.0).normalize(), &s, false);
+            let b = bench(&o);
+            let mut j = o.contact.joints[0].clone();
+            j.angle = 0.4;
+            let first = j.line(&s).unwrap();
+            for (i, (hold, at)) in first.holds().into_iter().enumerate() {
+                let by = at.normalize_or_zero() * if i % 3 == 0 { -0.8 } else { 1.1 };
+                let Some(n) = j.with_line(&first.pulled(hold, by), &s) else { continue };
+                // Its corners are where they were pulled to.
+                let l = n.line(&s).unwrap();
+                let there = n.at + DVec2::from_angle(n.angle).rotate(l.at.iter().copied().min_by(|p, q| {
+                    let d = |p: DVec2| (n.at + DVec2::from_angle(n.angle).rotate(p)).distance(j.at + DVec2::from_angle(j.angle).rotate(at + by));
+                    d(*p).total_cmp(&d(*q))
+                }).unwrap());
+                assert!(there.distance(j.at + DVec2::from_angle(j.angle).rotate(at + by)) < 1e-6, "{shape:?} {hold:?}");
+                if i % 7 != 0 || kind == Kind::Dowel && shape != Shape::Hex {
+                    continue;
+                }
+                let made = b.build(&b.start.t, &[n.clone()], &s).unwrap();
+                right(&o.whole, &made, &format!("{kind:?} {shape:?} {hold:?}"));
+                if made.contact.joints[0].problem.is_none() {
+                    // And once more from the parts as they are now.
+                    let b = Bench::open(&made.parts[0], &made.parts[1], &made.contact, &made.seam, &[]).unwrap();
+                    near(b.whole.volume(), o.whole.volume(), 0.3, "opened again");
+                    let l = made.contact.joints[0].line(&s).unwrap();
+                    let again = made.contact.joints[0].with_line(&l.pulled(Hold::Point(0), l.at[l.grips[0]] * 0.1), &s).unwrap();
+                    right(&o.whole, &b.build(&b.start.t, &[again], &s).unwrap(), "pulled again");
+                }
+            }
+        }
+    }
+}
+
+/// The brush works right up to the wall of a pocket, which has solid all round it.
+#[test]
+fn the_floor_of_a_pocket_can_be_shaped_up_to_its_wall() {
+    for s in materials() {
+        let wall = box_mesh(DVec3::new(-14.0, -14.0, -10.0), DVec3::new(14.0, 14.0, 0.0));
+        let whole = solid::combine(&wall, &[box_mesh(DVec3::new(-6.0, -5.0, -2.0), DVec3::new(6.0, 5.0, 24.0))], &[]).unwrap();
+        let o = open(whole, DVec3::Z * 0.02, DVec3::Z, &s, true);
+        let b = bench(&o);
+        let walls = o.contact.face.sunk.as_ref().expect("no pocket").walls[0].at.clone();
+        for by in [0.3, -0.3] {
+            let mut t = b.start.t.clone();
+            for i in 0..12 {
+                b.dab(&mut t, Brush::Push, DVec2::new(4.6, i as f64 * 0.5 - 3.0), 2.0, by);
+            }
+            // Digging follows the brush up to the wall. Raising stops below the ledge, but nothing
+            // stays flat there.
+            let moved = |x: f64| {
+                let i = (0..b.start.t.len()).min_by(|p, q| b.start.node(*p).distance(DVec2::new(x, 0.0)).total_cmp(&b.start.node(*q).distance(DVec2::new(x, 0.0)))).unwrap();
+                (b.settled(&t)[i] - b.settled(&b.start.t)[i]).abs()
+            };
+            let side = walls.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+            let least = if by > 0.0 { moved(4.6) * 0.4 } else { 0.15 };
+            assert!(moved(side - 0.4) > least && moved(4.6) > 0.5, "{by}: {} of {}", moved(side - 0.4), moved(4.6));
+            let n = b.build(&t, &o.contact.joints, &s).unwrap();
+            right(&o.whole, &n, "up to the wall");
+            let again = Bench::open(&n.parts[0], &n.parts[1], &n.contact, &n.seam, &[]).unwrap();
+            near(again.whole.volume(), o.whole.volume(), 0.2, "opened again");
+        }
+    }
+}
+
+/// The walls of a pocket move, whatever was shaped on its floor and whichever keys stand there.
+#[test]
+fn the_walls_of_a_pocket_can_be_moved() {
+    for s in materials() {
+        for (x, sides, tilt) in [(0.0, 4, 0.0), (6.5, 40, 0.0), (0.0, 6, 0.4)] {
+            let wall = box_mesh(DVec3::new(-14.0, -14.0, -10.0), DVec3::new(14.0, 14.0, 0.0));
+            let arm = tube(&[(DVec3::new(x, 0.0, -2.0), 6.0), (DVec3::new(x, 0.0, 24.0), 6.0)], sides);
+            let whole = solid::combine(&wall, &[arm], &[]).unwrap();
+            // The last one lies askew, and is cut from the other side.
+            let turn = DAffine3::from_rotation_x(tilt) * DAffine3::from_rotation_y(tilt);
+            let up = if tilt > 0.0 { -DVec3::Z } else { DVec3::Z };
+            let o = open(whole.transformed(&turn), turn.transform_point3(DVec3::Z * 0.02), turn.transform_vector3(up), &s, true);
+            let b = bench(&o);
+            let limits = b.limits().expect("no pocket");
+            let was = o.contact.face.sunk.as_ref().unwrap().walls.clone();
+            assert!(limits.allow(&was));
+            let area = |l: &[DVec2]| cap::signed_area(l).abs();
+            for shaped in [false, true] {
+                let t = if shaped { b.settled(&strokes(&b, 3.0)) } else { b.start.t.clone() };
+                let mut done = 0;
+                for (i, (hold, at)) in was[0].holds().into_iter().enumerate() {
+                    let in_or_out = if i % 2 == 0 { -1.2 } else { 0.5 };
+                    let new = vec![was[0].pulled(hold, (at - DVec2::ZERO).normalize_or_zero() * in_or_out)];
+                    if !limits.allow(&new) || shaped && i > 2 {
+                        continue;
+                    }
+                    let (next, t) = b.walled(&new, &t, &[]).unwrap();
+                    near(next.whole.volume(), o.whole.volume(), 0.3, "opened");
+                    assert!(next.room() > 0.9, "{}", next.room());
+                    let n = next.build(&t, &o.contact.joints, &s).unwrap();
+                    right(&o.whole, &n, &format!("{x} {tilt} {shaped} {hold:?}"));
+                    let now = &n.contact.face.sunk.as_ref().unwrap().walls[0].at;
+                    assert!(area(now) < area(&was[0].at) || in_or_out > 0.0);
+                    assert_eq!(n.contact.joints.len(), o.contact.joints.len());
+                    done += 1;
+                }
+                assert!(done > 0, "nothing could be moved");
+            }
+            // Not out of the cut, and not through itself.
+            let far = was[0].at[was[0].grips[0]];
+            assert!(!limits.allow(&[was[0].pulled(Hold::Point(0), far.normalize() * 3.0)]));
+            assert!(!limits.allow(&[was[0].pulled(Hold::Point(0), far * -2.0)]));
         }
     }
 }
