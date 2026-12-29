@@ -1,13 +1,15 @@
 //! Parts have to come off in a straight line, keys and all.
 
+use keymaster_core::cap::clearance;
 use keymaster_core::cut::{cut_painted, CutFace, Pieces};
-use keymaster_core::glam::DVec3;
-use keymaster_core::joints::{build, place, Settings};
+use keymaster_core::glam::{DAffine3, DVec2, DVec3};
+use keymaster_core::joints::{build, place, rooted, Settings, LOOSE};
 use keymaster_core::mesh::box_mesh;
 use keymaster_core::recess::{recess, Recess};
 use keymaster_core::seat::seat;
 use keymaster_core::select::Surface;
 use keymaster_core::slide::{cut, divided, eased, ways, Cut, Pair, Seam};
+use keymaster_core::solid::combine;
 use keymaster_core::TriMesh;
 
 fn usual() -> Seam {
@@ -89,6 +91,53 @@ fn a_seam_that_goes_up_and_down_slides_off() {
         let c = cut(&s, &s.seam_moved(&on, 1, 0.0)).unwrap();
         assert!(check(&s, c) > 0, "and has a key, {high}");
     }
+}
+
+/// A key stood beside its part once: the outline of a face that isn't level was moved to the new
+/// direction as if it were.
+#[test]
+fn a_turned_face_keeps_its_outline() {
+    let s = ball(20.0);
+    let on = paint(&s, |c| c.z > 5.0 * (c.y.atan2(c.x) * 2.0).cos());
+    let p = cut_painted(&s, &s.seam_moved(&on, 1, 0.0)).unwrap().0;
+    let mut f = p.faces[0].clone();
+    f.turn((f.frame.n + f.frame.u * 0.4).normalize());
+    let rim: Vec<DVec3> = f.skin.v.clone();
+    for q in &f.outline[0] {
+        let off = rim.iter().map(|p| f.frame.to_2d(*p).distance(*q)).fold(f64::INFINITY, f64::min);
+        assert!(off < 1e-6, "{off} mm off the rim");
+    }
+    // Wherever the outline says there is a face, there is one, and nowhere else.
+    for x in -20..=20 {
+        for y in -20..=20 {
+            let q = DVec2::new(x as f64, y as f64) + 0.013;
+            let edge = clearance(q, &f.outline);
+            if edge.abs() > 0.05 {
+                assert_eq!(edge > 0.0, f.covered(q).is_some(), "{q}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_its_part_cannot_hold_is_left_out() {
+    let s = fine(box_mesh(DVec3::ZERO, DVec3::new(20.0, 20.0, 30.0)), 3.0);
+    let on = paint(&s, |c| c.z > 15.0);
+    let mut p = cut(&s, &s.seam_moved(&on, 1, 0.0)).unwrap().pieces;
+    let k = Settings::default();
+    let mut joints = place(&s.m, &s.tree, &p.faces, &k);
+    rooted(&p, &mut joints, &k);
+    assert!(!joints.is_empty() && joints.iter().all(|j| j.problem.is_none()), "good keys stay: {joints:?}");
+    // The side with the pegs loses what is under them.
+    let own = if joints[0].swapped(&k) { p.faces[0].b } else { p.faces[0].a };
+    let mid = p.parts[own].bounds().center().z;
+    let up = if mid > 15.0 { DVec3::Z } else { -DVec3::Z };
+    let hole = box_mesh(DVec3::new(1.0, 1.0, 13.0), DVec3::new(19.0, 19.0, 17.0));
+    p.parts[own] = combine(&p.parts[own], &[], &[hole.transformed(&DAffine3::from_translation(up * 0.5))]).unwrap();
+    rooted(&p, &mut joints, &k);
+    assert!(joints.iter().all(|j| j.problem == Some(LOOSE)), "{joints:?}");
+    let b = build(&p, &joints, &k);
+    assert!(b.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0 && m.shells(&m.neighbors()).1 == 1), "no loose pieces");
 }
 
 #[test]

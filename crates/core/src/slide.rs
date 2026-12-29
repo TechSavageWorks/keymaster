@@ -2,7 +2,6 @@
 //! without running into what it was cut from.
 
 use crate::bvh::Bvh;
-use crate::cap::Frame;
 use crate::cut::{cut_painted, cut_toward, CutError, CutFace, Pieces, Ring, Toward};
 use crate::mesh::{flood, TriMesh, NONE};
 use crate::recess::rims;
@@ -396,14 +395,9 @@ fn aim(p: &mut Pieces, a: usize, b: usize, d: DVec3) {
     const ALONG: f64 = 0.996;
     for f in p.faces.iter_mut().filter(|f| (f.a, f.b) == (a, b) || (f.a, f.b) == (b, a)) {
         let n = if f.a == a { -d } else { d };
-        if f.frame.n.dot(n) > ALONG {
-            continue;
+        if f.frame.n.dot(n) <= ALONG {
+            f.turn(n);
         }
-        let frame = Frame::new(f.frame.o, n);
-        for l in &mut f.outline {
-            l.iter_mut().for_each(|q| *q = frame.to_2d(f.frame.at(*q, 0.0)));
-        }
-        f.frame = frame;
     }
 }
 
@@ -642,11 +636,8 @@ fn let_go(p: &Pieces, part: usize, d: DVec3) -> Option<(Pieces, Stays)> {
     if !faces.iter().any(|f| f.keys) {
         // A wavy face may hold keys too, they go in along the way out.
         if let Some(f) = faces.first_mut() {
-            let frame = Frame::new(f.frame.o, -d);
-            for l in &mut f.outline {
-                l.iter_mut().for_each(|q| *q = frame.to_2d(f.frame.at(*q, 0.0)));
-            }
-            (f.frame, f.keys) = (frame, true);
+            f.turn(-d);
+            f.keys = true;
         }
     }
     let mut q = p.clone();

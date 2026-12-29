@@ -35,6 +35,7 @@ struct Seen {
     volume: f64,
     /// Shells smaller than anything worth printing that the model didn't have.
     flecks: usize,
+    loose: usize,
     /// Parts smaller than anything worth printing.
     crumbs: usize,
     /// How deep finished parts lie in each other, mm, and how much of the surface does.
@@ -109,10 +110,13 @@ fn overlap(a: &TriMesh, b: &Solid) -> (f64, f64) {
 }
 
 /// How much of `a` runs into `b` when it is moved along `d`: share of spots and how deep.
-fn blocked(l: &[(DVec3, DVec3, f64)], b: &Solid, d: DVec3) -> (f64, f64) {
+/// `bare` is `a` without its keys.
+fn blocked(l: &[(DVec3, DVec3, f64)], bare: &TriMesh, b: &Solid, d: DVec3) -> (f64, f64) {
     // Once it has gone its own length it is out, and can be turned away from what lies further on.
-    let (lo, hi) = l.iter().map(|s| s.0.dot(d)).fold((f64::INFINITY, f64::NEG_INFINITY), |a, h| (a.0.min(h), a.1.max(h)));
-    let travel = (hi - lo).max(1.0);
+    // So are keys that reach past it: they come out of holes no deeper than they are long.
+    let long = |l: &mut dyn Iterator<Item = f64>| l.fold((f64::INFINITY, f64::NEG_INFINITY), |a, h| (a.0.min(h), a.1.max(h)));
+    let (own, all) = (long(&mut bare.v.iter().map(|p| p.dot(d))), long(&mut l.iter().map(|s| s.0.dot(d))));
+    let travel = (own.1 - own.0).max(own.0 - all.0 + 1.0).max(all.1 - own.1 + 1.0);
     let hit: Vec<f64> = l
         .par_iter()
         .filter_map(|s| {
@@ -140,15 +144,15 @@ fn blocked(l: &[(DVec3, DVec3, f64)], b: &Solid, d: DVec3) -> (f64, f64) {
 }
 
 /// The best straight way to take `a` off `b`.
-fn way_off(a: &TriMesh, b: &Solid, first: &[DVec3]) -> (DVec3, f64, f64) {
+fn way_off(a: &TriMesh, bare: &TriMesh, b: &Solid, first: &[DVec3]) -> (DVec3, f64, f64) {
     let few = spots(a, 500);
     let many = spots(a, 5000);
-    let mut all: Vec<(f64, DVec3)> = first.iter().copied().chain(slide::ball(160)).map(|d| (blocked(&few, b, d).0, d)).collect();
+    let mut all: Vec<(f64, DVec3)> = first.iter().copied().chain(slide::ball(160)).map(|d| (blocked(&few, bare, b, d).0, d)).collect();
     all.sort_by(|x, y| x.0.total_cmp(&y.0));
     all.iter()
         .take(4)
         .map(|x| {
-            let (share, deep) = blocked(&many, b, x.1);
+            let (share, deep) = blocked(&many, bare, b, x.1);
             (x.1, share, deep)
         })
         .min_by(|x, y| x.1.total_cmp(&y.1))
@@ -203,6 +207,9 @@ fn measure(whole: &Surface, plan: &Plan, parts: &[Part], warnings: Vec<String>) 
     s.keys = plan.joints.iter().filter(|j| j.problem.is_none()).count();
     s.refused = plan.joints.len() - s.keys;
     s.bare = plan.unkeyed();
+    // A key that stands on nothing is a loose piece inside its neighbor.
+    let loose = |p: &&Part| p.mesh().shells(&p.surf.nb).1;
+    s.loose = if s.shells { 0 } else { real.iter().map(loose).sum::<usize>().saturating_sub(plan.pieces.parts.iter().map(|m| m.shells(&m.neighbors()).1).sum()) };
     let solids: Vec<Solid> = real.iter().map(|p| Solid::new(p.mesh())).collect();
     let before = Solid { m: &whole.m, tree: Bvh::new(&whole.m) };
 
@@ -220,9 +227,9 @@ fn measure(whole: &Surface, plan: &Plan, parts: &[Part], warnings: Vec<String>) 
     if std::env::var("WAYS").is_ok() {
         for (a, b, w) in slide::ways(&plan.pieces) {
             let (pa, pb) = (&plan.pieces.parts[a], Solid::new(&plan.pieces.parts[b]));
-            let mine = blocked(&spots(pa, 5000), &pb, w.d);
-            let back = blocked(&spots(pa, 5000), &pb, -w.d);
-            let done = blocked(&spots(real[a].mesh(), 5000), &solids[b], w.d);
+            let mine = blocked(&spots(pa, 5000), pa, &pb, w.d);
+            let back = blocked(&spots(pa, 5000), pa, &pb, -w.d);
+            let done = blocked(&spots(real[a].mesh(), 5000), pa, &solids[b], w.d);
             let l = spots(pa, 5000);
             for t in [0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0] {
                 let deep: Vec<f64> = l.par_iter().map(|s| s.0 + w.d * t).filter(|p| pb.inside(*p)).map(|p| pb.far(p)).filter(|x| *x > 0.2).collect();
@@ -248,7 +255,7 @@ fn measure(whole: &Surface, plan: &Plan, parts: &[Part], warnings: Vec<String>) 
         let first: Vec<DVec3> = plan.pieces.faces.iter().filter(|f| (f.a.min(f.b), f.a.max(f.b)) == (a, b)).flat_map(|f| [f.frame.n, -f.frame.n]).collect();
         // The way the plan means them to go is tried too, measured on the finished parts.
         let first: Vec<DVec3> = first.into_iter().chain(meant.iter().flat_map(|d| [*d, -*d])).collect();
-        let (_, share, deep) = way_off(real[small].mesh(), &solids[large], &first);
+        let (_, share, deep) = way_off(real[small].mesh(), &plan.pieces.parts[small], &solids[large], &first);
         if share > s.stuck {
             (s.stuck, s.stuck_deep) = (share, deep);
         }
@@ -596,6 +603,7 @@ fn line(model: &str, tool: &str, what: &str, set: &str, r: &Result<Seen, String>
             if s.open > 0 { flags.push("OPEN") }
             if s.volume.abs() > 0.02 && !s.holes && !s.shells { flags.push("VOLUME") }
             if s.flecks > 0 { flags.push("FLECKS") }
+            if s.loose > 0 { flags.push("LOOSE") }
             if s.crumbs > 0 { flags.push("CRUMBS") }
             if s.overlap > 0.1 && s.overlap_share > 0.002 { flags.push("OVERLAP") }
             if s.stuck > 0.01 && s.stuck_deep > 0.3 { flags.push(if s.fit == Some(Fit::Stuck) { "STUCK-SAID" } else { "CATCHES" }) }
@@ -775,7 +783,7 @@ pub fn run(args: &[String]) {
                                     let o = overlap(real[i].mesh(), &solids[j]);
                                     if o.1 > 0.002 { deep = deep.max(o.0) }
                                     if i < j {
-                                        let w = way_off(real[i].mesh(), &solids[j], &[DVec3::X, -DVec3::X, DVec3::Y, -DVec3::Y, DVec3::Z, -DVec3::Z]);
+                                        let w = way_off(real[i].mesh(), real[i].mesh(), &solids[j], &[DVec3::X, -DVec3::X, DVec3::Y, -DVec3::Y, DVec3::Z, -DVec3::Z]);
                                         if w.1 > stuck.0 { stuck = (w.1, w.2) }
                                     }
                                 }

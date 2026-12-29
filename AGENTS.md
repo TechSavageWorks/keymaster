@@ -29,7 +29,7 @@ target/release/Keymaster --review out model.stl random:7:3   # every kind of cut
 scripts/check-root.sh
 ```
 
-The app also builds and runs on Linux (with `xvfb-run` when there is no screen), which is handy for screenshots. Windows is the only platform that ships.
+It also builds and runs on Linux (`xvfb-run` without a screen), handy for screenshots. Only Windows ships.
 
 ## Rules that must not break
 
@@ -45,7 +45,7 @@ The app also builds and runs on Linux (with `xvfb-run` when there is no screen),
 
 A cut is a number at every vertex (a field): the seam is where it crosses zero, and `chosen` can limit it to one seam. `cut` splits the crossing triangles, links the new points into rings, and fills each ring once so both parts share exactly the same face. A plane gives a flat field; painted areas give a smoothed one (`seam_field`), whose face is lifted to follow the seam. The cut has to take what is painted: `held` adds vertices to strips that have none of their own, and `level` only allows a flat face that keeps to the paint.
 
-Many models are dozens of closed shells pushed into each other. A flat cut at one spot takes every ring in that cross section (`rings_at`), and `Gather` then joins pieces that touch, firmest contact first, never across the cut. `Reach` says how shells the cut misses pick a side. Never hand them out by distance alone: that once gave a hand the robot's legs.
+Many models are dozens of closed shells in each other. A flat cut at one spot takes every ring in that cross section (`rings_at`), and `Gather` then joins pieces that touch, firmest contact first, never across the cut. `Reach` says how shells the cut misses pick a side. Never hand them out by distance alone: that once gave a hand the robot's legs.
 
 `parts::Natural` finds what a click means. It fills the model with cells, follows lines from every tip to the thickest spot, and keeps the narrow places the model gets larger past. Each is squared up, mirrored where the model is symmetric, and tried with a real cut before it is offered. What stands on the model inside a crease (`feet`) comes off flush at its foot. Pieces inherit the joints as `Place`s, so a leftover is never judged on its own. A change there needs the `parts`, `apart` and `leftover` examples on smooth and blocky models, by eye.
 
@@ -67,9 +67,9 @@ No part may keep spikes or flecks from a cut (owner's rule, 2026-12-28). `chips:
 
 Work out what the person means instead of refusing (owner's rule, 2026-12-28). `model::solved` runs when a painted cut doesn't work: small spots that were missed come along, and what is only a surface goes into the model as a solid part (`inlay`: straight down to a level floor below its lowest spot). A message is only for what can't be solved, in two short lines, with one button that does what it says. A change there needs painted panels on many models, with pictures of both parts.
 
-`joints::place` finds the roomiest spots on each face, `check_all` measures the wall around each key, and `build` carves the keys with exact booleans. It also returns a `Seam` per face; parts carry these so `solid::rejoin` can close the cut. It fills key gaps before the parts meet, because booleans on two faces that agree only up to rounding go wrong.
+`joints::place` finds the roomiest spots on each face, `check_all` measures the wall around each key, and `build` carves the keys with exact booleans. It also returns a `Seam` per face; parts carry these so `solid::rejoin` can close the cut. It fills key gaps before the parts meet, because booleans on two faces that agree only up to rounding go wrong. Turning a cut face: [rule 6](docs/agents/rules/001-010.md#rule-6).
 
-Two parts that got no key get a rail (`rails`), so small parts line up too. An ordinary key wants its wall inside the cut face; `rails::Map` measures the solid itself, column by column, so a slot may use what lies beside the face, and the rail may reach past it only where both parts are closer than `COVER`, or it shows. The slot goes into the part with more room (`Joint::flip`), so ask `Joint::swapped`, never `Settings::swap`, whose peg it is. A change there needs rails slid out of their slots on many models (`tests/rails.rs`).
+Two parts that got no key get a rail (`rails`). An ordinary key wants its wall inside the cut face; `rails::Map` measures the solid itself, column by column, so a slot may use what lies beside the face, and the rail may reach past it only where both parts are closer than `COVER`, or it shows. The slot goes into the part with more room (`Joint::flip`), so ask `Joint::swapped`, never `Settings::swap`, whose peg it is. A change there needs rails slid out of their slots on many models (`tests/rails.rs`).
 
 Seams dragged on the model and keys shaped like the cut: see [rule 3](docs/agents/rules/001-010.md#rule-3).
 
