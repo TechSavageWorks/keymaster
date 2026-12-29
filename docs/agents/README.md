@@ -5,5 +5,8 @@ Longer rules that not every change needs go in `rules/`, ten to a file (`001-010
 1. [Joints changed by hand](rules/001-010.md#rule-1): one height for both parts, always built from the bare parts, only what prints.
 2. [Flatten the bottom](rules/001-010.md#rule-2): only trims, says what it does to joints, and shows what touches the bed.
 3. [Dragged seams and keys shaped like the cut](rules/001-010.md#rule-3): pulls on true distances, and holes that always go round their key.
+4. [Joints that move](rules/001-010.md#rule-4): loose pieces, room to bend on both parts, what is said is measured on the parts.
+5. [Colors](rules/001-010.md#rule-5): coloring is not selecting, new parts take colors from old ones, and few colors with clean borders.
+6. [Turned cut faces, and keys that stand on their part](rules/001-010.md#rule-6): the outline comes from the real rim, and a peg nothing holds is left out.
 
 The rules of the browser app (before version 2) no longer apply and were removed.

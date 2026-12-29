@@ -6,7 +6,9 @@ use crate::render::{GpuMesh, Renderer};
 use crate::update;
 use eframe::egui::{self, Context, Pos2, ViewportCommand};
 use keymaster_core::bvh::closest_on_tri;
+use keymaster_core::color::{self, Coat};
 use keymaster_core::glam::{DAffine3, DVec2, DVec3};
+use keymaster_core::hinge::{Moving, Style};
 use keymaster_core::joints::{self, Kind, Settings, Shape};
 use keymaster_core::layout::USUAL;
 use keymaster_core::mesh::{Aabb, TriMesh};
@@ -37,6 +39,8 @@ pub enum Tool {
     Printer,
     /// Changes the cut between two parts after it was made.
     Joint,
+    /// Gives areas a color. Doesn't cut.
+    Color,
     /// Trims the bottom flat for the print bed.
     Flatten,
 }
@@ -98,6 +102,15 @@ pub struct Prefs {
     pub wall: f64,
     pub magnet_width: f64,
     pub magnet_height: f64,
+    /// Joints that move: 0 a ball, 1 a hinge, 2 only turning. How far each of the first two bends.
+    pub move_style: u8,
+    pub ball_bend: f64,
+    pub hinge_bend: f64,
+    pub both_ways: bool,
+    pub play: f64,
+    /// Width of the ball and the pin, 0 for what fits.
+    pub ball: f64,
+    pub pin: f64,
     pub brush: BrushKind,
     pub brush_size: f64,
     /// Fill starts from everything this close to the pointer.
@@ -128,6 +141,8 @@ pub struct Prefs {
     pub folder: Option<PathBuf>,
     pub check_updates: bool,
     pub skip_version: String,
+    /// The color of the Color tool's brush.
+    pub ink: [u8; 3],
     /// The brush that shapes a cut: which one, its radius in mm, and how strong, percent.
     pub hand: crate::joint::Hand,
     pub hand_size: f64,
@@ -160,6 +175,13 @@ impl Default for Prefs {
             wall: joints::RESIN.wall,
             magnet_width: k.magnet_width,
             magnet_height: k.magnet_height,
+            move_style: 0,
+            ball_bend: 25.0,
+            hinge_bend: 60.0,
+            both_ways: false,
+            play: k.moving.play,
+            ball: 0.0,
+            pin: 0.0,
             brush: BrushKind::Surface,
             brush_size: 6.0,
             fill_size: 1.0,
@@ -181,6 +203,7 @@ impl Default for Prefs {
             folder: None,
             check_updates: true,
             skip_version: String::new(),
+            ink: crate::ink::PRESETS[0],
             hand: crate::joint::Hand::Raise,
             hand_size: 4.0,
             hand_strength: 50.0,
@@ -189,8 +212,10 @@ impl Default for Prefs {
     }
 }
 
-pub const KINDS: [(Kind, &str); 4] =
-    [(Kind::Peg, "Pegs"), (Kind::Dowel, "Dowels"), (Kind::Magnet, "Magnets"), (Kind::None, "None")];
+/// Settings remember a kind by its place here, so new ones go last.
+pub const KINDS: [(Kind, &str); 5] =
+    [(Kind::Peg, "Pegs"), (Kind::Dowel, "Dowels"), (Kind::Magnet, "Magnets"), (Kind::None, "None"), (Kind::Moving, "Moving")];
+pub const STYLES: [(Style, &str); 3] = [(Style::Ball, "Ball"), (Style::Hinge, "Hinge"), (Style::Turn, "Turns only")];
 pub const SHAPES: [(Shape, &str); 7] = [
     (Shape::Square, "Square"),
     (Shape::Round, "Round"),
@@ -221,7 +246,19 @@ impl Prefs {
         self.resin = resin;
         (self.gap, self.wall) = (self.material().gap, self.material().wall);
     }
+    /// How the parts are to move, if that is what the person wants.
+    pub fn moving(&self) -> Option<Moving> {
+        let style = STYLES[self.move_style as usize % STYLES.len()].0;
+        let (bend, size) = match style {
+            Style::Ball => (self.ball_bend, self.ball),
+            Style::Hinge => (self.hinge_bend, self.pin),
+            Style::Turn => (0.0, self.ball),
+        };
+        let moving = Moving { style, bend, both: self.both_ways, play: self.play, size: (size > 0.0).then_some(size), lying: !self.resin };
+        (KINDS[self.kind as usize % KINDS.len()].0 == Kind::Moving).then_some(moving)
+    }
     pub fn settings(&self, swap: bool) -> Settings {
+        let moving = self.moving();
         Settings {
             kind: KINDS[self.kind as usize % KINDS.len()].0,
             shape: SHAPES[self.shape as usize % SHAPES.len()].0,
@@ -237,21 +274,26 @@ impl Prefs {
             plug_share: self.plug_share / 100.0,
             wall: self.wall,
             thinnest: self.material().thinnest,
-            recess: if self.sturdy { self.pocket_depth() } else { 0.0 },
+            // What is let into the other part can't move.
+            recess: if self.sturdy && moving.is_none() { self.pocket_depth() } else { 0.0 },
             slide: self.slide,
             two: false,
             magnet_width: self.magnet_width,
             magnet_height: self.magnet_height,
             swap,
+            moving: moving.unwrap_or_default(),
         }
     }
 }
+
+/// The surface before a change of the paint, its colors, and what was painted.
+type Before = (Arc<Surface>, Option<Arc<Coat>>, Vec<bool>, Vec<Pull>);
 
 pub struct Paint {
     /// Surface the mask belongs to.
     pub surf: Arc<Surface>,
     pub mask: Vec<bool>,
-    pub undo: Vec<(Arc<Surface>, Vec<bool>, Vec<Pull>)>,
+    pub undo: Vec<Before>,
     /// How far the seam is moved outward from the edge of the paint, mm.
     pub shift: f64,
     /// Places where it was dragged by hand.
@@ -357,7 +399,7 @@ pub struct App {
     pub prefs: Prefs,
 
     pub parts: Vec<Part>,
-    undo: Vec<Vec<Part>>,
+    pub undo: Vec<Vec<Part>>,
     redo: Vec<Vec<Part>>,
     pub selected: Option<u64>,
     /// More parts chosen along with the selected one, to combine or remove together.
@@ -373,6 +415,9 @@ pub struct App {
     pub only: Vec<DVec3>,
     pub natural: crate::natural::Parts,
     pub folds: crate::folds::Folds,
+    pub inks: crate::ink::Inks,
+    /// The colors of the model show in the view.
+    pub colors: bool,
     pub paint: Option<Paint>,
     /// The brush erases. Holding Shift turns that round.
     pub erase: bool,
@@ -403,6 +448,8 @@ pub struct App {
     pub tug: Option<crate::tug::Tug>,
     /// Keys were moved by hand, so they stay put while settings change.
     pub keys_by_hand: bool,
+    /// Joints that move, as the person put them, for the next preview, and how far to turn them.
+    pub wished: Option<(Vec<Joint>, f64)>,
 
     jobs: (Sender<Done>, Receiver<Done>),
     pub busy: Option<&'static str>,
@@ -479,6 +526,8 @@ impl App {
             only: vec![],
             natural: Default::default(),
             folds: Default::default(),
+            inks: Default::default(),
+            colors: true,
             paint: None,
             erase: false,
             grid: [0; 3],
@@ -499,6 +548,7 @@ impl App {
             tugging: false,
             tug: None,
             keys_by_hand: false,
+            wished: None,
             jobs: std::sync::mpsc::channel(),
             busy: None,
             notes: vec![],
@@ -606,10 +656,15 @@ impl App {
                         let colors = self.piece_colors(&self.parts[at], own.len(), main);
                         parts.iter_mut().filter(|p| !p.pin).zip(colors).for_each(|(p, c)| p.color = c);
                         let n = parts.iter().filter(|p| !p.pin).count();
+                        let loose = parts.len() - n;
                         self.parts.splice(at..=at, parts);
                         if was_cut {
                             self.spread = self.spread.max(USUAL);
-                            self.say(if what.is_empty() { format!("Cut into {n} parts.") } else { what.into() }, false);
+                            self.say(if what.is_empty() { match loose {
+                                0 => format!("Cut into {n} parts."),
+                                1 => format!("Cut into {n} parts and a loose piece."),
+                                k => format!("Cut into {n} parts and {k} loose pieces."),
+                            } } else { what.into() }, false);
                         } else {
                             self.say(what, false);
                         }
@@ -654,6 +709,7 @@ impl App {
                 Done::Parts(s, f) => self.parts_found(s, f),
                 Done::Folds => self.folds_read(),
                 Done::Painted { on, finer, mask } => self.painted(on, finer, mask),
+                Done::Colored(l) => self.colored(l),
                 Done::Missed { on, changes, close, missed, spots } => self.missed(on, changes, close, (missed, spots)),
                 Done::Thin(s, l, f) => self.thin_found(Arc::as_ptr(&s) as usize, l, f),
             }
@@ -701,12 +757,16 @@ impl App {
     }
 
     fn show(&mut self, r: Result<Plan, String>) {
-        self.keys_by_hand = false;
+        self.keys_by_hand = matches!(&r, Ok(p) if p.by_hand);
         self.ready = Some(r.map(|plan| {
             // Big models keep showing as they are until the drag ends.
             let still = matches!(self.drag, crate::viewport::Drag::None);
             let pieces = if plan.peel.is_none() && (still || plan.surf.m.t.len() < 150_000) {
-                plan.pieces.parts.iter().map(|p| self.render.upload(p, None)).collect()
+                plan.pieces.parts.iter().enumerate().map(|(i, p)| {
+                    let g = self.render.upload(p, None);
+                    plan.inks.get(i).filter(|l| !l.is_empty()).into_iter().for_each(|l| self.render.tint(&g, l));
+                    g
+                }).collect()
             } else {
                 vec![]
             };
@@ -762,7 +822,7 @@ impl App {
             return;
         }
         if self.tool.painting() || self.tool.picking() {
-            if let Some((s, mask, pulls)) = self.paint.as_mut().and_then(|p| p.undo.pop()) {
+            if let Some((s, coat, mask, pulls)) = self.paint.as_mut().and_then(|p| p.undo.pop()) {
                 if self.tool.picking() {
                     self.natural.choice = None;
                     self.plane = None;
@@ -775,7 +835,7 @@ impl App {
                 p.surf = s.clone();
                 p.mask = mask;
                 p.pulls = pulls;
-                self.replace_surface(s);
+                self.replace_surface(s, coat);
                 self.repaint_mask();
                 self.look_over(false);
                 self.preview();
@@ -813,6 +873,9 @@ impl App {
 
     /// Chooses the part tools work on and clears what was being set up.
     pub fn select(&mut self, id: Option<u64>) {
+        if self.selected != id || id.is_none_or(|id| !self.parts.iter().any(|p| p.id == id)) {
+            self.drop_kept();
+        }
         self.selected = id;
         self.also.clear();
         self.paint = None;
@@ -895,6 +958,9 @@ impl App {
             self.leave_flatten();
         }
         self.tool = t;
+        if was == Tool::Color {
+            self.leave_color();
+        }
         if t == Tool::Flatten {
             self.enter_flatten();
         }
@@ -907,7 +973,11 @@ impl App {
         }
         self.natural.choice = None;
         // What was picked goes along, to be painted on.
-        if let (true, true, Some((o, n))) = (t.painting(), was.picking(), self.plane) {
+        let picked = (t.painting() || t == Tool::Color) && was.picking();
+        if t == Tool::Color {
+            self.enter_color(picked && self.plane.is_some());
+        }
+        if let (true, Some((o, n))) = (picked, self.plane) {
             let only = std::mem::take(&mut self.only);
             self.plane = None;
             self.add_to_paint(vec![Taken::Cut(o, n, only)], None);
@@ -933,6 +1003,7 @@ impl App {
     pub fn preview(&mut self) {
         self.ticket += 1;
         self.peek = false;
+        let wished = self.wished.take();
         let settings = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
         let spec = match self.tool {
             t if t.planar() && !self.paint_shown() => self.plane.map(|(o, n)| {
@@ -954,7 +1025,7 @@ impl App {
         let pinned = self.current().is_none_or(|p| p.pin) || !self.also.is_empty();
         match (self.current(), spec) {
             (Some(p), Some(spec)) if !pinned => {
-                self.previewer.ask(Request { ticket: self.ticket, surf: p.surf.clone(), spec, settings, from: p.spread, beside: Beside::new(&self.parts, &[p.id]) });
+                self.previewer.ask(Request { ticket: self.ticket, surf: p.surf.clone(), coat: p.coat.clone(), spec, settings, wished, from: p.spread, beside: Beside::new(&self.parts, &[p.id]) });
             }
             _ => {
                 self.ready = None;
@@ -968,7 +1039,12 @@ impl App {
         let k = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
         // The gap round a part that is let into the other belongs to the cut, and the wall says where
         // there is room for that.
-        let same = |r: &Ready| r.plan.settings.recess == k.recess && (k.recess == 0.0 || r.plan.settings.wall == k.wall) && r.plan.peel.is_none() && (r.plan.pieces.faces.iter().all(|f| f.fill.is_none()) || (r.plan.settings.gap, r.plan.settings.wall) == (k.gap, k.wall));
+        // Joints that move need a flat cut, and how far they get is worked out in the background.
+        let moves = |k: &Settings| k.kind == Kind::Moving;
+        if moves(&k) {
+            return self.wish(0.0);
+        }
+        let same = |r: &Ready| !moves(&r.plan.settings) && r.plan.settings.recess == k.recess && (k.recess == 0.0 || r.plan.settings.wall == k.wall) && r.plan.peel.is_none() && (r.plan.pieces.faces.iter().all(|f| f.fill.is_none()) || (r.plan.settings.gap, r.plan.settings.wall) == (k.gap, k.wall));
         let Some(Ok(mut r)) = self.ready.take_if(|r| matches!(r, Ok(r) if same(r))) else { return self.preview() };
         let p = &mut r.plan;
         if self.keys_by_hand && k.kind != Kind::None && p.settings.kind == k.kind {
@@ -983,6 +1059,13 @@ impl App {
         p.settings = k;
         r.keys = self.key_meshes(&r.plan);
         self.ready = Some(Ok(r));
+    }
+
+    /// Works out joints that move again, where the person put them, turned by an angle in radians.
+    pub fn wish(&mut self, by: f64) {
+        let known = self.ready.iter().flatten().map(|r| &r.plan).find(|p| p.settings.kind == Kind::Moving);
+        self.wished = known.filter(|_| self.keys_by_hand || by != 0.0).map(|p| (p.joints.clone(), by));
+        self.preview();
     }
 
     /// Keys were added or removed by hand.
@@ -1001,6 +1084,7 @@ impl App {
         self.keys_by_hand = true;
         let Some(Ok(mut r)) = self.ready.take() else { return };
         change(&mut r.plan);
+        r.plan.reach.clear();
         r.keys = self.key_meshes(&r.plan);
         self.ready = Some(Ok(r));
     }
@@ -1036,7 +1120,11 @@ impl App {
         let beside = Beside::new(&self.parts, &[id]);
         if self.tool == Tool::Printer {
             let planes = self.grid_planes();
-            let k = self.prefs.settings(false);
+            let mut k = self.prefs.settings(false);
+            if k.kind == Kind::Moving {
+                // Blocks cut to fit a printer are glued.
+                k.kind = Kind::Peg;
+            }
             // Pieces are evenly long, so whatever the bed has beyond that is spare on both sides.
             let bed = DVec3::from(self.prefs.bed) - DVec3::new(2.0, 2.0, 1.0) * self.prefs.margin;
             let long = part.bounds.size() / DVec3::from(self.grid.map(|g| (g + 1) as f64));
@@ -1052,6 +1140,7 @@ impl App {
         let bare = r.plan.settings.kind != Kind::None && r.plan.joints.iter().all(|j| j.problem.is_some());
         let what = match r.plan.pieces.faces.len() {
             _ if !bare => "",
+            _ if r.plan.settings.kind == Kind::Moving => "Cut without a joint, as none fits there.",
             0 => "Cut. The parts are separate blocks that only touch, so there is no key between them.",
             _ if r.plan.unkeyed().1 > 0 => "Cut. The parts fit into each other, which lines them up without a key.",
             _ => "Cut without a key: where the parts meet is too small for one. Glue them there.",
@@ -1081,6 +1170,12 @@ impl App {
 
     /// What painted areas are shown in: the color of the part they become.
     pub fn paint_color(&self) -> [f32; 4] {
+        if self.tool == Tool::Color && !self.taking_off() {
+            return crate::render::rgba(crate::ink::shown(self.ink_now()));
+        }
+        if self.tool == Tool::Color {
+            return crate::render::rgba(crate::theme::PARTS[self.current().map_or(0, |p| p.color) % crate::theme::PARTS.len()]);
+        }
         let i = self.current().map_or(1, |p| self.piece_colors(p, 2, 0)[1]);
         crate::render::rgba(crate::theme::PARTS[i % crate::theme::PARTS.len()])
     }
@@ -1150,6 +1245,9 @@ impl App {
                 self.leaving = false;
                 return self.say(format!("{n}.stl is already in that folder. Choose an empty folder, or rename the part."), true);
             }
+        }
+        if matches!(format, Format::Stl | Format::Zip) && parts.iter().any(|p| p.coat.is_some()) {
+            self.say("STL files can't hold colors. Export as 3MF to keep them.", false);
         }
         self.work("Saving", move || model::save(parts, format, to));
     }
@@ -1231,7 +1329,8 @@ impl App {
 
     /// Whether the brush erases right now.
     pub fn erasing(&self) -> bool {
-        self.erase ^ self.ctx.input(|i| i.modifiers.shift)
+        // Color is taken off by painting with none, see `ink`.
+        self.tool != Tool::Color && self.erase ^ self.ctx.input(|i| i.modifiers.shift)
     }
 
     /// Paint for the current part, started if need be.
@@ -1245,8 +1344,9 @@ impl App {
 
     pub fn begin_paint(&mut self) {
         self.folds.done.clear();
+        let coat = self.current().and_then(|p| p.coat.clone());
         if let Some(p) = self.paint_on() {
-            let s = (p.surf.clone(), p.mask.clone(), p.pulls.clone());
+            let s = (p.surf.clone(), coat, p.mask.clone(), p.pulls.clone());
             p.undo.push(s);
             p.grown = 0;
             if p.undo.len() > 30 {
@@ -1256,32 +1356,46 @@ impl App {
     }
 
     /// Same shape, finer triangles: swapped in without a history step.
-    pub fn replace_surface(&mut self, s: Arc<Surface>) {
+    pub fn replace_surface(&mut self, s: Arc<Surface>, coat: Option<Arc<Coat>>) {
         let id = self.selected;
         if let Some(p) = self.parts.iter_mut().find(|p| Some(p.id) == id) {
             let was = std::mem::replace(&mut p.surf, s.clone());
+            p.coat = coat;
             self.keep_parts(&was, &s);
         }
         self.trim_gpu();
     }
 
     pub fn refine(&mut self, longest: impl Fn(&TriMesh, usize) -> f64) -> bool {
+        let coat = self.current().and_then(|p| p.coat.clone());
         let Some(p) = self.paint_on() else { return false };
-        let Some(s) = p.surf.clone().refined(longest, &mut p.mask) else { return false };
-        let s = Arc::new(s);
+        let (s, coat) = match coat {
+            None => (p.surf.clone().refined(longest, &mut p.mask), None),
+            Some(c) => {
+                let mut both: Vec<(bool, u32)> = p.mask.iter().copied().zip(0..).collect();
+                let s = p.surf.clone().refined(longest, &mut both);
+                let from: Vec<u32> = both.iter().map(|b| b.1).collect();
+                if s.is_some() {
+                    p.mask = both.into_iter().map(|b| b.0).collect();
+                }
+                (s, Some(Arc::new(c.picked(&from))))
+            }
+        };
+        let Some(s) = s.map(Arc::new) else { return false };
         p.surf = s.clone();
-        self.replace_surface(s);
+        self.replace_surface(s, coat);
         self.repaint_mask();
         true
     }
 
     /// Sends the whole mask to the graphics card.
     pub fn repaint_mask(&mut self) {
+        let asked = self.asked_tris();
         let Some(p) = &self.paint else { return };
         let key = Arc::as_ptr(&p.surf) as usize;
         let g = self.gpu.entry(key).or_insert_with(|| self.render.upload(&p.surf.m, Some(&p.surf.nb)));
         // What is lit up belongs to the surface in hand, which may just have been divided.
-        let over: &[usize] = if self.folds.tris.last().is_some_and(|t| *t < p.mask.len()) { &self.folds.tris } else { &[] };
+        let over: &[usize] = if !asked.is_empty() { &asked } else if self.folds.tris.last().is_some_and(|t| *t < p.mask.len()) { &self.folds.tris } else { &[] };
         // Colored as far as the cut really goes, once that is known.
         let (edge, left): (&[_], &[usize]) = match &self.ready {
             Some(Ok(r)) if self.answered == self.ticket && Arc::ptr_eq(&r.plan.surf, &p.surf) && matches!(self.drag, crate::viewport::Drag::None) => (&r.plan.edge, &r.plan.left),
@@ -1507,19 +1621,24 @@ impl App {
     }
 
     /// Changes the paint in the background: gets the surface and what is painted.
-    fn change_paint(&mut self, what: &'static str, f: impl FnOnce(&Surface, Vec<bool>) -> (Option<TriMesh>, Vec<bool>) + Send + 'static) {
+    pub fn change_paint(&mut self, what: &'static str, f: impl FnOnce(&Surface, Vec<bool>) -> (Option<TriMesh>, Vec<bool>) + Send + 'static) {
         if self.busy.is_some() {
             return;
         }
         let Some(p) = self.paint_on() else { return };
         let (on, mask) = (p.surf.clone(), p.mask.clone());
+        let coat = self.current().and_then(|p| p.coat.clone());
         self.work(what, move || {
             let (finer, mask) = f(&on, mask);
-            Done::Painted { finer: finer.map(|m| Arc::new(on.divided_into(m))), mask, on }
+            let finer = finer.map(|m| {
+                let coat = color::matched(&[(&*on, coat.as_deref())], &m).map(Arc::new);
+                (Arc::new(on.divided_into(m)), coat)
+            });
+            Done::Painted { finer, mask, on }
         });
     }
 
-    fn painted(&mut self, on: Arc<Surface>, finer: Option<Arc<Surface>>, mask: Vec<bool>) {
+    fn painted(&mut self, on: Arc<Surface>, finer: Option<(Arc<Surface>, Option<Arc<Coat>>)>, mask: Vec<bool>) {
         if !self.paint.as_ref().is_some_and(|p| Arc::ptr_eq(&p.surf, &on)) {
             return;
         }
@@ -1532,7 +1651,7 @@ impl App {
         if let Some(p) = &mut self.paint {
             p.grown = grown;
             let was = std::mem::replace(&mut p.mask, mask);
-            if let Some(s) = &finer {
+            if let Some((s, _)) = &finer {
                 p.surf = s.clone();
             }
             if !p.pulls.is_empty() {
@@ -1541,9 +1660,13 @@ impl App {
                 let new: Vec<usize> = (0..p.mask.len()).filter(near).filter(|&t| was(t) != p.mask[t]).collect();
                 p.let_go(new.into_iter());
             }
-            if let Some(s) = finer {
-                self.replace_surface(s);
+            p.pulls.append(&mut self.inks.back);
+            if let Some((s, coat)) = finer {
+                self.replace_surface(s, coat);
             }
+        }
+        if self.tool == Tool::Color {
+            return self.color_painted();
         }
         self.look_over(false);
         self.repaint_mask();
@@ -1631,6 +1754,7 @@ impl App {
             Tool::Part | Tool::Slice | Tool::Paint | Tool::Outline => self.paint.as_ref().is_some_and(|p| p.any() || !p.stops.is_empty()),
             Tool::Plane | Tool::Printer => true,
             Tool::Joint => self.joinery.open.is_some(),
+            Tool::Color => false,
             Tool::Flatten => self.flat.by > 0.0,
         })
     }
@@ -1671,6 +1795,7 @@ impl App {
             }
             Tool::Printer => self.count_grid(),
             Tool::Joint => self.let_go(),
+            Tool::Color => {}
             Tool::Flatten => self.set_flat(0.0),
         }
     }

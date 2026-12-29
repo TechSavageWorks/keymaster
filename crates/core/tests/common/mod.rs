@@ -164,3 +164,71 @@ pub fn trooper() -> TriMesh {
     }
     solid::combine(&list.remove(0), &list, &[]).unwrap()
 }
+
+/// How a GLB file for a test gets its colors.
+pub enum Skin<'a> {
+    Plain([f64; 3]),
+    /// A color at each corner, as light adds up.
+    Corners(&'a dyn Fn(DVec3) -> [f32; 3]),
+    /// A picture as RGB, how wide and high, and where on it a corner is.
+    Picture(&'a [u8], u32, u32, &'a dyn Fn(DVec3) -> [f32; 2]),
+}
+
+/// Puts the two parts of a GLB file together.
+pub fn glb_of(json: &str, bin: &[u8]) -> Vec<u8> {
+    let (mut j, mut b) = (json.as_bytes().to_vec(), bin.to_vec());
+    j.resize(j.len().next_multiple_of(4), b' ');
+    b.resize(b.len().next_multiple_of(4), 0);
+    let mut out = b"glTF\x02\0\0\0".to_vec();
+    out.extend((28 + j.len() as u32 + b.len() as u32).to_le_bytes());
+    out.extend((j.len() as u32).to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(j);
+    out.extend((b.len() as u32).to_le_bytes());
+    out.extend(b"BIN\0");
+    out.extend(b);
+    out
+}
+
+/// A mesh in mm as a GLB file, in meters and standing along Y, and what its first part says.
+pub fn glb(m: &TriMesh, skin: &Skin) -> (Vec<u8>, String) {
+    let mut bin: Vec<u8> = Vec::new();
+    let mut views = Vec::new();
+    let mut add = |b: Vec<u8>| {
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        views.push(format!("{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}", bin.len(), b.len()));
+        bin.extend(b);
+    };
+    let floats = |l: Vec<f32>| l.into_iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    add(m.t.iter().flatten().flat_map(|x| x.to_le_bytes()).collect());
+    add(floats(m.v.iter().flat_map(|p| [p.x, p.z, -p.y].map(|x| (x / 1000.0) as f32)).collect()));
+    let (n, corners) = (m.v.len(), m.t.len() * 3);
+    let mut accessors = vec![
+        format!("{{\"bufferView\":0,\"componentType\":5125,\"count\":{corners},\"type\":\"SCALAR\"}}"),
+        format!("{{\"bufferView\":1,\"componentType\":5126,\"count\":{n},\"type\":\"VEC3\"}}"),
+    ];
+    let (mut own, mut more, mut material) = (String::new(), String::new(), String::from("{}"));
+    match skin {
+        Skin::Plain(c) => material = format!("{{\"baseColorFactor\":[{},{},{},1]}}", c[0], c[1], c[2]),
+        Skin::Corners(f) => {
+            add(floats(m.v.iter().flat_map(|p| f(*p)).collect()));
+            accessors.push(format!("{{\"bufferView\":2,\"componentType\":5126,\"count\":{n},\"type\":\"VEC3\"}}"));
+            own = ",\"COLOR_0\":2".into();
+        }
+        Skin::Picture(rgb, w, h, f) => {
+            add(floats(m.v.iter().flat_map(|p| f(*p)).collect()));
+            accessors.push(format!("{{\"bufferView\":2,\"componentType\":5126,\"count\":{n},\"type\":\"VEC2\"}}"));
+            let mut png = std::io::Cursor::new(vec![]);
+            image::write_buffer_with_format(&mut png, rgb, *w, *h, image::ExtendedColorType::Rgb8, image::ImageFormat::Png).unwrap();
+            add(png.into_inner());
+            own = ",\"TEXCOORD_0\":2".into();
+            more = ",\"images\":[{\"bufferView\":3,\"mimeType\":\"image/png\"}],\"samplers\":[{\"wrapS\":33071,\"wrapT\":33071}],\"textures\":[{\"source\":0,\"sampler\":0}]".into();
+            material = "{\"baseColorTexture\":{\"index\":0}}".into();
+        }
+    }
+    let json = format!(
+        "{{\"asset\":{{\"version\":\"2.0\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":1{own}}},\"indices\":0,\"material\":0}}]}}],\"materials\":[{{\"pbrMetallicRoughness\":{material}}}],\"accessors\":[{}],\"bufferViews\":[{}],\"buffers\":[{{\"byteLength\":{}}}]{more}}}",
+        accessors.join(","), views.join(","), bin.len()
+    );
+    (glb_of(&json, &bin), json)
+}

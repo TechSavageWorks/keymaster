@@ -129,7 +129,10 @@ impl Shown {
                 let flat = n.dot(f.n) * sign > n.length() * 0.3;
                 let c = m.centroid(i);
                 let on = |p: DVec3| (f.height(p) - bench.start.read(&level, f.to_2d(p))).abs() < ON;
-                if flat && v.iter().all(|p| on(*p)) && on(c) && cap::clearance(f.to_2d(c), outline) > 0.0 {
+                // A little inside its corners: those can lie right at the wall of a pocket, where
+                // the grid already reads what is beyond it.
+                let inside = |p: DVec3| p.lerp(c, (2.0 * bench.start.step / p.distance(c).max(1e-9)).min(1.0));
+                if flat && v.iter().all(|p| on(inside(*p))) && on(c) && cap::clearance(f.to_2d(c), outline) > -gap - bench.start.step {
                     return Some((i, Is::Face));
                 }
                 if a.cmpge(lo).all() && b.cmple(hi).all() {

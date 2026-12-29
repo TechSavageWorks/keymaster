@@ -62,6 +62,10 @@ impl App {
     /// Whether the line can be dragged now. Where the mouse also paints or draws it takes a press of
     /// the button first.
     pub fn can_tug(&self) -> bool {
+        // A joint that moves has a flat cut, which can't follow.
+        if self.prefs.moving().is_some() {
+            return false;
+        }
         let line = if self.paint_shown() { !self.prefs.flat } else { self.tool == Tool::Part && self.plane.is_some() };
         line && (self.tugging || self.tool == Tool::Part)
             && self.busy.is_none()

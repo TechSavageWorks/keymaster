@@ -5,6 +5,7 @@ mod app;
 mod camera;
 mod flatten;
 mod folds;
+mod ink;
 mod joint;
 mod model;
 mod natural;

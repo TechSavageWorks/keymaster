@@ -1,38 +1,74 @@
-//! Reading STL, OBJ and 3MF; writing STL, 3MF and ZIP.
+//! Reading STL, OBJ, 3MF and GLB; writing STL, 3MF and ZIP.
 
+use crate::color::{self, from_hex, ink, Brushed, Coat, Dye, Dyes, Ink, Picture};
+use crate::gltf;
 use crate::mesh::TriMesh;
 use glam::{DAffine3, DMat3, DVec3};
 use quick_xml::events::{BytesStart, Event};
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, Write};
 use std::path::Path;
+use std::sync::Arc;
 use zip::write::SimpleFileOptions;
 
 pub struct Loaded {
     pub name: String,
     pub mesh: TriMesh,
+    /// Colors, where the file has any.
+    pub dyes: Option<Dyes>,
+    /// Something the person should know about it.
+    pub note: Option<String>,
 }
 
-pub const EXTENSIONS: &[&str] = &["stl", "obj", "3mf"];
+pub const EXTENSIONS: &[&str] = &["stl", "obj", "3mf", "glb", "gltf"];
 
 pub fn load(path: &Path) -> Result<Vec<Loaded>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("The file could not be read: {e}"))?;
     let name = path.file_stem().map_or("Model".into(), |s| s.to_string_lossy().into_owned());
     let ext = path.extension().map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
-    parse(&bytes, &ext, &name)
+    parse_in(&bytes, &ext, &name, path.parent())
 }
 
 pub fn parse(bytes: &[u8], ext: &str, name: &str) -> Result<Vec<Loaded>, String> {
-    let list = match ext {
-        "stl" => vec![Loaded { name: name.into(), mesh: read_stl(bytes)? }],
-        "obj" => vec![Loaded { name: name.into(), mesh: read_obj(bytes)? }],
+    parse_in(bytes, ext, name, None)
+}
+
+/// The same for a file in a folder, which may hold more that belongs to it.
+fn parse_in(bytes: &[u8], ext: &str, name: &str, dir: Option<&Path>) -> Result<Vec<Loaded>, String> {
+    let mut list = match ext {
+        "stl" => vec![Loaded { name: name.into(), mesh: read_stl(bytes)?, dyes: None, note: None }],
+        "obj" => {
+            let (mesh, dyes) = read_obj(bytes, dir)?;
+            vec![Loaded { name: name.into(), mesh, dyes: Some(dyes), note: None }]
+        }
         "3mf" => read_3mf(bytes, name)?,
-        _ => return Err("Keymaster opens STL, OBJ and 3MF files.".into()),
+        "glb" | "gltf" => gltf::read(bytes, name, dir)?,
+        _ => return Err("Keymaster opens STL, OBJ, 3MF and GLB files.".into()),
     };
+    drop_plain(&mut list);
     if list.iter().all(|l| l.mesh.t.is_empty()) {
         return Err("The file has no triangles in it.".into());
     }
     Ok(list.into_iter().filter(|l| !l.mesh.t.is_empty()).collect())
+}
+
+/// One gray for all of it is what programs write when nobody chose a color.
+fn drop_plain(list: &mut [Loaded]) {
+    let mut only = None;
+    for d in list.iter().flat_map(|l| &l.dyes).flat_map(|d| &d.of) {
+        let i = match d {
+            Dye::Bare => color::BARE,
+            Dye::One(i) => *i,
+            _ => return,
+        };
+        if *only.get_or_insert(i) != i {
+            return;
+        }
+    }
+    let c = only.map_or([0; 3], color::rgb);
+    if c.iter().max().unwrap() - c.iter().min().unwrap() < 12 {
+        list.iter_mut().for_each(|l| l.dyes = None);
+    }
 }
 
 fn read_stl(b: &[u8]) -> Result<TriMesh, String> {
@@ -75,90 +111,404 @@ fn find(h: &[u8], n: &[u8]) -> bool {
     h.windows(n.len()).any(|w| w == n)
 }
 
-fn read_obj(b: &[u8]) -> Result<TriMesh, String> {
-    let s = String::from_utf8_lossy(b);
-    let mut m = TriMesh::default();
-    for l in s.lines() {
-        let mut w = l.split_ascii_whitespace();
-        match w.next() {
-            Some("v") => {
-                let c: Vec<f64> = w.take(3).filter_map(|x| x.parse().ok()).collect();
-                if c.len() < 3 {
-                    return Err("The OBJ file is damaged.".into());
-                }
-                m.v.push(DVec3::new(c[0], c[1], c[2]));
+/// What a material file says: a color, or a picture.
+#[derive(Clone, Default)]
+struct Material {
+    color: Option<Ink>,
+    picture: Option<u32>,
+}
+
+fn materials(text: &str, dir: Option<&Path>, dyes: &mut Dyes, out: &mut HashMap<String, Material>) {
+    let mut known: HashMap<String, Option<u32>> = HashMap::new();
+    let mut name = String::new();
+    for l in text.lines().map(str::trim) {
+        let (k, rest) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+        let rest = rest.trim();
+        match k {
+            "newmtl" => {
+                name = rest.into();
+                out.insert(name.clone(), Material::default());
             }
-            Some("f") => {
-                let n = m.v.len() as i64;
-                let f: Option<Vec<u32>> = w
-                    .map(|x| {
-                        let i: i64 = x.split('/').next()?.parse().ok()?;
-                        let i = if i < 0 { n + i } else { i - 1 };
-                        (0..n).contains(&i).then_some(i as u32)
-                    })
-                    .collect();
-                let f = f.ok_or("The OBJ file is damaged.")?;
-                for k in 2..f.len() {
-                    m.t.push([f[0], f[k - 1], f[k]]);
+            "Kd" => {
+                let c: Vec<f64> = rest.split_ascii_whitespace().filter_map(|x| x.parse().ok()).collect();
+                if let ([r, g, b], Some(m)) = (&c[..], out.get_mut(&name)) {
+                    m.color = Some(ink([*r, *g, *b].map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)));
+                }
+            }
+            "map_Kd" => {
+                // Options stand before the name, which may have spaces in it.
+                let words: Vec<&str> = rest.split_ascii_whitespace().collect();
+                let file = if rest.starts_with('-') { words.last().copied().unwrap_or("") } else { rest };
+                let of = *known.entry(file.into()).or_insert_with(|| {
+                    let p = Picture::decode(&gltf::beside(file, dir)?).ok()?;
+                    dyes.pictures.push(Arc::new(p));
+                    Some(dyes.pictures.len() as u32 - 1)
+                });
+                if let Some(m) = out.get_mut(&name) {
+                    m.picture = of;
                 }
             }
             _ => {}
         }
     }
-    Ok(m)
+}
+
+fn read_obj(b: &[u8], dir: Option<&Path>) -> Result<(TriMesh, Dyes), String> {
+    let s = String::from_utf8_lossy(b);
+    let mut m = TriMesh::default();
+    let mut dyes = Dyes::default();
+    let mut known: HashMap<String, Material> = HashMap::new();
+    let mut now = Material::default();
+    let mut uv: Vec<[f32; 2]> = Vec::new();
+    // Colors of the corners, as some sculpting programs write them after the place.
+    let mut own: Vec<[f64; 3]> = Vec::new();
+    for l in s.lines() {
+        let mut w = l.split_ascii_whitespace();
+        match w.next() {
+            Some("v") => {
+                let c: Vec<f64> = w.take(6).filter_map(|x| x.parse().ok()).collect();
+                if c.len() < 3 {
+                    return Err("The OBJ file is damaged.".into());
+                }
+                m.v.push(DVec3::new(c[0], c[1], c[2]));
+                if let [_, _, _, r, g, b] = c[..] {
+                    if own.len() + 1 == m.v.len() {
+                        own.push([r, g, b]);
+                    }
+                }
+            }
+            Some("vt") => {
+                let c: Vec<f32> = w.take(2).filter_map(|x| x.parse().ok()).collect();
+                // Pictures are counted from the top here.
+                uv.push([c.first().copied().unwrap_or(0.0), 1.0 - c.get(1).copied().unwrap_or(0.0)]);
+            }
+            Some("mtllib") => {
+                let file = l.trim().trim_start_matches("mtllib").trim();
+                if let Some(t) = gltf::beside(file, dir) {
+                    materials(&String::from_utf8_lossy(&t), dir, &mut dyes, &mut known);
+                }
+            }
+            Some("usemtl") => now = known.get(l.trim().trim_start_matches("usemtl").trim()).cloned().unwrap_or_default(),
+            Some("f") => {
+                let (n, nt) = (m.v.len() as i64, uv.len() as i64);
+                let place = |x: &str, n: i64| {
+                    let i: i64 = x.parse().ok()?;
+                    let i = if i < 0 { n + i } else { i - 1 };
+                    (0..n).contains(&i).then_some(i as u32)
+                };
+                let f: Option<Vec<(u32, Option<u32>)>> = w
+                    .map(|x| {
+                        let mut x = x.split('/');
+                        let v = place(x.next()?, n)?;
+                        Some((v, x.next().and_then(|t| place(t, nt))))
+                    })
+                    .collect();
+                let f = f.ok_or("The OBJ file is damaged.")?;
+                for k in 2..f.len() {
+                    let c = [f[0], f[k - 1], f[k]];
+                    m.t.push(c.map(|c| c.0));
+                    let at = match c.map(|c| c.1) {
+                        [Some(a), Some(b), Some(c)] => Some([a, b, c].map(|t| uv[t as usize])),
+                        _ => None,
+                    };
+                    dyes.of.push(match (now.picture, at, now.color) {
+                        (Some(of), Some(uv), _) => Dye::Picture { of, uv, tint: ink([255; 3]) },
+                        (_, _, Some(i)) => Dye::One(i),
+                        _ => Dye::Bare,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if own.len() == m.v.len() && !own.is_empty() && dyes.of.iter().all(|d| !matches!(d, Dye::Picture { .. })) {
+        // From 0 to 1, or to 255.
+        let most = if own.iter().flatten().any(|c| *c > 1.0) { 1.0 } else { 255.0 };
+        let at = |k: u32| ink(own[k as usize].map(|c| (c * most).round().clamp(0.0, 255.0) as u8));
+        dyes.of = m
+            .t
+            .iter()
+            .map(|t| match t.map(at) {
+                [a, b, c] if a == b && b == c => Dye::One(a),
+                c => Dye::Corners(c),
+            })
+            .collect();
+    }
+    Ok((m, dyes))
+}
+
+/// What a triangle says about its color: a group and the entries of its corners, and what the
+/// brush of a slicer left on it.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    group: Option<u32>,
+    at: [u32; 3],
+    /// Which of the object's brushed triangles.
+    brushed: Option<u32>,
 }
 
 #[derive(Default)]
 struct Object {
     name: Option<String>,
     mesh: TriMesh,
+    marks: Vec<Mark>,
+    brushed: Vec<String>,
+    /// Group and entry for triangles that don't say.
+    group: Option<(u32, u32)>,
     /// (path, id, transform)
     parts: Vec<(Option<String>, u32, DAffine3)>,
 }
 
+/// Something triangles take their color from.
+enum Group {
+    Inks(Vec<Ink>),
+    /// The picture's id and places on it.
+    Places(u32, Vec<[f32; 2]>),
+    Picture(String),
+    /// Several groups at once, and which entry of each.
+    Many(Vec<u32>, Vec<Vec<u32>>),
+}
+
 type Objects = HashMap<(String, u32), Object>;
+type Groups = HashMap<(String, u32), Group>;
+
+/// What slicers note beside the model: their filaments, and which one each part gets.
+#[derive(Default)]
+struct Slicer {
+    inks: Vec<Ink>,
+    /// By object: its filament, and those of its parts by id.
+    objects: HashMap<u32, (usize, HashMap<u32, usize>)>,
+    /// By object: from which triangle to which, and the filament.
+    ranges: HashMap<u32, Vec<(usize, usize, usize)>>,
+    /// Shapes that only change settings and are not printed.
+    helpers: std::collections::HashSet<u32>,
+}
+
+impl Slicer {
+    fn read(z: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Slicer {
+        let mut text = |n: &str| {
+            let mut s = Vec::new();
+            z.by_name(n).ok()?.take(64 << 20).read_to_end(&mut s).ok()?;
+            Some(String::from_utf8_lossy(&s).into_owned())
+        };
+        let mut out = Slicer::default();
+        if let Some(j) = text("Metadata/project_settings.config").and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+            out.inks = j["filament_colour"].as_array().map_or(vec![], |a| a.iter().filter_map(|c| from_hex(c.as_str()?)).collect());
+        }
+        if let Some(t) = text("Metadata/Slic3r_PE.config") {
+            let line = |k: &str| {
+                let l = t.lines().find_map(|l| l.trim_start_matches([';', ' ']).strip_prefix(k)?.trim_start().strip_prefix('='))?;
+                let l: Vec<Option<Ink>> = l.split(';').map(|c| from_hex(c.trim().trim_matches('"'))).collect();
+                Some(l)
+            };
+            let (own, filament) = (line("extruder_colour").unwrap_or_default(), line("filament_colour").unwrap_or_default());
+            let n = own.len().max(filament.len());
+            out.inks = (0..n).map(|i| own.get(i).copied().flatten().or(filament.get(i).copied().flatten()).unwrap_or(ink([128; 3]))).collect();
+        }
+        for file in ["Metadata/model_settings.config", "Metadata/Slic3r_PE_model.config"] {
+            if let Some(t) = text(file) {
+                out.settings(&t);
+            }
+        }
+        out
+    }
+
+    fn settings(&mut self, xml: &str) {
+        let mut r = quick_xml::Reader::from_str(xml);
+        let (mut object, mut part, mut range) = (None, None, None);
+        while let Ok(e) = r.read_event() {
+            match &e {
+                Event::Eof => break,
+                Event::End(x) => match x.local_name().as_ref() {
+                    b"object" => object = None,
+                    b"part" => part = None,
+                    b"volume" => range = None,
+                    _ => {}
+                },
+                Event::Start(x) | Event::Empty(x) => {
+                    let int = |k: &str| attr(x, k).and_then(|v| v.parse::<u32>().ok());
+                    match x.local_name().as_ref() {
+                        b"object" => object = int("id"),
+                        b"part" => {
+                            part = int("id");
+                            if let Some(p) = part.filter(|_| attr(x, "subtype").is_some_and(|s| s != "normal_part")) {
+                                self.helpers.insert(p);
+                            }
+                        }
+                        b"volume" => range = int("firstid").zip(int("lastid")),
+                        b"metadata" if attr(x, "key").as_deref() == Some("extruder") => {
+                            let (Some(o), Some(n)) = (object, attr(x, "value").and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0)) else { continue };
+                            let own = self.objects.entry(o).or_default();
+                            match (part, range) {
+                                (Some(p), _) => {
+                                    own.1.insert(p, n);
+                                }
+                                (_, Some((a, b))) => self.ranges.entry(o).or_default().push((a as usize, b as usize, n)),
+                                _ => own.0 = n,
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+struct Package {
+    objects: Objects,
+    groups: Groups,
+    slicer: Slicer,
+    /// Pictures already unpacked, by path and place.
+    pictures: HashMap<String, Arc<Picture>>,
+}
 
 fn read_3mf(b: &[u8], fallback: &str) -> Result<Vec<Loaded>, String> {
     let bad = |e: &dyn std::fmt::Display| format!("The 3MF file is damaged: {e}");
     let mut z = zip::ZipArchive::new(Cursor::new(b)).map_err(|e| bad(&e))?;
     let files: Vec<String> = z.file_names().filter(|n| n.ends_with(".model")).map(String::from).collect();
-    let mut objects = Objects::new();
     let mut build: Vec<(Option<String>, u32, DAffine3, String)> = Vec::new();
     let mut unit = 1.0;
+    let mut p = Package { objects: Objects::new(), groups: Groups::new(), slicer: Slicer::read(&mut z), pictures: HashMap::new() };
     for f in files {
         let mut s = Vec::new();
         z.by_name(&f).map_err(|e| bad(&e))?.take(4 << 30).read_to_end(&mut s).map_err(|e| bad(&e))?;
         let path = format!("/{}", f.trim_start_matches('/'));
-        read_model(&s, &path, &mut objects, &mut build, &mut unit).map_err(|e| bad(&e))?;
+        read_model(&s, &path, &mut p.objects, &mut p.groups, &mut build, &mut unit).map_err(|e| bad(&e))?;
+    }
+    for g in p.groups.values() {
+        let Group::Picture(path) = g else { continue };
+        let mut s = Vec::new();
+        let read = z.by_name(path.trim_start_matches('/')).is_ok_and(|f| f.take(1 << 30).read_to_end(&mut s).is_ok());
+        if let (true, Ok(i)) = (read, Picture::decode(&s)) {
+            p.pictures.insert(path.clone(), Arc::new(i));
+        }
     }
     if build.is_empty() {
-        build = objects.keys().map(|(p, i)| (Some(p.clone()), *i, DAffine3::IDENTITY, p.clone())).collect();
+        build = p.objects.keys().map(|(p, i)| (Some(p.clone()), *i, DAffine3::IDENTITY, p.clone())).collect();
         build.sort_by_key(|b| b.1);
+    }
+    // One filament for everything says nothing about color.
+    let painted = p.objects.values().any(|o| !o.brushed.is_empty());
+    let mut each = p.slicer.objects.values().flat_map(|o| o.1.values().chain([&o.0])).chain(p.slicer.ranges.values().flatten().map(|r| &r.2)).filter(|n| **n > 0);
+    let first = each.next().copied();
+    if !painted && first.is_none_or(|f| each.all(|n| *n == f)) {
+        p.slicer.inks.clear();
+    } else if p.slicer.inks.is_empty() {
+        // Told apart, at least.
+        p.slicer.inks = (0..color::MOST).map(|i| ink(SPARE[i % SPARE.len()])).collect();
     }
     let mut out = Vec::new();
     let total = build.len();
     for (path, id, tf, from) in build {
         let key = (path.unwrap_or(from), id);
         let mut mesh = TriMesh::default();
-        gather(&objects, &key, tf, 0, &mut mesh);
+        let mut dyes = Dyes::default();
+        let filament = p.slicer.objects.get(&id).map_or(1, |o| o.0.max(1));
+        p.gather(&key, id, filament, tf, 0, &mut mesh, &mut dyes);
         mesh.v.iter_mut().for_each(|p| *p *= unit);
-        let name = objects.get(&key).and_then(|o| o.name.clone()).unwrap_or_else(|| {
+        let name = p.objects.get(&key).and_then(|o| o.name.clone()).unwrap_or_else(|| {
             if total == 1 { fallback.into() } else { format!("{fallback} {}", out.len() + 1) }
         });
-        out.push(Loaded { name, mesh });
+        out.push(Loaded { name, mesh, dyes: dyes.any().then_some(dyes), note: None });
     }
     Ok(out)
 }
 
-fn gather(objects: &Objects, key: &(String, u32), tf: DAffine3, depth: usize, out: &mut TriMesh) {
-    let Some(o) = objects.get(key) else { return };
-    if depth > 16 {
-        return;
+/// For filaments a file gives no color for.
+const SPARE: [[u8; 3]; 8] = [[225, 225, 225], [210, 50, 45], [45, 95, 200], [245, 195, 40], [50, 160, 80], [40, 40, 44], [240, 130, 40], [140, 80, 180]];
+
+impl Package {
+    #[allow(clippy::too_many_arguments)]
+    fn gather(&self, key: &(String, u32), root: u32, filament: usize, tf: DAffine3, depth: usize, out: &mut TriMesh, dyes: &mut Dyes) {
+        let Some(o) = self.objects.get(key) else { return };
+        if depth > 16 {
+            return;
+        }
+        out.append(&o.mesh.transformed(&tf));
+        dyes.append(&self.dyes(key, o, root, filament, tf.matrix3.determinant() < 0.0));
+        let parts = self.slicer.objects.get(&root).map(|r| &r.1);
+        for (p, id, t) in &o.parts {
+            if self.slicer.helpers.contains(id) {
+                continue;
+            }
+            let path = p.clone().unwrap_or_else(|| key.0.clone());
+            let own = parts.and_then(|p| p.get(id)).copied().unwrap_or(filament);
+            self.gather(&(path, *id), root, own, tf * *t, depth + 1, out, dyes);
+        }
     }
-    out.append(&o.mesh.transformed(&tf));
-    for (p, id, t) in &o.parts {
-        let path = p.clone().unwrap_or_else(|| key.0.clone());
-        gather(objects, &(path, *id), tf * *t, depth + 1, out);
+
+    fn dyes(&self, (path, _): &(String, u32), o: &Object, root: u32, filament: usize, mirrored: bool) -> Dyes {
+        let mut out = Dyes::default();
+        let s = &self.slicer.inks;
+        let of = |n: usize| s.get(n - 1).or(s.first()).copied().unwrap_or(color::BARE);
+        // What isn't painted has the filament of the part.
+        let mut sets: HashMap<usize, Arc<Vec<Ink>>> = HashMap::new();
+        let ranges = self.slicer.ranges.get(&root);
+        let mut kept: HashMap<&str, u32> = HashMap::new();
+        for (t, m) in o.marks.iter().enumerate() {
+            let own = ranges.and_then(|r| r.iter().find(|r| r.0 <= t && t <= r.1)).map_or(filament, |r| r.2);
+            let brushed = m.brushed.filter(|_| !s.is_empty()).and_then(|b| {
+                let set = sets.entry(own).or_insert_with(|| Arc::new([of(own)].into_iter().chain(s.iter().copied()).collect()));
+                Brushed::read(&o.brushed[b as usize], set)
+            });
+            let mut dye = match brushed.as_ref().map(|b| b.plain()) {
+                Some(Some(i)) => Dye::One(i),
+                Some(None) => {
+                    out.brushed.push(brushed.unwrap());
+                    Dye::Brushed { of: out.brushed.len() as u32 - 1 }
+                }
+                None => {
+                    let (group, at) = match (m.group, o.group) {
+                        (Some(g), _) => (Some(g), m.at),
+                        (None, Some((g, i))) => (Some(g), [i; 3]),
+                        _ => (None, [0; 3]),
+                    };
+                    match group.map(|g| self.from_group(path, g, at, &mut out, &mut kept, 0)) {
+                        Some(d) if d != Dye::Bare => d,
+                        _ if s.is_empty() => Dye::Bare,
+                        _ => Dye::One(of(own)),
+                    }
+                }
+            };
+            if mirrored {
+                // Its triangles were turned round.
+                match &mut dye {
+                    Dye::Corners(c) => c.swap(1, 2),
+                    Dye::Picture { uv, .. } => uv.swap(1, 2),
+                    _ => {}
+                }
+            }
+            out.of.push(dye);
+        }
+        out
+    }
+
+    fn from_group<'a>(&'a self, path: &str, group: u32, at: [u32; 3], out: &mut Dyes, kept: &mut HashMap<&'a str, u32>, depth: usize) -> Dye {
+        let get = |id: u32| self.groups.get(&(path.to_string(), id));
+        match get(group) {
+            Some(Group::Inks(l)) => match at.map(|i| l.get(i as usize).copied()) {
+                [Some(a), Some(b), Some(c)] if a == b && b == c => Dye::One(a),
+                [Some(a), Some(b), Some(c)] => Dye::Corners([a, b, c]),
+                _ => Dye::Bare,
+            },
+            Some(Group::Places(p, l)) => {
+                let (Some(Group::Picture(p)), [Some(a), Some(b), Some(c)]) = (get(*p), at.map(|i| l.get(i as usize).copied())) else { return Dye::Bare };
+                let Some(i) = self.pictures.get(p) else { return Dye::Bare };
+                let of = *kept.entry(p).or_insert_with(|| {
+                    out.pictures.push(i.clone());
+                    out.pictures.len() as u32 - 1
+                });
+                Dye::Picture { of, uv: [a, b, c], tint: ink([255; 3]) }
+            }
+            Some(Group::Many(groups, l)) if depth == 0 => {
+                // The last layer lies on top.
+                let on = |k: usize| at.map(|i| l.get(i as usize).and_then(|e| e.get(k)).copied().unwrap_or(0));
+                (0..groups.len()).rev().map(|k| self.from_group(path, groups[k], on(k), out, kept, 1)).find(|d| *d != Dye::Bare).unwrap_or(Dye::Bare)
+            }
+            _ => Dye::Bare,
+        }
     }
 }
 
@@ -181,11 +531,13 @@ fn transform(s: Option<String>) -> DAffine3 {
 }
 
 fn read_model(
-    xml: &[u8], path: &str, objects: &mut Objects,
+    xml: &[u8], path: &str, objects: &mut Objects, groups: &mut Groups,
     build: &mut Vec<(Option<String>, u32, DAffine3, String)>, unit: &mut f64,
 ) -> Result<(), String> {
     let mut r = quick_xml::Reader::from_reader(xml);
     let mut cur: Option<(u32, Object)> = None;
+    let mut group: Option<(u32, Group)> = None;
+    let numbers = |s: Option<String>| -> Vec<u32> { s.iter().flat_map(|s| s.split_ascii_whitespace()).filter_map(|x| x.parse().ok()).collect() };
     loop {
         let e = r.read_event().map_err(|e| e.to_string())?;
         match &e {
@@ -193,6 +545,11 @@ fn read_model(
             Event::End(x) if x.local_name().as_ref() == b"object" => {
                 if let Some((id, o)) = cur.take() {
                     objects.insert((path.into(), id), o);
+                }
+            }
+            Event::End(x) if matches!(x.local_name().as_ref(), b"basematerials" | b"colorgroup" | b"texture2dgroup" | b"multiproperties") => {
+                if let Some((id, g)) = group.take() {
+                    groups.insert((path.into(), id), g);
                 }
             }
             Event::Start(x) | Event::Empty(x) => {
@@ -211,7 +568,32 @@ fn read_model(
                     }
                     b"object" => {
                         let id = int("id").ok_or("object without an id")?;
-                        cur = Some((id, Object { name: attr(x, "name").filter(|n| !n.is_empty()), ..Default::default() }));
+                        let own = int("pid").map(|p| (p, int("pindex").unwrap_or(0)));
+                        cur = Some((id, Object { name: attr(x, "name").filter(|n| !n.is_empty()), group: own, ..Default::default() }));
+                    }
+                    b"basematerials" | b"colorgroup" => group = int("id").map(|i| (i, Group::Inks(vec![]))),
+                    b"texture2dgroup" => group = int("id").map(|i| (i, Group::Places(int("texid").unwrap_or(0), vec![]))),
+                    b"multiproperties" => group = int("id").map(|i| (i, Group::Many(numbers(attr(x, "pids")), vec![]))),
+                    b"texture2d" => {
+                        if let (Some(i), Some(p)) = (int("id"), attr(x, "path")) {
+                            groups.insert((path.into(), i), Group::Picture(p));
+                        }
+                    }
+                    k @ (b"base" | b"color") => {
+                        if let Some((_, Group::Inks(l))) = &mut group {
+                            l.push(attr(x, if k == b"base" { "displaycolor" } else { "color" }).and_then(|c| from_hex(&c)).unwrap_or(ink([128; 3])));
+                        }
+                    }
+                    b"tex2coord" => {
+                        if let Some((_, Group::Places(_, l))) = &mut group {
+                            // Pictures are counted from the top here.
+                            l.push([num("u").unwrap_or(0.0) as f32, 1.0 - num("v").unwrap_or(0.0) as f32]);
+                        }
+                    }
+                    b"multi" => {
+                        if let Some((_, Group::Many(_, l))) = &mut group {
+                            l.push(numbers(attr(x, "pindices")));
+                        }
                     }
                     b"vertex" => {
                         if let (Some((_, o)), Some(a), Some(b), Some(c)) = (&mut cur, num("x"), num("y"), num("z")) {
@@ -224,6 +606,17 @@ fn read_model(
                                 return Err("a triangle uses a missing point".into());
                             }
                             o.mesh.t.push([a, b, c]);
+                            let mut mark = Mark { group: int("pid"), ..Default::default() };
+                            if let Some(first) = int("p1") {
+                                // Without a group of its own it is an entry in that of the object.
+                                mark.group = mark.group.or(o.group.map(|g| g.0));
+                                mark.at = [first, int("p2").unwrap_or(first), int("p3").unwrap_or(first)];
+                            }
+                            if let Some(p) = attr(x, "paint_color").or_else(|| attr(x, "mmu_segmentation")).filter(|p| !p.is_empty()) {
+                                mark.brushed = Some(o.brushed.len() as u32);
+                                o.brushed.push(p);
+                            }
+                            o.marks.push(mark);
                         }
                     }
                     b"component" => {
@@ -267,17 +660,39 @@ fn escape(s: &str) -> String {
 
 /// All parts in one 3MF, each its own named object, in place.
 pub fn write_3mf(w: impl Write + Seek, parts: &[(String, &TriMesh)]) -> Result<(), String> {
-    write_3mf_at(w, parts, &vec![DVec3::ZERO; parts.len()])
+    write_3mf_colored(w, &parts.iter().map(|p| (p.0.clone(), p.1, None)).collect::<Vec<_>>(), false)
 }
 
-/// The same with the parts side by side on the floor, ready to slice. Left in place they stand
-/// in each other, which slicers refuse to print.
+/// The same with the parts side by side on the floor, see [`write_3mf_colored`].
 pub fn write_3mf_apart(w: impl Write + Seek, parts: &[(String, &TriMesh)]) -> Result<(), String> {
-    let boxes: Vec<_> = parts.iter().map(|p| p.1.bounds()).collect();
-    write_3mf_at(w, parts, &crate::fit::side_by_side(&boxes))
+    write_3mf_colored(w, &parts.iter().map(|p| (p.0.clone(), p.1, None)).collect::<Vec<_>>(), true)
 }
 
-fn write_3mf_at(w: impl Write + Seek, parts: &[(String, &TriMesh)], to: &[DVec3]) -> Result<(), String> {
+/// Colors for a 3MF, in the order of the filaments they get. Parts and places without a color come
+/// first, as the filament slicers use where nothing is said.
+pub fn filaments(parts: &[(String, &TriMesh, Option<&Coat>)]) -> Vec<Ink> {
+    /// What stands for no color.
+    const PLAIN: [u8; 3] = [205, 198, 184];
+    let used = color::used(parts.iter().filter_map(|p| Some((p.1, p.2?))));
+    if used.is_empty() {
+        return vec![];
+    }
+    let bare = parts.iter().any(|p| p.2.is_none_or(|c| c.now.contains(&color::BARE)));
+    let first = bare.then_some(ink(PLAIN));
+    first.into_iter().chain(used.into_iter().map(|u| u.0).filter(|i| Some(*i) != first)).collect()
+}
+
+/// All parts in one 3MF with their colors, in place, or side by side on the floor, ready to slice.
+/// Left in place they stand in each other, which slicers refuse to print.
+pub fn write_3mf_colored(w: impl Write + Seek, parts: &[(String, &TriMesh, Option<&Coat>)], apart: bool) -> Result<(), String> {
+    let to = if apart {
+        let boxes: Vec<_> = parts.iter().map(|p| p.1.bounds()).collect();
+        crate::fit::side_by_side(&boxes)
+    } else {
+        vec![DVec3::ZERO; parts.len()]
+    };
+    let inks = filaments(parts);
+    let place: HashMap<Ink, usize> = inks.iter().enumerate().map(|(i, k)| (*k, i)).collect();
     let mut z = zip::ZipWriter::new(w);
     let o = SimpleFileOptions::default().large_file(true);
     let e = |e: zip::result::ZipError| e.to_string();
@@ -290,14 +705,35 @@ fn write_3mf_at(w: impl Write + Seek, parts: &[(String, &TriMesh)], to: &[DVec3]
     z.start_file("3D/3dmodel.model", o).map_err(e)?;
     let mut s = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n<metadata name=\"Application\">Keymaster</metadata>\n<resources>\n");
     use std::fmt::Write as _;
-    for (i, (name, m)) in parts.iter().enumerate() {
-        let _ = write!(s, "<object id=\"{}\" name=\"{}\" type=\"model\"><mesh><vertices>\n", i + 1, escape(name));
+    let group = parts.len() + 1;
+    if !inks.is_empty() {
+        s = s.replacen(" xmlns=", " xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\" xmlns:slic3rpe=\"http://schemas.slic3r.org/3mf/2017/06\" xmlns=", 1);
+        s = s.replacen("<resources>", "<metadata name=\"slic3rpe:MmPaintingVersion\">1</metadata>\n<resources>", 1);
+        let _ = write!(s, "<m:colorgroup id=\"{group}\">");
+        inks.iter().for_each(|i| {
+            let _ = write!(s, "<m:color color=\"{}FF\"/>", color::hex(*i));
+        });
+        s.push_str("</m:colorgroup>\n");
+    }
+    // The standard way, and the marks slicers leave with their own brush.
+    let marks: Vec<String> = (0..inks.len()).map(|i| {
+        let code = match i + 1 {
+            n @ 1..=2 => format!("{:X}", n << 2),
+            n => format!("{:X}C", (n - 3).min(15)),
+        };
+        format!(" pid=\"{group}\" p1=\"{i}\" slic3rpe:mmu_segmentation=\"{code}\" paint_color=\"{code}\"")
+    }).collect();
+    for (i, (name, m, coat)) in parts.iter().enumerate() {
+        let main = coat.map_or(0, |c| place.get(&c.main(m).0).copied().unwrap_or(0));
+        let own = if inks.is_empty() { String::new() } else { format!(" pid=\"{group}\" pindex=\"{main}\"") };
+        let _ = write!(s, "<object id=\"{}\" name=\"{}\" type=\"model\"{own}><mesh><vertices>\n", i + 1, escape(name));
         for p in &m.v {
             let _ = writeln!(s, "<vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", p.x as f32, p.y as f32, p.z as f32);
         }
         s.push_str("</vertices><triangles>\n");
-        for t in &m.t {
-            let _ = writeln!(s, "<triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>", t[0], t[1], t[2]);
+        for (k, t) in m.t.iter().enumerate() {
+            let mark = if inks.is_empty() { "" } else { &marks[coat.map_or(0, |c| place.get(&c.now[k]).copied().unwrap_or(0))] };
+            let _ = writeln!(s, "<triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"{mark}/>", t[0], t[1], t[2]);
             if s.len() > 1 << 20 {
                 z.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
                 s.clear();

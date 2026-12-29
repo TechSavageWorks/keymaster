@@ -26,10 +26,10 @@ const BEST: usize = 10;
 
 /// A spot on a part, with the piece of its surface it stands for.
 #[derive(Clone, Copy)]
-struct Spot {
+pub(crate) struct Spot {
     /// A hair inside the part, so its own faces don't count as something in the way.
-    p: DVec3,
-    n: DVec3,
+    pub p: DVec3,
+    pub n: DVec3,
     area: f64,
 }
 
@@ -84,7 +84,7 @@ fn directions(m: &TriMesh, n: usize) -> Vec<DVec3> {
 }
 
 /// About `n` spots spread evenly over some triangles.
-fn spots(m: &TriMesh, tris: impl Iterator<Item = usize>, n: usize) -> Vec<Spot> {
+pub(crate) fn spots(m: &TriMesh, tris: impl Iterator<Item = usize>, n: usize) -> Vec<Spot> {
     let tris: Vec<(usize, f64)> = tris.map(|t| (t, m.cross(t).length() / 2.0)).collect();
     let step = tris.iter().map(|t| t.1).sum::<f64>() / n as f64;
     let (mut out, mut due) = (Vec::with_capacity(n), step / 2.0);

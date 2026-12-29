@@ -114,6 +114,7 @@ pub fn one_by_one(s: &Arc<Surface>, spec: &Spec, k: &Settings, all: Option<&Plan
         return None;
     }
     plan.joints = joints::place(&s.m, &s.tree, &plan.pieces.faces, k);
+    plan.reach = keymaster_core::hinge::reach(&plan.pieces, &plan.joints, k);
     plan.stray |= !left.is_empty();
     plan.left = left;
     Some(Ok(plan))

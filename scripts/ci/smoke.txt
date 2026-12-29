@@ -9,6 +9,9 @@ inside 1
 section x
 shot dist/inside.png
 still-whole
+moving ball 25
+still-whole
+kind 0
 cut
 part -55 -200 110 0 1 0
 still-whole
@@ -124,6 +127,35 @@ wait
 painted
 hold
 clear
+# Coloring: a stroke with a real mouse, a click with Fill, and what was selected for cutting stays.
+brush-kind 2
+stroke
+drag 0 -200 118 0 1 0
+lift
+tool color
+ink #2C68CC
+color-selection
+brush-kind 0
+brush 12
+ink #D63031
+mouse-in 0.5 0.6
+press
+mouse-in 0.52 0.7
+wait
+release
+wait
+colors
+tool paint
+wait
+some-paint
+clear
+tool color
+ink #3E925E
+color-whole
+undo
+redo
+some-color
+shot dist/color.png
 # One key per cut, in its outline.
 shape 6
 tool printer
@@ -137,5 +169,6 @@ thin-words
 spread 0.5
 shot dist/smoke.png
 save dist/parts.3mf
+some-color
 save dist/parts.zip
 quit
