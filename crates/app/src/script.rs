@@ -464,6 +464,11 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         }
         "help" => a.dialog = Dialog::Help,
         "about" => a.dialog = Dialog::About,
+        // Resizes all parts, or with `one` just the chosen one, to so many percent.
+        "scale" => {
+            (a.scale, a.scale_one) = (n(1), w.get(2) == Some(&"one"));
+            a.rescale();
+        }
         // The window of the fit test, its file, and the socket that fit best, 1 to 6.
         "trial" => a.dialog = Dialog::Trial,
         "trial-save" => a.save_trial_to(rest.into()),

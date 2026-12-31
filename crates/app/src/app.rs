@@ -477,6 +477,8 @@ pub struct App {
     pub view: egui::Rect,
     pub hover: Option<Pos2>,
     pub scale: f64,
+    /// Resize only the chosen part, not all of them.
+    pub scale_one: bool,
     /// Stands in for the mouse in scripts.
     pub pointer: Option<Pos2>,
     /// A click there, and whether Shift is held.
@@ -573,6 +575,7 @@ impl App {
             view: egui::Rect::NOTHING,
             hover: None,
             scale: 100.0,
+            scale_one: false,
             pointer: None,
             press: None,
             feed: Default::default(),
@@ -705,6 +708,18 @@ impl App {
                     if let Some(a) = again {
                         self.set_up(a);
                     }
+                    self.saved = false;
+                }
+                Done::Resized { parts, said, warn } => {
+                    self.remember();
+                    let chosen = self.selected;
+                    self.parts = parts;
+                    self.fit_keys_to_model();
+                    self.select(chosen.filter(|id| self.parts.iter().any(|p| p.id == *id)));
+                    self.cam.frame(bounds(&self.parts), true);
+                    self.pivot = None;
+                    self.say(said, false);
+                    warn.into_iter().for_each(|w| self.say(w, true));
                     self.saved = false;
                 }
                 Done::Saved(Ok(p)) => {
@@ -1274,6 +1289,25 @@ impl App {
         if let Some(p) = self.current().cloned() {
             self.work("Changing the model", move || model::transform(&p, m));
         }
+    }
+
+    /// Resizes the chosen part, or all of them with their gaps kept.
+    pub fn rescale(&mut self) {
+        let by = self.scale / 100.0;
+        if (by - 1.0).abs() < 1e-9 {
+            return;
+        }
+        if self.scale_one || !self.several() {
+            self.turn(keymaster_core::glam::DMat3::from_diagonal(DVec3::splat(by)));
+        } else {
+            let parts = self.parts.clone();
+            self.work("Resizing the parts and making their keys again", move || crate::resize::resized(parts, by));
+        }
+    }
+
+    /// Whether there is more than one part, besides loose dowels.
+    pub fn several(&self) -> bool {
+        self.parts.iter().filter(|p| !p.pin).count() > 1
     }
 
     /// Transforms about the part's middle, then stands it on the floor.

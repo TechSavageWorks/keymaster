@@ -2,7 +2,7 @@
 
 use crate::joint::Next;
 use crate::app::{App, BrushKind, Dialog, Tool, KINDS, STYLES, SHAPES};
-use crate::model::{Fit, Format};
+use crate::model::{bounds, Fit, Format};
 use crate::theme::{self, bold, heading, hint, icon_button, number, primary, row, segmented, slider, PARTS};
 use crate::update;
 use eframe::egui::*;
@@ -356,23 +356,28 @@ impl App {
         if !self.also.is_empty() {
             return self.combine_card(ui);
         }
-        let several = self.parts.iter().filter(|p| !p.pin).count() > 1;
+        let several = self.several();
         let Some(p) = self.current() else { return };
-        let (size, tris) = (p.bounds.size(), p.mesh().t.len());
+        let (tris, linked) = (p.mesh().t.len(), !p.links.is_empty());
+        let all = several && !self.scale_one;
+        let size = if all { bounds(self.parts.iter().filter(|p| !p.pin)).size() } else { p.bounds.size() };
         let idle = self.busy.is_none();
         ui.separator();
         ui.add_enabled_ui(idle, |ui| {
             ui.label(bold("Selected part").size(14.0));
             hint(ui, &format!("{} triangles", thousands(tris)));
-            row(ui, "Scale", "Resize the part", |ui| {
+            row(ui, "Scale", if several { "Resize the parts" } else { "Resize the part" }, |ui| {
                 let go = ui.button("Apply").clicked();
                 ui.add_sized(vec2(76.0, 28.0), DragValue::new(&mut self.scale).range(0.1..=100_000.0).speed(1.0).max_decimals(2).suffix(" %"));
-                if go && (self.scale - 100.0).abs() > 1e-9 {
-                    let s = self.scale / 100.0;
-                    self.turn(DMat3::from_diagonal(DVec3::splat(s)));
+                if go {
+                    self.rescale();
                 }
             });
-            hint(ui, &format!("Longest side after scaling: {:.1} mm", size.max_element() * self.scale / 100.0));
+            if several {
+                segmented(ui, "scale", &mut self.scale_one, &[(false, "All parts"), (true, "Just this one")]);
+            }
+            let fits = if all { " The gaps stay the same." } else if several && linked { " It won't fit the others then." } else { "" };
+            hint(ui, &format!("Longest side after scaling: {:.1} mm.{fits}", size.max_element() * self.scale / 100.0));
             row(ui, "Turn 90°", "Turn the part and stand it on the floor", |ui| {
                 let q = std::f64::consts::FRAC_PI_2;
                 for (l, m) in [("Z", DMat3::from_rotation_z(q)), ("Y", DMat3::from_rotation_y(q)), ("X", DMat3::from_rotation_x(q))] {
