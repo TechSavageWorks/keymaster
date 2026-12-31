@@ -25,8 +25,13 @@ const SAME: f64 = 0.72;
 /// in radians.
 const ALIKE: f64 = 0.9;
 const CREASE: f64 = 0.6;
-/// Largest share of the surface that comes off as an area. More is the body itself.
+/// From this much overlap the joint stands for it wherever the fold is.
+const EQUAL: f64 = 0.98;
+/// Largest share of the surface that comes off as an area. More is the body itself. For a piece
+/// it is a share of the model it was cut from: a leg is still a leg when little else is left. But
+/// something has to stay, so it is never more than `NEARLY` of the piece.
 const MOST: f64 = 0.3;
+const NEARLY: f64 = 0.8;
 const LEAST: f64 = 0.0015;
 /// How clearly an area has to be a part of its own: how many times larger its surface is than its
 /// opening, times how far the surface folds round it. A flat patch has 1 for the first, a half
@@ -39,6 +44,13 @@ const FLAT: f64 = 1.3;
 const HELD: f64 = 0.75;
 const IN: f64 = 0.35;
 const PROUD: f64 = 3.0;
+/// Where the surface folds this far, along this share of the border, the part ends right there. A
+/// joint close by only stands for it if the model gets `SURE` times larger past it, and if it leaves
+/// no more than this share of the part behind.
+const FIRM: f64 = 1.0;
+const ROUND: f64 = 0.9;
+const SURE: f64 = 3.0;
+const LEFT: f64 = 0.02;
 
 /// One thing a click can take.
 pub struct Pick {
@@ -73,6 +85,8 @@ pub struct Picks {
     all: Vec<Pick>,
     /// What a click on each patch takes first, if that is an area or a joint that means the same.
     first: Vec<Option<u32>>,
+    /// Largest share of this surface that is a part and not the body.
+    most: f64,
 }
 
 impl Picks {
@@ -81,6 +95,7 @@ impl Picks {
         let areas = s.areas();
         let size = areas.sizes(s);
         let total: f64 = size.iter().sum::<f64>().max(1e-300);
+        let most = (MOST * s.whole() / total).min(NEARLY).max(MOST);
         // How much of every patch each joint takes off.
         let necks: Vec<Vec<f64>> = joints
             .iter()
@@ -123,7 +138,7 @@ impl Picks {
                 }
                 let on = with_ends(&next, &size, &m);
                 let share = on.iter().zip(&size).filter(|(on, _)| **on).map(|(_, s)| s).sum::<f64>() / total;
-                if share > MOST {
+                if share > most {
                     continue;
                 }
                 // Half a chest with a whole arm on it is no part. The arm comes off at its own joint.
@@ -141,9 +156,17 @@ impl Picks {
                 let close = |a: &Pick| a.share.min(share) > a.share.max(share) * SAME;
                 let best = all.iter().enumerate().filter(|(_, a)| close(a)).map(|(i, a)| (same(a, &on, share), i)).max_by(|a, b| a.0.total_cmp(&b.0));
                 let fold = areas.fold_round(&on);
+                let held = areas.held_round(&on, IN);
+                // A flat cut halfway down a thigh takes most of a leg too, but the fold is at the hip.
+                // Nor does one stand for a part that it leaves the corners of.
+                let weak = |a: &Pick| {
+                    let Some(k) = a.neck.filter(|_| fold >= FIRM && held >= ROUND) else { return false };
+                    let left: f64 = on.iter().zip(&size).zip(&necks[k]).filter(|((on, _), _)| **on).map(|((_, all), took)| (all - took).max(0.0)).sum();
+                    natural.all()[k].clear < SURE || left > share * total * LEFT
+                };
                 let i = match best {
                     // Not quite the same, and the fold says which is right.
-                    Some((by, i)) if by > SAME && (by > ALIKE || all[i].neck.is_none() || fold < CREASE) => i,
+                    Some((by, i)) if by > SAME && (by > EQUAL || by > ALIKE && !weak(&all[i]) || all[i].neck.is_none() || fold < CREASE) => i,
                     _ => {
                         // A whole shell has no opening.
                         let open = opening(s, &edges, &on);
@@ -151,7 +174,7 @@ impl Picks {
                         if open > 0.0 && (out * fold < CLEAR || out < FLAT) {
                             continue;
                         }
-                        all.push(Pick { neck: None, share, out, fold, held: areas.held_round(&on, IN), on });
+                        all.push(Pick { neck: None, share, out, fold, held, on });
                         all.len() - 1
                     }
                 };
@@ -174,7 +197,7 @@ impl Picks {
         first.iter_mut().flatten().for_each(|i| *i = to[*i as usize]);
         let mut sorted: Vec<(u32, Pick)> = to.into_iter().zip(all).collect();
         sorted.sort_by_key(|p| p.0);
-        Picks { natural, areas: areas.on(vec![]), all: sorted.into_iter().map(|p| p.1).collect(), first }
+        Picks { natural, areas: areas.on(vec![]), all: sorted.into_iter().map(|p| p.1).collect(), first, most }
     }
 
     pub fn all(&self) -> &[Pick] {
@@ -196,7 +219,7 @@ impl Picks {
         // A joint that takes the whole of it is the better guess then.
         let whole = |f: usize| {
             let half = self.all[list[f]].half();
-            (f + 1..list.len()).find(|&i| half && self.all[list[i]].neck.is_some()).filter(|&i| self.all[list[i]].share < MOST).unwrap_or(f)
+            (f + 1..list.len()).find(|&i| half && self.all[list[i]].neck.is_some()).filter(|&i| self.all[list[i]].share < self.most).unwrap_or(f)
         };
         let first = first.map(whole).or_else(joint)?;
         Some((list, first))

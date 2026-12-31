@@ -140,7 +140,9 @@ fn a_leftover_keeps_its_joints() {
     let (s, n) = natural(trooper());
     let k = Settings { gap: RESIN.gap, wall: RESIN.wall, smallest: RESIN.smallest, ..Settings::default() };
     let mut known = n.places();
-    let find = |x: f64, z: f64| n.all()[*click(&s, &n, x, z).last().unwrap()].clone();
+    // The largest part there, but for what comes off at the waist with both legs.
+    let waist = |n: &Natural, i: usize| n.all()[i].at().x.abs() < 1.0 && n.all()[i].at().z < 100.0;
+    let find = |x: f64, z: f64| n.all()[*click(&s, &n, x, z).iter().rfind(|i| !waist(&n, **i)).unwrap()].clone();
     let (leg, other) = (find(16.0, 50.0), find(-16.0, 50.0));
     // The other leg, both arms and the head go first, so little but the hips is left.
     let mut now = Surface::new(s.m.clone());
@@ -156,7 +158,7 @@ fn a_leftover_keeps_its_joints() {
     let left = Natural::of_piece(&now, &known);
     for z in [15.0, 50.0] {
         let on = click(&now, &left, 16.0, z);
-        let k = &left.all()[*on.last().expect("the leg is still a part")];
+        let k = &left.all()[*on.iter().rfind(|i| !waist(&left, **i)).expect("the leg is still a part")];
         assert!(k.at().distance(leg.at()) < 2.0 && k.n.dot(leg.n) > 0.99, "{} instead of {}", k.at(), leg.at());
     }
     let size = now.m.volume();

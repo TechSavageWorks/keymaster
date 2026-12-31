@@ -487,3 +487,20 @@ fn booleans_on_many_shells_leave_the_ones_they_miss_alone() {
     assert!(added.health().closed());
     near(added.volume(), m.volume() + 1.0, 1e-6, "added");
 }
+
+/// Two fingers on one palm are cut in the same plane, one after the other. The face the first cut
+/// left is a hair off that plane, and the second must not shave a film off it.
+#[test]
+fn a_second_cut_in_the_same_plane_leaves_the_first_face_alone() {
+    let palm = box_mesh(DVec3::new(-10.0, -6.0, 0.0), DVec3::new(10.0, 6.0, 8.0));
+    for off in [-3e-7, -1e-9, 0.0, 1e-9, 3e-7] {
+        // The stump of the first finger ends that far off the plane.
+        let stump = box_mesh(DVec3::new(-7.0, -3.0, -1.0 + off), DVec3::new(-2.0, 3.0, 1.0));
+        let finger = box_mesh(DVec3::new(2.0, -3.0, -20.0), DVec3::new(7.0, 3.0, 1.0));
+        let s = Surface::new(solid::combine(&palm, &[stump, finger], &[]).unwrap());
+        let p = cut_shells(&s.m, &s.nb, s.shells(), &plane_field(&s.m, DVec3::Z * -1.0, DVec3::Z), None, true, Reach::Everywhere).unwrap();
+        assert_eq!(p.parts.len(), 2, "{off}: the finger and the palm");
+        p.parts.iter().for_each(|m| assert_solid(m, "finger or palm"));
+        near(p.parts.iter().map(|m| m.volume()).fold(f64::INFINITY, f64::min), 30.0 * 19.0, 1e-2, "the finger");
+    }
+}

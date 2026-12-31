@@ -32,6 +32,10 @@ const STUB: f64 = 0.55;
 const EAR: f64 = 0.42;
 /// Least volume between two cuts, against a cube as wide as the smaller.
 const SLICE: f64 = 0.8;
+/// From this many times as much, two cuts close to each other have a block of its own between them.
+const BLOCK: f64 = 2.0;
+/// A cut moved onto a flat face close by that is this much larger there is measured where it was.
+const THICKER: f64 = 1.25;
 /// Largest share of the model that is a detail standing on it, and the least volume of one,
 /// against a cube as wide as its foot. Flatter ones are panels and buttons.
 const SMALL: f64 = 0.06;
@@ -561,10 +565,18 @@ impl Natural {
                 if !fits(&g, least) {
                     return None;
                 }
-                if let Some((at, n)) = flush(s, at, n, g.area * cells.h * cells.h, g.area.sqrt() * cells.h * 0.6 + cells.h * 3.0, cells.h) {
-                    let g = growth(&cells, at, n);
-                    if fits(&g, least) {
-                        return settle(at, n, g);
+                if let Some((to, m)) = flush(s, at, n, g.area * cells.h * cells.h, g.area.sqrt() * cells.h * 0.6 + cells.h * 3.0, cells.h) {
+                    let there = growth(&cells, to, m);
+                    // Right at the face of a block the cells are the block's already, and a slim
+                    // neck looks as thick as that. What was measured in the neck holds then.
+                    if there.area > g.area * THICKER {
+                        let mut k = settle(at, n, g)?;
+                        k.spots.iter_mut().for_each(|p| *p += n * ((to - *p).dot(m) / n.dot(m)));
+                        k.n = if k.n.dot(m) < 0.0 { -m } else { m };
+                        return Some(k);
+                    }
+                    if fits(&there, least) {
+                        return settle(to, m, there);
                     }
                 }
                 settle(at, n, g)
@@ -650,8 +662,10 @@ impl Natural {
                 let (both, only, other) = f.cells.compare(&k.cells);
                 // The weaker they are, the further apart two have to be.
                 let slice = SLICE * (3.0 / f.clear.min(k.clear)).clamp(1.0, 1.4) * (f.width.min(k.width) / cells.h).powi(3);
-                // Two at one spot, facing different ways.
-                let spot = f.at().distance(k.at()) < f.width.min(k.width) * 1.2 && f.n.dot(k.n).abs() < 0.9;
+                // Two at one spot, facing different ways. A block may lie between them all the same:
+                // a shoulder, with the arm below it and the chest beside it.
+                let block = only.min(other) <= slice * 0.1 && only + other > slice * BLOCK;
+                let spot = !block && f.at().distance(k.at()) < f.width.min(k.width) * 1.2 && f.n.dot(k.n).abs() < 0.9;
                 if both == 0.0 { false } else if spot || k.tapers && near(f, &k) { true } else { only.min(other) > slice * 0.1 || only + other < slice }
             };
             if !few.iter().any(clash) {
