@@ -582,3 +582,25 @@ fn a_seam_can_be_dragged() {
     let end = s.seam_moved(&on, 14, &shift);
     assert!(far(&end, DVec3::new(-15.0, -1.0, 0.0)) < 0.3 && far(&end, DVec3::new(0.0, 1.0, 0.0)) < 0.3, "the rest stays");
 }
+
+/// Two posts so close that only slivers of the base lie between them. Taken off together, they
+/// must not hang together there by a hair.
+#[test]
+fn slivers_between_two_posts_do_not_join_them() {
+    for gap in [0.1, 0.01, 0.003] {
+        let base = box_mesh(DVec3::new(-30.0, -15.0, 0.0), DVec3::new(30.0, 15.0, 12.0));
+        let post = |side: f64| {
+            let x = side * (9.0 + gap / 2.0);
+            tube(&[(DVec3::new(x, 0.0, 6.0), 9.0), (DVec3::new(x, 0.0, 45.0), 9.0)], 90)
+        };
+        let s = Surface::new(solid::combine(&base, &[post(-1.0), post(1.0)], &[]).unwrap());
+        for smooth in [1, 14] {
+            let mut on: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t).z > 12.0 + 1e-6).collect();
+            let (held, _) = s.held(&mut on, smooth < 2).unwrap();
+            let (cut, _) = cut_painted(&held, &held.seam_moved(&on, smooth, 0.0)).unwrap();
+            assert_eq!((cut.parts.len(), cut.faces.len()), (3, 2), "{gap} apart, smooth {smooth}");
+            cut.parts.iter().for_each(|m| assert_solid(m, "post or base"));
+            near(cut.parts.iter().map(|m| m.volume()).sum(), s.m.volume(), 1e-3, "volume");
+        }
+    }
+}

@@ -141,6 +141,48 @@ fn level_patches(m: &TriMesh, patch: &[u32], count: u32) -> Vec<bool> {
     flat
 }
 
+/// Which way the triangles of level faces look, where such a face is too large to be grain. A level
+/// face can be cut up into slivers, as between two blocks that stand on it, and each of those alone
+/// would take over the direction of the wall beside it. The face would seem to fold there, and part
+/// of it would go with the blocks. `None` for all others.
+fn level_faces(s: &Surface, area: &[f64], way: &[DVec3], size: f64) -> Vec<Option<DVec3>> {
+    /// How far a corner may lie off the face, in patches, and how far a sliver that keeps to it may
+    /// be turned: the direction of a sliver is mostly chance.
+    const OFF: f64 = 0.002;
+    const TURNED: f64 = 0.9;
+    let m = &s.m;
+    let grain = size * size * GRAIN;
+    let mut out = vec![None; way.len()];
+    let mut seen = vec![false; way.len()];
+    let mut order: Vec<usize> = (0..way.len()).collect();
+    order.sort_by(|a, b| area[*b].total_cmp(&area[*a]).then(a.cmp(b)));
+    for first in order {
+        if std::mem::replace(&mut seen[first], true) {
+            continue;
+        }
+        let (n, at) = (way[first], m.centroid(first));
+        let on = |t: usize| {
+            let by = way[t].dot(n);
+            (by > FLAT.cos() || by > TURNED && area[t] < grain * 0.1) && m.tri(t).iter().all(|p| (*p - at).dot(n).abs() < size * OFF)
+        };
+        let mut face = vec![first];
+        let mut i = 0;
+        while i < face.len() {
+            for o in s.nb[face[i]].into_iter().filter(|o| *o != NONE) {
+                if !seen[o as usize] && on(o as usize) {
+                    seen[o as usize] = true;
+                    face.push(o as usize);
+                }
+            }
+            i += 1;
+        }
+        if n != DVec3::ZERO && face.iter().map(|t| area[*t]).sum::<f64>() > grain * 2.0 {
+            face.iter().for_each(|t| out[*t] = Some(n));
+        }
+    }
+    out
+}
+
 /// Which way the triangles on finely rounded edges would look if the edges were sharp: as the
 /// nearest face does. Every step across such an edge is slight, so without this a patch runs round
 /// it from one face to the next. `None` for all others, and for what is round over more than
@@ -216,17 +258,20 @@ impl Areas {
         let beside = |t: usize| s.nb[t].iter().filter(|o| **o != NONE).map(|o| *o as usize);
 
         let mut way: Vec<DVec3> = (0..count).into_par_iter().map(|t| m.normal(t)).collect();
+        let level = level_faces(s, &area, &way, size);
+        level.iter().enumerate().filter_map(|(t, n)| Some((t, (*n)?))).for_each(|(t, n)| way[t] = n);
         let edge = (all / count.max(1) as f64).sqrt() * 1.5;
         let rounds = if edge < size * 0.5 { (size * EVEN / edge).powi(2).ceil().min(40.0) as usize } else { 0 };
         // A triangle about as large as a patch is no grain, and next to it a sliver would only take
         // over its direction.
         let grain: Vec<f64> = area.iter().map(|a| a * (2.0 - a / (size * size * GRAIN)).clamp(0.0, 1.0)).collect();
+        let kept = |t: usize, n: DVec3| level[t].unwrap_or(n);
         // The same without evening out what is a crease.
         let mut keen = way.clone();
         for _ in 0..rounds {
             let alike = |a: DVec3, b: DVec3| ((a.dot(b) - ALIKE.1) / (ALIKE.0 - ALIKE.1)).clamp(0.0, 1.0);
-            keen = (0..count).into_par_iter().map(|t| beside(t).fold(keen[t] * area[t], |n, o| n + keen[o] * grain[o] * alike(keen[t], keen[o])).normalize_or(keen[t])).collect();
-            way = (0..count).into_par_iter().map(|t| beside(t).fold(way[t] * area[t], |n, o| n + way[o] * grain[o]).normalize_or(way[t])).collect();
+            keen = (0..count).into_par_iter().map(|t| beside(t).fold(keen[t] * area[t], |n, o| n + keen[o] * grain[o] * alike(keen[t], keen[o])).normalize_or(keen[t])).enumerate().map(|(t, n)| kept(t, n)).collect();
+            way = (0..count).into_par_iter().map(|t| beside(t).fold(way[t] * area[t], |n, o| n + way[o] * grain[o]).normalize_or(way[t])).enumerate().map(|(t, n)| kept(t, n)).collect();
         }
         let sharp = sharpened(s, &area, &keen, size * ROUNDED);
         // How far the surface turns between two neighbors, less than zero where it folds inward.
