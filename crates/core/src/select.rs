@@ -540,16 +540,42 @@ impl Surface {
                 on.extend([m.t[t][k], m.t[t][(k + 1) % 3]]);
             }
         }
-        let narrow = m.bounds().size().length() * if exact { NARROW.1 } else { NARROW.0 };
+        let size = m.bounds().size().length();
+        let narrow = size * if exact { NARROW.1 } else { NARROW.0 };
+        // A corner a hair away from the edge goes wherever the edge does.
+        let near: Vec<u32> = on.iter().flat_map(|&v| self.next_to(v).filter(move |&o| m.v[v as usize].distance(m.v[o as usize]) < size * NARROW.1)).collect();
+        on.extend(near);
         let wide = |t: usize| {
             let long = (0..3).map(|k| m.v[m.t[t][k] as usize].distance(m.v[m.t[t][(k + 1) % 3] as usize])).fold(0.0, f64::max);
             m.t[t].iter().all(|k| on.contains(k)) && m.cross(t).length() > narrow * long
         };
+        let inside = |t: usize| (0..3).filter(move |&k| self.nb[t][k] != NONE && !seam(t, k));
+        let mut hold: HashSet<usize> = (0..m.t.len()).filter(|&t| wide(t)).collect();
+        // Slivers with more of the same on two sides of them belong to it, or the parts would keep
+        // hanging together there by a hair.
+        let mut slivers: HashSet<usize> = (0..m.t.len()).filter(|t| !hold.contains(t) && m.t[*t].iter().all(|k| on.contains(k))).collect();
+        loop {
+            // One that leads nowhere is only the pointed end of the paint.
+            let ends: Vec<usize> = slivers
+                .iter()
+                .copied()
+                .filter(|&t| inside(t).map(|k| self.nb[t][k] as usize).filter(|o| hold.contains(o) || slivers.contains(o) || !m.t[*o].iter().all(|k| on.contains(k))).count() < 2)
+                .collect();
+            if ends.is_empty() {
+                break;
+            }
+            ends.iter().for_each(|t| {
+                slivers.remove(t);
+            });
+        }
+        hold.extend(slivers);
+        let mut hold: Vec<usize> = hold.into_iter().collect();
+        hold.sort_unstable();
         let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
         let mut v = m.v.clone();
         let mut hearts: HashMap<usize, u32> = HashMap::new();
-        for t in (0..m.t.len()).filter(|&t| wide(t)) {
-            let inner: Vec<usize> = (0..3).filter(|&k| self.nb[t][k] != NONE && !seam(t, k)).collect();
+        for t in hold {
+            let inner: Vec<usize> = inside(t).collect();
             for &k in &inner {
                 let (a, b) = (m.t[t][k], m.t[t][(k + 1) % 3]);
                 mids.entry((a.min(b), a.max(b))).or_insert_with(|| {

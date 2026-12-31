@@ -10,6 +10,7 @@ use keymaster_core::picks::Picks;
 use keymaster_core::repair::repair;
 use keymaster_core::select::Surface;
 use keymaster_core::solid;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 fn fine(m: TriMesh, long: f64) -> Surface {
@@ -233,5 +234,26 @@ fn cutting_one_ear_off_leaves_the_other_a_part() {
             spots.iter().flat_map(|a| spots.iter().map(|b| of(*a) == of(*b)).collect::<Vec<_>>()).collect::<Vec<_>>()
         };
         assert_eq!(same(&whole), same(&left), "at {level}");
+    }
+}
+
+/// Between two posts that stand close together, the face below them is nothing but slivers. It
+/// still is that face, and no area that goes up a post has some of it.
+#[test]
+fn a_level_face_stays_whole_between_two_posts() {
+    let base = box_mesh(DVec3::new(-30.0, -15.0, 0.0), DVec3::new(30.0, 15.0, 12.0));
+    let post = |x: f64| tube(&[(DVec3::new(x, 0.0, 6.0), 9.0), (DVec3::new(x, 0.0, 45.0), 9.0)], 150);
+    let s = Surface::new(solid::combine(&base, &[post(-9.4), post(9.4)], &[]).unwrap());
+    // As fine as a sculpt everywhere but there.
+    let slivers = |p: DVec3| p.x.abs() < 3.0 && p.y.abs() < 9.0 && (p.z - 12.0).abs() < 1e-6;
+    let s = Surface::new(s.refine(|m, t| if slivers(m.centroid(t)) { f64::INFINITY } else { 0.8 }, &mut vec![false; s.m.t.len()]).unwrap());
+    let level = |t: usize| s.m.tri(t).iter().all(|p| (p.z - 12.0).abs() < 1e-6);
+    assert!(s.m.t.len() > 150_000 && (0..s.m.t.len()).any(level));
+    for by in [0.15, 0.55, 1.0] {
+        let of = s.areas().divide(by);
+        let area = |t: usize| of[s.areas().patch[t] as usize];
+        let up: HashSet<u32> = (0..s.m.t.len()).filter(|&t| s.m.centroid(t).z > 13.0).map(area).collect();
+        let took: f64 = (0..s.m.t.len()).filter(|&t| level(t) && up.contains(&area(t))).map(|t| s.m.cross(t).length() / 2.0).sum();
+        assert!(took < 1e-3, "at {by} the posts take {took:.2} mm2 of the face below them");
     }
 }
