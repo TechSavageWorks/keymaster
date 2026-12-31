@@ -22,23 +22,22 @@ pub type Wish = (DVec3, f64);
 /// The answer to one of those.
 pub type Moved = (Wish, Option<(Pull, Vec<Vec<DVec3>>)>);
 
-#[derive(Default)]
-struct Slot {
-    wish: Option<Wish>,
+struct Slot<W> {
+    wish: Option<W>,
     closed: bool,
 }
 
 /// Works out where the line goes, always for the latest wish only.
-pub struct Worker {
-    slot: Arc<(Mutex<Slot>, Condvar)>,
-    pub results: Receiver<Moved>,
+pub struct Worker<W = Wish, T = (Pull, Vec<Vec<DVec3>>)> {
+    slot: Arc<(Mutex<Slot<W>>, Condvar)>,
+    pub results: Receiver<(W, Option<T>)>,
 }
 
-impl Worker {
+impl<W: Copy + Send + 'static, T: Send + 'static> Worker<W, T> {
     /// `make` gets ready in the background first, and gives what answers.
-    pub fn new<F: Fn(Wish) -> Option<(Pull, Vec<Vec<DVec3>>)>>(ctx: Context, make: impl FnOnce() -> F + Send + 'static) -> Worker {
-        let slot: Arc<(Mutex<Slot>, Condvar)> = Default::default();
-        let (tx, results): (Sender<Moved>, _) = std::sync::mpsc::channel();
+    pub fn new<F: Fn(W) -> Option<T>>(ctx: Context, make: impl FnOnce() -> F + Send + 'static) -> Worker<W, T> {
+        let slot = Arc::new((Mutex::new(Slot { wish: None, closed: false }), Condvar::new()));
+        let (tx, results): (Sender<(W, Option<T>)>, _) = std::sync::mpsc::channel();
         let own = slot.clone();
         std::thread::spawn(move || {
             let answer = guarded(make).ok();
@@ -66,7 +65,7 @@ impl Worker {
         Worker { slot, results }
     }
 
-    pub fn ask(&self, w: Wish) {
+    pub fn ask(&self, w: W) {
         if let Ok(mut s) = self.slot.0.lock() {
             s.wish = Some(w);
         }
@@ -74,7 +73,7 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
+impl<W, T> Drop for Worker<W, T> {
     fn drop(&mut self) {
         if let Ok(mut s) = self.slot.0.lock() {
             s.closed = true;

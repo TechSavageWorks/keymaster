@@ -47,6 +47,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Seams where you want them:** cuts follow the fold around a part. Take the yellow line with the mouse and drag it anywhere on the model; **Follows** sets how much of the line comes along. **Move seam** shifts all of it a little either way, and **Smooth** evens it out.
 - **Plain cut faces:** every cut gets the simplest face its outline allows, flat or gently bent, so both parts are clean to print and glue. What is blue is what comes off.
 - **Parts that slide on and off:** Keymaster looks for a straight way to pull each part off, shapes the cut face for it and points the pegs that way. A part that wraps around the model, such as a helmet's shell, still comes off in one piece where that is possible: only the little that would catch stays on the model.
+- **Pick the way off yourself:** turn an arrow on the model, and whatever can't get out that way turns red while you do. The cut and the pegs follow it.
 - **No spikes or flecks:** thin spikes, walls and flecks a cut would leave, too thin for your resin or nozzle, go to the part next to them. Thin details of the model itself stay.
 - **Parts that sit in a pocket:** wherever there is room around a cut, the part goes a little way into the other one, into a pocket in its own shape with a flat floor. That lines it up, hides the seam and leaves no thin, sharp edges.
 - **One selection for every tool:** take a part with **Part**, Ctrl+click or Shift+click to add more, then switch to **Paint** and keep going.
@@ -129,6 +130,13 @@ For filament printers that change colors.
 <summary>Painting an area to cut off</summary>
 
 <img src="docs/images/paint.png" alt="The sample dragon's snout painted blue with Fill. A white outline at the jaw shows what a click would paint, a green arrow shows which way the snout slides off, beside the Paint and Erase switch and the Area size, Grow and Shrink controls">
+
+</details>
+
+<details>
+<summary>Picking the way a part comes off</summary>
+
+<img src="docs/images/way-off.png" alt="The sample dragon's snout painted blue with a green arrow being turned. What would catch on the head that way is red, and the panel shows My way with the buttons To me, Level and Up">
 
 </details>
 
@@ -280,6 +288,7 @@ For filament printers that change colors.
 - **Make a limb that moves:** pick the part, choose **Moving** under **Keys**, then **Ball**, **Hinge** or **Turns only**, and set how far it **Bends**. After printing, glue the foot of the loose ball into one part and snap the ball into the other; for a hinge, push the pin through and glue only its ends. If a pose doesn't hold, lower **Play** under **More joint settings** and print the ball again.
 - **Make a part lie flat on the print bed:** choose the part, press **Flatten bottom** and move **Take off** until enough is green, then press **Flatten**. **From below** shows what touches the bed, **From the side** what comes off. Another side should be at the bottom? Turn the part first with **Turn 90°**.
 - **Sink parts into a pocket:** leave **Sink into a pocket** ticked under **Keys**, and set how deep beside it. The usual depth is 1.2 mm, less on small parts. A cut through the middle of a limb has nothing around it to sink into and stays plain. Untick it for plain faces everywhere.
+- **Choose which way a part comes off:** under **Comes off**, press **My way** and drag the head of the green arrow. **To me** takes the way you look from, **Level** and **Up** are the plain ones. What is red would catch: a little of it stays on the model, and with more the line above **Cut** says the part gets stuck. **Best way** lets Keymaster choose again.
 - **Cut off something that wraps around:** leave **Slides on and off** ticked under **Cut face**. The part stays in one piece and an arrow shows the way off. The line above **Cut** says when a small bit stays on the model for that, and when the part would still get stuck. **Cut it in two pieces instead** looks for a split into two that slide on one after the other. Untick it to cut one piece whatever happens.
 - **Select something Part doesn't offer:** choose **Paint**, then **Fill**, and point at it. Raise or lower **Area size** until the right area shows, then click. What is striped gets painted. Drag to add more, and hold Shift to take some away.
 - **Take off a whole block of a model:** choose **Paint**, then **Fill** or the brush, and cover the block completely. It comes off in one piece, without a cut face or keys.

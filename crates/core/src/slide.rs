@@ -393,17 +393,97 @@ pub struct Stays {
 fn aim(p: &mut Pieces, a: usize, b: usize, d: DVec3) {
     /// Close enough, as a cosine.
     const ALONG: f64 = 0.996;
+    aim_within(p, a, b, d, ALONG);
+}
+
+fn aim_within(p: &mut Pieces, a: usize, b: usize, d: DVec3, along: f64) {
     for f in p.faces.iter_mut().filter(|f| (f.a, f.b) == (a, b) || (f.a, f.b) == (b, a)) {
         let n = if f.a == a { -d } else { d };
-        if f.frame.n.dot(n) <= ALONG {
+        if f.frame.n.dot(n) <= along {
             f.turn(n);
         }
     }
 }
 
 /// Turns the keys of parts that come off to the way they do, for a cut that was shaped further.
-pub fn aligned(p: &mut Pieces) {
+/// `way` is the one the person picked, which counts even where something catches.
+pub fn aligned(p: &mut Pieces, way: Option<DVec3>) {
+    if way.is_some() {
+        return off(p, way).iter().for_each(|w| aim_within(p, w.0, w.1, w.2.d, 1.0 - 1e-9));
+    }
     ways(p).iter().filter(|w| w.2.free()).for_each(|w| aim(p, w.0, w.1, w.2.d));
+}
+
+/// [`ways`], or how the parts on the positive side do along the one way the person picked.
+pub fn off(p: &Pieces, way: Option<DVec3>) -> Vec<(usize, usize, Way)> {
+    let Some(d) = way else { return ways(p) };
+    let mut pairs: Vec<(usize, usize)> = p.faces.iter().filter(|f| p.positive[f.a] != p.positive[f.b]).map(|f| if p.positive[f.a] { (f.a, f.b) } else { (f.b, f.a) }).collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs.into_iter().map(|(a, b)| (a, b, Pair::new(&p.parts[a], &p.parts[b], &between(p, a, b)).along(d))).collect()
+}
+
+/// A cut whose part has to go the way the person picked, whatever another way would need. What
+/// little is caught stays on the body. `p` and `rings` are the plain cut.
+pub fn one_way(s: &Surface, field: &[f64], p: Pieces, rings: Vec<Ring>, d: DVec3) -> Cut {
+    let free = |p: &Pieces| off(p, Some(d)).iter().all(|w| w.2.free());
+    let done = |mut pieces: Pieces, rings, stays| {
+        aligned(&mut pieces, Some(d));
+        Cut { pieces, rings, stuck: vec![], less: None, stays }
+    };
+    if free(&p) || seated(&p).is_some_and(|q| free(&q)) {
+        return done(p, rings, None);
+    }
+    let mut tried = vec![(p, rings)];
+    if let Ok((q, r)) = cut_toward(s, field, &[Toward { spot: None, d }]) {
+        if q.parts.len() == tried[0].0.parts.len() {
+            if free(&q) {
+                return done(q, r, None);
+            }
+            tried.insert(0, (q, r));
+        }
+    }
+    for (q, r) in &tried {
+        if q.parts.len() == 2 && q.positive[0] != q.positive[1] {
+            // Nothing is taken away for a part that catches even then.
+            if let Some((q, bits)) = let_go(q, usize::from(!q.positive[0]), d).filter(|(q, _)| free(seated(q).as_ref().unwrap_or(q))) {
+                return done(q, r.clone(), Some(seen(s, bits)));
+            }
+        }
+    }
+    let stuck = |p: &Pieces| off(p, Some(d)).iter().map(|w| w.2.stuck).sum::<f64>();
+    let (mut pieces, rings) = tried.into_iter().min_by(|a, b| stuck(&a.0).total_cmp(&stuck(&b.0))).unwrap();
+    aligned(&mut pieces, Some(d));
+    let stuck = off(&pieces, Some(d)).into_iter().filter(|w| !w.2.free()).collect();
+    Cut { pieces, rings, stuck, less: None, stays: None }
+}
+
+/// Which part of some paint can't get out along a direction, whatever the cut looks like: what
+/// stands in its way is on the outside of the body.
+pub struct Draft {
+    on: Vec<(u32, Spot)>,
+    edge: Edge,
+    body: TriMesh,
+    tree: Bvh,
+    long: f64,
+}
+
+impl Draft {
+    pub fn new(m: &TriMesh, on: &[bool]) -> Draft {
+        const HAIR: f64 = 1e-3;
+        let tris: Vec<usize> = (0..m.t.len()).filter(|&t| on[t]).collect();
+        let body = m.subset((0..m.t.len()).filter(|&t| !on[t]));
+        let spot = |t: usize| {
+            let n = m.normal(t);
+            (t as u32, Spot { p: m.centroid(t) - n * HAIR, n, area: 0.0 })
+        };
+        Draft { on: tris.par_iter().map(|&t| spot(t)).collect(), edge: Edge::new(m.subset(tris.iter().copied())), tree: Bvh::new(&body), body, long: m.bounds().size().length() }
+    }
+
+    /// The triangles that catch on something.
+    pub fn caught(&self, d: DVec3) -> Vec<usize> {
+        self.on.par_iter().filter(|(_, s)| behind(Some(&self.edge), &self.body, &self.tree, s, d, self.long)).map(|x| x.0 as usize).collect()
+    }
 }
 
 /// Cuts along the edge of a painted area so that the parts can be slid apart: with the plainest
@@ -545,16 +625,21 @@ pub fn eased(s: &Surface, field: &[f64], c: &Cut) -> Option<Cut> {
             if p.parts.len() != 2 || p.positive[0] == p.positive[1] {
                 return None;
             }
-            let (p, mut bits) = let_go(&p, usize::from(!p.positive[0]), d)?;
-            // Only what can be seen: lines on the outside, and no crumbs.
-            let long = |l: &[DVec3]| (0..l.len()).map(|i| l[i].distance(l[(i + 1) % l.len()])).sum::<f64>();
-            let most = bits.line.iter().map(|l| long(l)).fold(0.0, f64::max);
-            let near = tolerance(&s.m.bounds());
-            bits.line.retain(|l| long(l) > most * 0.04 && l.iter().filter(|q| s.tree.within(&s.m, **q, near)).count() * 2 > l.len());
+            let (p, bits) = let_go(&p, usize::from(!p.positive[0]), d)?;
+            let bits = seen(s, bits);
             Some((bits.bits.volume(), Cut { pieces: p, rings, stuck: vec![], less: None, stays: Some(bits) }))
         })
         .collect();
     tried.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
+}
+
+/// With only those lines that can be seen: on the outside, and no crumbs.
+fn seen(s: &Surface, mut bits: Stays) -> Stays {
+    let long = |l: &[DVec3]| (0..l.len()).map(|i| l[i].distance(l[(i + 1) % l.len()])).sum::<f64>();
+    let most = bits.line.iter().map(|l| long(l)).fold(0.0, f64::max);
+    let near = tolerance(&s.m.bounds());
+    bits.line.retain(|l| long(l) > most * 0.04 && l.iter().filter(|q| s.tree.within(&s.m, **q, near)).count() * 2 > l.len());
+    bits
 }
 
 /// Directions in which hardly anything on the outside of `b` is in the way of `a`, the best first.

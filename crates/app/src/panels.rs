@@ -708,6 +708,9 @@ impl App {
                     .on_hover_text("Shapes the cut so the part can be pulled straight off and pushed back on, with its keys pointing the same way. A part that would get stuck in one piece comes off in two")
                     .changed();
             });
+            if painted && self.prefs.slide {
+                self.way_settings(ui);
+            }
         }
         if again && painted {
             self.preview();
@@ -1092,7 +1095,7 @@ impl App {
                         let t = if t < 0.1 { "less than 0.1".into() } else { format!("{t:.1}") };
                         (format!("This leaves a layer {t} mm thick, too thin to print. Move the cut a little."), pal.bad)
                     } else if p.fit == Fit::Stuck {
-                        ("In one piece this gets stuck at the red marks. Leave those spots unpainted, or cut it in two.".into(), pal.bad)
+                        (if p.settings.way.is_some() { "That way it gets stuck where it is red. Turn the green arrow, or choose Best way.".into() } else { "In one piece this gets stuck at the red marks. Leave those spots unpainted, or cut it in two.".into() }, pal.bad)
                     } else if p.settings.kind == Kind::Moving && faces > 0 && p.sunk.is_none() {
                         let (t, good) = self.moving_words(p);
                         (t, if good { pal.good } else { pal.bad })
@@ -1180,6 +1183,7 @@ impl App {
             if offered && ui.add_sized(vec2(ui.available_width(), 34.0), b).clicked() {
                 if let Some(p) = &mut self.paint {
                     p.two = !two;
+                    p.way = None;
                 }
                 self.preview();
             }

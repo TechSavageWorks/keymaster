@@ -25,6 +25,7 @@ mod trial;
 mod tug;
 mod update;
 mod viewport;
+mod way;
 
 use eframe::egui;
 

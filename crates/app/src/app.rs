@@ -298,6 +298,7 @@ impl Prefs {
             recess: if self.sturdy && moving.is_none() { self.pocket_depth() } else { 0.0 },
             slide: self.slide,
             two: false,
+            way: None,
             magnet_width: self.magnet_width,
             magnet_height: self.magnet_height,
             swap,
@@ -320,6 +321,8 @@ pub struct Paint {
     pub pulls: Vec<Pull>,
     /// The part may come off in two, where it would get stuck in one.
     pub two: bool,
+    /// The way it comes off, where the person picked one.
+    pub way: Option<crate::way::Way>,
     /// Corners clicked with the outline tool.
     pub stops: Vec<u32>,
     pub line: Vec<u32>,
@@ -342,7 +345,7 @@ pub struct Paint {
 
 impl Paint {
     fn new(s: &Arc<Surface>) -> Paint {
-        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], shift: 0.0, pulls: vec![], two: false, stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, framed: None, looking: false, missed: Default::default(), marked: false, asked: false }
+        Paint { surf: s.clone(), mask: vec![false; s.m.t.len()], undo: vec![], shift: 0.0, pulls: vec![], two: false, way: None, stops: vec![], line: vec![], changes: 0, grown: 0, growing: false, framed: None, looking: false, missed: Default::default(), marked: false, asked: false }
     }
     /// Puts the seam back on the edge of the paint.
     pub fn unshift(&mut self) {
@@ -1072,12 +1075,18 @@ impl App {
         }
     }
 
+    /// The settings for the next cut.
+    fn settings(&self) -> Settings {
+        Settings { two: self.paint.as_ref().is_some_and(|p| p.two), way: self.way(), ..self.prefs.settings(self.swap) }
+    }
+
     /// Asks for a fresh preview of whatever is set up.
     pub fn preview(&mut self) {
+        self.renew_way();
         self.ticket += 1;
         self.peek = false;
         let wished = self.wished.take();
-        let settings = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
+        let settings = self.settings();
         let spec = match self.tool {
             t if t.planar() && !self.paint_shown() => self.plane.map(|(o, n)| {
                 let only = self.only.clone();
@@ -1110,7 +1119,7 @@ impl App {
 
     /// Key settings changed: the cut stays, only the keys are placed again.
     pub fn refresh_keys(&mut self) {
-        let k = Settings { two: self.paint.as_ref().is_some_and(|p| p.two), ..self.prefs.settings(self.swap) };
+        let k = self.settings();
         // The gap round a part that is let into the other belongs to the cut, and the wall says where
         // there is room for that.
         // Joints that move need a flat cut, and how far they get is worked out in the background.
@@ -1483,7 +1492,7 @@ impl App {
 
     /// Sends the whole mask to the graphics card.
     pub fn repaint_mask(&mut self) {
-        let asked = self.asked_tris();
+        let (asked, mine) = (self.asked_tris(), self.way().is_some());
         let Some(p) = &self.paint else { return };
         let key = Arc::as_ptr(&p.surf) as usize;
         let g = self.gpu.entry(key).or_insert_with(|| self.render.upload(&p.surf.m, Some(&p.surf.nb)));
@@ -1491,11 +1500,15 @@ impl App {
         let over: &[usize] = if !asked.is_empty() { &asked } else if self.folds.tris.last().is_some_and(|t| *t < p.mask.len()) { &self.folds.tris } else { &[] };
         // Colored as far as the cut really goes, once that is known.
         let (edge, left): (&[_], &[usize]) = match &self.ready {
-            Some(Ok(r)) if self.answered == self.ticket && Arc::ptr_eq(&r.plan.surf, &p.surf) && matches!(self.drag, crate::viewport::Drag::None) => (&r.plan.edge, &r.plan.left),
+            Some(Ok(r)) if self.answered == self.ticket && Arc::ptr_eq(&r.plan.surf, &p.surf) && matches!(self.drag, crate::viewport::Drag::None | crate::viewport::Drag::Way { .. }) => (&r.plan.edge, &r.plan.left),
             _ => (&[], &[]),
         };
-        // Red is for what needs a look: missed spots, or else paint that isn't cut off.
-        self.render.paint_all(g, &p.mask, edge, if p.marked { &p.missed.0 } else { left }, over);
+        let red: Vec<usize>;
+        // Red is for what needs a look: missed spots, or else paint that isn't cut off or gets caught.
+        self.render.paint_all(g, &p.mask, edge, if p.marked { &p.missed.0 } else if let Some(w) = p.way.as_ref().filter(|_| mine) {
+            red = w.caught.iter().chain(left).copied().collect();
+            &red
+        } else { left }, over);
     }
 
     /// One touch of the brush. `eye` and `dir` are a ray in the part's own space.
@@ -2027,6 +2040,7 @@ impl eframe::App for App {
         self.dark = ui.visuals().dark_mode;
         self.poll();
         self.follow_tug();
+        self.follow_way();
         self.follow_edge();
         self.resync_joint();
         self.find_joints();

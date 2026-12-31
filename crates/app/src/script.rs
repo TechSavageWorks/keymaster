@@ -134,6 +134,12 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         "painted" => {
             let t = a.paint.as_ref().map_or("nothing painted".into(), |p| format!("{} painted, {} spots missed", p.mask.iter().filter(|m| **m).count(), p.missed.1));
             s.note(&format!("  {t}"));
+            if let Some(w) = a.paint.as_ref().and_then(|p| p.way.as_ref()) {
+                s.note(&format!("  {} caught going {:.2}", w.caught.len(), w.d));
+            }
+            if let Some(Ok(r)) = &a.ready {
+                s.note(&format!("  {:?}, {} parts, layer {:?}, {} left, {:.1} mm3 stays, {} off the paint", r.plan.fit, r.plan.pieces.parts.len(), r.plan.layer, r.plan.left.len(), r.plan.stays.as_ref().map_or(0.0, |m| m.volume()), r.plan.edge.len()));
+            }
         }
         "some-paint" => {
             let any = a.paint.as_ref().is_some_and(|p| p.any());
@@ -199,6 +205,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             }
             a.preview();
         }
+        "way" => a.set_way((w.len() > 3).then(|| v(1))),
         "slide" => {
             a.prefs.slide = n(1) > 0.0;
             a.preview();
@@ -319,6 +326,20 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             let m = eframe::egui::Modifiers { shift: rest.contains("shift"), ctrl: rest.contains("ctrl"), command: rest.contains("ctrl"), alt: rest.contains("alt"), ..Default::default() };
             a.feed.0.push(eframe::egui::Event::ModifiersChanged(m));
             a.feed.1 = m;
+        }
+        // Turns the wheel where the pointer is, in points.
+        "wheel" => {
+            use eframe::egui::*;
+            a.feed.0.push(Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, n(1) as f32), phase: TouchPhase::Move, modifiers: a.feed.1, source: MouseWheelSource::Unknown });
+        }
+        // Moves the pointer to the head of the arrow for the way off.
+        "on-way" => {
+            if let Some(p) = a.way_spot() {
+                a.feed.0.push(eframe::egui::Event::PointerMoved(p));
+                s.mouse = p;
+            } else {
+                s.note("  Err(no arrow)");
+            }
         }
         "key" => {
             if let Some(key) = eframe::egui::Key::from_name(&rest) {
