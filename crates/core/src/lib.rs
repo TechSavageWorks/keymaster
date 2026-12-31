@@ -33,6 +33,7 @@ pub mod shape;
 pub mod shells;
 pub mod slide;
 pub mod solid;
+pub mod stamp;
 pub mod thin;
 pub mod trial;
 

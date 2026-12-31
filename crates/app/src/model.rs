@@ -202,6 +202,8 @@ pub enum Spec {
     },
     /// Along a line that is known already, where this is zero.
     Line(Arc<Vec<f64>>),
+    /// A shape pressed into the surface.
+    Stamp(keymaster_core::stamp::Stamp),
 }
 
 const PATCH: &str = "Only a flat patch is painted. Paint the sides too, or take the whole part.";
@@ -346,6 +348,9 @@ pub fn plan(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String>
     if let (Kind::Moving, Spec::Painted { mask, smooth, shift, .. }) = (k.kind, spec) {
         // Parts only turn and bend against each other where the cut is flat.
         return planned(s, &Spec::Painted { mask: mask.clone(), smooth: *smooth, flat: true, shift: shift.clone() }, k);
+    }
+    if let Spec::Stamp(by) = spec {
+        return crate::shape::plan(s, by, k);
     }
     if let Spec::Joint { o, n, only, mask, smooth } = spec {
         return at_joint(s, Spec::Plane { o: *o, n: *n, only: only.clone() }, (mask, *smooth), k);
@@ -634,6 +639,8 @@ pub fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: b
         }
         Spec::Plane { o, n, only } | Spec::Joint { o, n, only, .. } => run(cut::plane_field(&s.m, *o, *n), Some((*o, *n, only.clone())), true),
         Spec::Line(f) => along(f.to_vec()),
+        // Has a plan of its own.
+        Spec::Stamp(_) => Err(cut::CutError::NoWay),
         Spec::Painted { mask, smooth, flat, shift } => {
             let f = s.seam_moved(mask, *smooth, shift);
             let rings = cut::rings(&s.m, &s.nb, &f);

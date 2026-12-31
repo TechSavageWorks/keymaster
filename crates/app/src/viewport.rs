@@ -29,6 +29,8 @@ pub enum Drag {
     Frame { from: Pos2, erase: bool },
     /// Shaping the cut face of one of the two parts laid open.
     Shape { side: usize },
+    /// The shape that is pressed into the surface.
+    Stamp,
     /// A key of theirs, and the side it was taken on: moving, turning, or making it wider.
     JointKey(usize, usize),
     JointTurn(usize, usize),
@@ -494,6 +496,7 @@ impl App {
                 }
             }
         }
+        self.shape_marks(paint, rect, pal);
         self.explain(paint, rect, pal);
         self.explain_joint(paint, rect, pal);
         self.flat_legend(paint, rect, pal);
@@ -740,6 +743,10 @@ impl App {
         if mods.command && self.parts.len() > 1 && !self.adds(id, mods) {
             return Some(if self.is_chosen(id) { "Leave this part out" } else { "Choose this part too" });
         }
+        if self.tool == Tool::Shape {
+            let on = self.own_ray(rect, at).is_some_and(|(o, d)| self.on_shape(o, d));
+            return Some(if on { "Drag to move it" } else { "Click to put the shape here" });
+        }
         if self.tool != Tool::Part || !self.prefs.whole || self.selected != Some(id) || self.natural.hover.is_none() {
             return None;
         }
@@ -952,6 +959,13 @@ impl App {
                     self.move_tug(rect, pos);
                 }
             }
+            Drag::Stamp => {
+                if delta != Vec2::ZERO {
+                    if let Some((o, d)) = self.own_ray(rect, pos) {
+                        self.put_shape(o, d);
+                    }
+                }
+            }
             Drag::Slice(_) | Drag::Shape { .. } | Drag::JointKey(..) | Drag::JointTurn(..) | Drag::JointWide(..) | Drag::JointPoint(..) | Drag::JointEdge(_) => {}
             Drag::Frame { from, .. } => match self.prefs.brush {
                 BrushKind::Box => {
@@ -972,7 +986,7 @@ impl App {
                     self.look_over(!erase);
                     self.preview();
                 }
-                Drag::Slide { .. } | Drag::Tilt { .. } => self.preview(),
+                Drag::Slide { .. } | Drag::Tilt { .. } | Drag::Stamp => self.preview(),
                 // How far a joint bends at its new spot is worked out in the background.
                 Drag::Key(_) if self.prefs.moving().is_some() => self.wish(0.0),
                 Drag::Frame { erase, .. } => {
@@ -1008,10 +1022,11 @@ impl App {
         }
         let c = match self.drag {
             Drag::Orbit | Drag::Pan => Some(CursorIcon::Grabbing),
-            Drag::Slide { .. } | Drag::Tilt { .. } | Drag::Key(_) | Drag::Seam => Some(CursorIcon::Grabbing),
+            Drag::Slide { .. } | Drag::Tilt { .. } | Drag::Key(_) | Drag::Seam | Drag::Stamp => Some(CursorIcon::Grabbing),
+            Drag::None if self.own_ray(rect, pos).is_some_and(|(o, d)| self.on_shape(o, d)) => Some(CursorIcon::Grab),
             Drag::None if self.line_under(rect, pos).is_some() => Some(CursorIcon::Grab),
             _ if self.tugging => None,
-            _ if self.tool == Tool::Slice || self.placing_key || self.tool == Tool::Outline || self.tool == Tool::Part || (self.brushing() && self.prefs.brush.frame()) => Some(CursorIcon::Crosshair),
+            _ if self.tool == Tool::Slice || self.placing_key || self.tool == Tool::Outline || self.tool == Tool::Part || self.tool == Tool::Shape || (self.brushing() && self.prefs.brush.frame()) => Some(CursorIcon::Crosshair),
             _ => None,
         };
         if let Some(c) = c.filter(|_| resp.hovered()) {
@@ -1049,6 +1064,9 @@ impl App {
                     }
                 }
             }
+        }
+        if self.own_ray(rect, p).is_some_and(|(o, d)| self.on_shape(o, d)) {
+            return Drag::Stamp;
         }
         if self.tool == Tool::Slice {
             return Drag::Slice(p);
@@ -1108,6 +1126,11 @@ impl App {
             Tool::Part if self.adds(id, mods) => self.take_part_too(o, d),
             Tool::Part => self.take_part(o, d),
             Tool::Outline if same => self.outline_click(o, d, false),
+            Tool::Shape => {
+                if self.put_shape(o, d) {
+                    self.preview();
+                }
+            }
             Tool::Paint | Tool::Color if same && self.prefs.brush.frame() => self.say("Hold the mouse button and drag to draw round what you want.", false),
             _ => {}
         }
@@ -1231,6 +1254,15 @@ pub fn tag(paint: &Painter, at: Pos2, text: &str, col: Color32, pal: &theme::Pal
     paint.rect(r, 7.0, pal.panel, Stroke::new(1.0, col), StrokeKind::Inside);
     paint.circle_filled(pos2(r.min.x + 12.0, r.center().y), 4.0, col);
     paint.galley(r.min + vec2(22.0, 5.0), own, pal.text);
+}
+
+/// A line in space, drawn over everything.
+pub fn ring_line(cam: &crate::camera::Camera, paint: &Painter, rect: Rect, l: &[DVec3], s: Stroke) {
+    for w in l.windows(2) {
+        if let (Some(a), Some(b)) = (cam.project(rect, w[0]), cam.project(rect, w[1])) {
+            paint.line_segment([a, b], s);
+        }
+    }
 }
 
 pub fn ring(axis: DVec3, c: DVec3, r: f64) -> Vec<DVec3> {

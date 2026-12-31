@@ -89,6 +89,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             "joint" => Tool::Joint,
             "color" => Tool::Color,
             "flatten" => Tool::Flatten,
+            "shape" => Tool::Shape,
             _ => Tool::Plane,
         }),
         // Rays: from a point, along a direction, in model space.
@@ -471,6 +472,25 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             }
             a.key_pair();
         }
+        // The shape: round, square or six, its width, height and depth, and `hole` for no part.
+        "stamp" => {
+            use keymaster_core::stamp::Figure;
+            let z = &mut a.shaping;
+            z.figure = match w[1] {
+                "round" => Figure::Round,
+                "square" => Figure::Square,
+                _ => Figure::Six,
+            };
+            (z.wide, z.high, z.deep) = (n(2), n(3), n(4));
+            z.keep = w.get(5) != Some(&"hole");
+            a.preview();
+        }
+        // Cuts the first chosen part with the other. `hole` keeps nothing of what is inside.
+        "cut-pair" => {
+            a.shaping.keep = w.get(1) != Some(&"hole");
+            a.cut_pair();
+        }
+        "cutting-pair" => a.cut_pair = n(1) > 0.0,
         // Resizes all parts, or with `one` just the chosen one, to so many percent.
         "scale" => {
             (a.scale, a.scale_one) = (n(1), w.get(2) == Some(&"one"));

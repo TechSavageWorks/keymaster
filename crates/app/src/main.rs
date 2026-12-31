@@ -16,6 +16,7 @@ mod render;
 mod resize;
 mod review;
 mod script;
+mod shape;
 mod several;
 mod theme;
 mod thinview;
