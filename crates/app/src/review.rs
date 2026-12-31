@@ -1,7 +1,7 @@
 //! Cuts models every way the tools can, without a window, and measures what comes out:
 //! `Keymaster --review <folder> model.stl ...`. One line per cut goes to `<folder>/review.tsv`,
 //! and a picture of both sides of each cut to `<folder>/<model>/`. CASES picks the kinds of cut
-//! (plane, part, area, blob, slice, printer), MOST how many of each, PICTURES=0 leaves pictures out.
+//! (plane, part, area, blob, slice, printer, and turns when asked for), MOST how many of each, PICTURES=0 leaves pictures out.
 //! EDIT=1 also changes every joint by hand afterwards, twice, and measures the parts again.
 //! EDIT=edge only moves the outer edges. RESIZE=0.6 also resizes all parts together and says what
 //! became of them. SHAPE=cut or star sets the shape of the keys.
@@ -537,15 +537,7 @@ fn cases(s: &Arc<Surface>, kinds: &[&str], most: usize) -> Vec<Case> {
         // Spread over the sizes, small to large.
         let take: Vec<usize> = (0..all.len().min(most)).map(|i| i * all.len() / all.len().min(most)).collect();
         for i in take {
-            let spec = match all[i].neck {
-                Some(j) => {
-                    let k = &natural.all()[j];
-                    let mut mask = vec![false; s.m.t.len()];
-                    tris[j].iter().for_each(|&t| mask[t as usize] = true);
-                    Spec::Joint { o: k.at(), n: k.n, only: k.spots.clone(), mask: Arc::new(mask), smooth: 14 }
-                }
-                None => Spec::Painted { mask: Arc::new(picks.triangles(s, i)), smooth: 14, flat: false, shift: Shift::default() },
-            };
+            let spec = spec_of(s, &natural, &tris, &picks, i, 14);
             out.push(Case { tool: "part", what: format!("{i} {}", if all[i].neck.is_some() { "joint" } else { "area" }), spec });
         }
     }
@@ -585,6 +577,88 @@ fn cases(s: &Arc<Surface>, kinds: &[&str], most: usize) -> Vec<Case> {
     out
 }
 
+/// Clicks with the Part tool, each on what the last cut left, finished with keys and all. CLICKS
+/// says where, as rays `x,y,z,dx,dy,dz` with spaces between. Without it, spots all over the model
+/// are clicked in turn that take off a part of some size.
+fn in_turn(from: &Part, name: &str, dir: &Path, smooth: usize, most: usize, pictures: bool, say: &mut impl FnMut(String)) {
+    let rays: Vec<(DVec3, DVec3)> = std::env::var("CLICKS").map_or(vec![], |l| {
+        let n = |r: &str| r.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<f64>>();
+        l.split_whitespace().map(n).filter(|r| r.len() == 6).map(|r| (DVec3::from_slice(&r), DVec3::from_slice(&r[3..]))).collect()
+    });
+    let (mut k, set) = settings(8);
+    asked(&mut k);
+    let all = from.surf.whole();
+    let mut body = from.clone();
+    let mut tried: Vec<DVec3> = Vec::new();
+    for i in 0..if rays.is_empty() { most } else { rays.len() } {
+        let s = body.surf.clone();
+        let natural = Arc::new(Natural::of_piece(&s, &body.places));
+        let tris = natural.triangles(&s);
+        let picks = Picks::new(&s, natural.clone(), &tris);
+        body.places = natural.places();
+        let spot = match rays.get(i) {
+            Some((o, d)) => s.pick(*o, *d).map(|h| (h.p, h.tri)),
+            // The largest part a click takes that isn't half the model, at a spot not tried yet.
+            None => {
+                let share = |p: DVec3, t: usize| picks.at(&s, p, s.m.normal(t), t).map(|(l, f)| picks.all()[l[f]].share * s.m.volume() / all);
+                let l: Vec<(DVec3, usize)> = (0..s.m.t.len()).step_by((s.m.t.len() / 1500).max(1)).map(|t| (s.m.centroid(t), t)).collect();
+                let far = |p: DVec3| tried.iter().all(|q| q.distance(p) > 2.0);
+                l.into_iter().filter(|x| far(x.0)).filter_map(|x| share(x.0, x.1).filter(|a| *a < 0.3).map(|a| (a, x))).max_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
+            }
+        };
+        let Some((p, t)) = spot else { break };
+        tried.push(p);
+        let Some((l, first)) = picks.at(&s, p, s.m.normal(t), t) else { continue };
+        let pick = &picks.all()[l[first]];
+        let spec = spec_of(&s, &natural, &tris, &picks, l[first], smooth);
+        let what = format!("{i} smooth {smooth} {} at {:.0}", if pick.neck.is_some() { "joint" } else { "area" }, p);
+        let t = Instant::now();
+        let done = model::guarded(|| {
+            let mut plan = model::plan(&s, &spec, &k)?;
+            plan.lay_out(DVec3::ZERO, &Beside::default());
+            let (parts, warnings) = model::finish(&body, &plan, &Beside::default());
+            let secs = t.elapsed().as_secs_f64();
+            let mut seen = measure(&s, &plan, &parts, warnings);
+            seen.secs = secs;
+            save(&parts, &format!("turn-{smooth}-{i}-"));
+            if pictures {
+                picture(&s, &plan, &parts, &dir.join(format!("turn-{smooth}-{i}.png")));
+            }
+            Ok::<_, String>((seen, parts))
+        });
+        match done.unwrap_or_else(|e| Err(format!("PANIC {e}"))) {
+            Ok((seen, parts)) => {
+                say(line(name, "turn", &what, &set, &Ok(seen)));
+                if let Some(b) = parts.into_iter().filter(|p| !p.pin).max_by(|a, b| a.mesh().volume().total_cmp(&b.mesh().volume())) {
+                    body = b;
+                }
+            }
+            Err(e) => say(line(name, "turn", &what, &set, &Err(e))),
+        }
+    }
+}
+
+/// Writes the parts to the folder SAVE.
+fn save(parts: &[Part], name: &str) {
+    if let Ok(to) = std::env::var("SAVE") {
+        for (i, p) in parts.iter().enumerate() {
+            let _ = std::fs::write(format!("{to}/{name}{i}.stl"), keymaster_core::io::stl_bytes(p.mesh()));
+        }
+    }
+}
+
+fn spec_of(s: &Surface, natural: &Natural, tris: &[Vec<u32>], picks: &Picks, i: usize, smooth: usize) -> Spec {
+    match picks.all()[i].neck {
+        Some(j) => {
+            let k = &natural.all()[j];
+            let mut mask = vec![false; s.m.t.len()];
+            tris[j].iter().for_each(|&t| mask[t as usize] = true);
+            Spec::Joint { o: k.at(), n: k.n, only: k.spots.clone(), mask: Arc::new(mask), smooth }
+        }
+        None => Spec::Painted { mask: Arc::new(picks.triangles(s, i)), smooth, flat: false, shift: Shift::default() },
+    }
+}
+
 /// The same cut with its seam dragged at two places, once to each side.
 fn pulled(s: &Arc<Surface>, c: &mut Case) {
     let Spec::Painted { mask, smooth, flat, shift } = &mut c.spec else { return };
@@ -614,6 +688,23 @@ pub(crate) fn settings(i: usize) -> (Settings, String) {
     let k = Settings { kind, shape, gap: m.gap, wall: m.wall, smallest: m.smallest, thinnest: m.thinnest, recess: if i % 5 == 4 { 0.0 } else { m.recess }, ..Default::default() };
     let name = format!("{} {:?} {:?}{}", if resin { "resin" } else { "filament" }, kind, shape, if k.recess == 0.0 { " no-recess" } else { "" });
     (k, name)
+}
+
+/// Settings changed from outside, to see what each step does to a cut.
+fn asked(k: &mut Settings) {
+    if std::env::var("RECESS").as_deref() == Ok("0") { k.recess = 0.0 }
+    match std::env::var("SHAPE").as_deref() {
+        Ok("cut") => k.shape = Shape::Cut,
+        Ok("star") => k.shape = crate::own::star(),
+        _ => {}
+    }
+    if std::env::var("KEYS").as_deref() == Ok("0") { k.kind = Kind::None }
+    if let Ok(style) = std::env::var("MOVING") {
+        use keymaster_core::hinge::Style;
+        (k.kind, k.recess) = (Kind::Moving, 0.0);
+        (k.moving.style, k.moving.bend) = match style.as_str() { "hinge" => (Style::Hinge, 60.0), "turn" => (Style::Turn, 0.0), _ => (Style::Ball, 25.0) };
+    }
+    if std::env::var("SLIDE").as_deref() == Ok("0") { k.slide = false }
 }
 
 fn line(model: &str, tool: &str, what: &str, set: &str, r: &Result<Seen, String>) -> String {
@@ -720,19 +811,7 @@ pub fn run(args: &[String]) {
                     continue;
                 }
                 let (mut k, set) = settings(count);
-                if std::env::var("RECESS").as_deref() == Ok("0") { k.recess = 0.0 }
-                match std::env::var("SHAPE").as_deref() {
-                    Ok("cut") => k.shape = Shape::Cut,
-                    Ok("star") => k.shape = crate::own::star(),
-                    _ => {}
-                }
-                if std::env::var("KEYS").as_deref() == Ok("0") { k.kind = Kind::None }
-                if let Ok(style) = std::env::var("MOVING") {
-                    use keymaster_core::hinge::Style;
-                    (k.kind, k.recess) = (Kind::Moving, 0.0);
-                    (k.moving.style, k.moving.bend) = match style.as_str() { "hinge" => (Style::Hinge, 60.0), "turn" => (Style::Turn, 0.0), _ => (Style::Ball, 25.0) };
-                }
-                if std::env::var("SLIDE").as_deref() == Ok("0") { k.slide = false }
+                asked(&mut k);
                 let t = Instant::now();
                 let done = model::guarded(|| {
                     let mut plan = model::plan(s, &c.spec, &k)?;
@@ -744,11 +823,7 @@ pub fn run(args: &[String]) {
                     if plan.stray { seen.warnings.push("stray".into()) }
                     if let Some(p) = plan.peel { seen.warnings.push(format!("peel {p:.2}")) }
                     if let Some(p) = plan.layer { seen.warnings.push(format!("layer {p:.2}")) }
-                    if let Ok(to) = std::env::var("SAVE") {
-                        for (i, p) in parts.iter().enumerate() {
-                            let _ = std::fs::write(format!("{to}/part{i}.stl"), keymaster_core::io::stl_bytes(p.mesh()));
-                        }
-                    }
+                    save(&parts, "part");
                     if pictures {
                         picture(s, &plan, &parts, &dir.join(format!("{}-{}.png", c.tool, c.what.replace(' ', "_"))));
                     }
@@ -784,6 +859,12 @@ pub fn run(args: &[String]) {
                 }
             }
             let has = |k: &str| kinds.is_empty() || kinds.contains(&k);
+            // Limbs off one after another, the way a person takes a figure apart.
+            if kinds.contains(&"turns") {
+                for smooth in [14, 1] {
+                    in_turn(&part, &name, &dir, smooth, most, pictures, &mut say);
+                }
+            }
             // Slices and printer blocks: many flat cuts in turn.
             let b = part.bounds;
             let mut grids: Vec<(&str, Vec<(DVec3, DVec3)>)> = Vec::new();
