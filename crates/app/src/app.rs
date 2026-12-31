@@ -129,6 +129,8 @@ pub struct Prefs {
     pub flat: bool,
     /// Lets a part into the other one, in a pocket of its own shape.
     pub sturdy: bool,
+    /// How far two parts made apart go into each other, mm.
+    pub meet: f64,
     /// How deep, mm. What suits the way of printing when 0.
     #[serde(default)]
     pub pocket: f64,
@@ -195,6 +197,7 @@ impl Default for Prefs {
             follow: 6.0,
             flat: false,
             sturdy: true,
+            meet: 0.5,
             pocket: 0.0,
             slide: true,
             snap: true,
@@ -479,6 +482,8 @@ pub struct App {
     pub scale: f64,
     /// Resize only the chosen part, not all of them.
     pub scale_one: bool,
+    /// Set one of two parts down on the other before they get keys.
+    pub on_top: bool,
     /// Stands in for the mouse in scripts.
     pub pointer: Option<Pos2>,
     /// A click there, and whether Shift is held.
@@ -576,6 +581,7 @@ impl App {
             hover: None,
             scale: 100.0,
             scale_one: false,
+            on_top: false,
             pointer: None,
             press: None,
             feed: Default::default(),
@@ -708,6 +714,23 @@ impl App {
                     if let Some(a) = again {
                         self.set_up(a);
                     }
+                    self.saved = false;
+                }
+                Done::Met { ids, parts, said, warn } => {
+                    self.remember();
+                    let first = parts[0].id;
+                    let mut pins = Vec::new();
+                    for p in parts {
+                        match self.parts.iter().position(|q| ids.contains(&p.id) && q.id == p.id) {
+                            Some(i) => self.parts[i] = p,
+                            None => pins.push(p),
+                        }
+                    }
+                    self.parts.extend(pins);
+                    self.spread = self.spread.max(USUAL);
+                    self.select(Some(first));
+                    self.say(said, false);
+                    warn.into_iter().for_each(|w| self.say(w, true));
                     self.saved = false;
                 }
                 Done::Resized { parts, said, warn } => {

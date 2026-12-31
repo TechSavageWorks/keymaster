@@ -967,6 +967,8 @@ pub enum Done {
     Saved(Result<PathBuf, String>),
     /// All parts in another size, in their order, with what to say about it.
     Resized { parts: Vec<Part>, said: String, warn: Option<String> },
+    /// Two parts made apart, with keys between them now.
+    Met { ids: [u64; 2], parts: Vec<Part>, said: String, warn: Vec<String> },
     /// A fit test, which says nothing about whether the parts are saved.
     Tried(Result<PathBuf, String>),
     Failed(String),

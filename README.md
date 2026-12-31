@@ -68,6 +68,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **For resin or filament:** one press sets the gap, the walls and the smallest key that prints well. For filament, set your nozzle size too.
 - **A fit test for your printer:** press **Find my gap** and print one small strip with six holes and a key. Try the key, click the hole that fits best, and every key from then on uses that gap. Resin and filament each keep their own.
 - **Resize it later:** change the size of all parts together after cutting, and the keys are made again with the gap your printer needs. Magnets keep their real size.
+- **Keys between separate models:** open a figure and its base, choose both and press **Key them together**. One is set on the other, gets a face that fits it, bumps included, and keys go in between.
 - **Three kinds:** pegs that are part of one side, loose dowels for both sides, or round pockets for magnets.
 - **Joints that move:** choose **Moving** and an arm, leg or head can be posed after printing. **Ball** bends every way, **Hinge** bends one way or both on a loose pin, **Turns only** keeps the look of the cut. Set how far it bends: two violet lines show what is cut away for that, and the line above **Cut** says how far it really gets before the parts meet.
 - **Six shapes:** square, round, hexagon, D-shape, slot and cross. All but round also stop parts from turning.
@@ -185,6 +186,13 @@ For filament printers that change colors.
 </details>
 
 <details>
+<summary>Keys between a figure and its base</summary>
+
+<img src="docs/images/key-pair.png" alt="The sample dragon above a round, wavy base: pegs under the rock, and holes in the base that follow its shape">
+
+</details>
+
+<details>
 <summary>Finding the gap for your printer</summary>
 
 <img src="docs/images/fit-test.png" alt="The fit test window: three short steps, and six keys in holes with one to six dots, from 0.05 to 0.30 mm, with 0.15 mm chosen">
@@ -242,6 +250,7 @@ For filament printers that change colors.
 - **Check that it will print:** choose **For resin** or **For filament**, set **Nozzle** for filament, and press **Thin spots**. Red walls may not print. **Show me** takes you to each of them, and pointing at red measures the wall right there. Scaling the part up is the quickest fix.
 - **Resize or turn a part:** use **Scale** and **Turn 90°** under **Selected part**.
 - **Combine parts:** hold Ctrl and click the other parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
+- **Key two models together:** open both files, such as a figure and a base. Click one, hold Ctrl and click the other, then press **Key them together**. Parts that already touch or overlap a little stay where they are. When they are apart, or both files start at the same spot, the taller one is set on the flatter one; **Set one on top of the other first** always does that. **Goes in** sets how far they go into each other: more gives a larger face to glue on bumpy ground.
 - **Drag a seam:** after clicking a part, point at the yellow line and drag it to where the cut should run. With **Paint** and **Outline**, press **Drag the seam** first. A dashed ring shows how much of the line follows; change that with **Follows**. Drag as many spots as you like: each one is a step to undo, and **Undo all dragging** takes them all back.
 - **Move a whole seam:** drag **Move seam**. To the right the part grows, to the left it shrinks.
 - **Use a key like the cut:** choose **Like the cut** under **Shape**. Where the cut is a ring or very narrow, ordinary keys or small rails go in instead.
