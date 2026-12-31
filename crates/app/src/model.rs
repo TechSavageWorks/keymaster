@@ -978,6 +978,8 @@ pub enum Done {
     Met { ids: [u64; 2], parts: Vec<Part>, said: String, warn: Vec<String> },
     /// A fit test, which says nothing about whether the parts are saved.
     Tried(Result<PathBuf, String>),
+    /// A key shape from a file.
+    OwnShape(Result<crate::own::Brought, String>),
     Failed(String),
     Update(Box<crate::update::State>),
     /// The natural parts of a surface, or nothing where the search failed.

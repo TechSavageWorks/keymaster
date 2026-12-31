@@ -90,6 +90,9 @@ pub struct Prefs {
     pub nozzle: f64,
     pub kind: u8,
     pub shape: u8,
+    /// The outline of a key shape the person brought, and what it is called.
+    pub own: Vec<[f64; 2]>,
+    pub own_name: String,
     pub count: usize,
     pub auto_size: bool,
     pub largest: f64,
@@ -168,6 +171,8 @@ impl Default for Prefs {
             nozzle: 0.4,
             kind: 0,
             shape: 0,
+            own: vec![],
+            own_name: String::new(),
             count: 0,
             auto_size: true,
             largest: k.largest,
@@ -276,7 +281,7 @@ impl Prefs {
         let moving = self.moving();
         Settings {
             kind: KINDS[self.kind as usize % KINDS.len()].0,
-            shape: SHAPES[self.shape as usize % SHAPES.len()].0,
+            shape: self.key_shape(),
             count: (self.count > 0).then_some(self.count),
             size: (!self.auto_size).then_some(self.size),
             largest: self.largest,
@@ -770,6 +775,7 @@ impl App {
                 }
                 Done::Tried(Ok(p)) => self.say(format!("Fit test saved to {}", p.display()), false),
                 Done::Tried(Err(e)) => self.say(e, true),
+                Done::OwnShape(r) => self.own_shape_read(r),
                 Done::Failed(e) => self.say(e, true),
                 Done::Update(s) => self.update = *s,
                 Done::Parts(s, f) => self.parts_found(s, f),

@@ -2262,9 +2262,12 @@ impl App {
             again |= row(ui, "Thickness", "", |ui| number(ui, &mut s.magnet_height, 0.5..=20.0, 0.1, "mm").changed());
         } else if s.kind != Kind::None {
             row(ui, "Shape", "Every shape but Round also stops parts turning", |ui| {
-                ComboBox::from_id_salt("joint-shape").width(118.0).selected_text(SHAPES.iter().find(|x| x.0 == s.shape).map_or("", |x| x.1)).show_ui(ui, |ui| {
+                ComboBox::from_id_salt("joint-shape").width(118.0).selected_text(crate::own::title(s.shape)).show_ui(ui, |ui| {
                     for (v, l) in SHAPES {
                         ui.selectable_value(&mut s.shape, v, l);
+                    }
+                    if let Some(own) = self.prefs.own_shape() {
+                        ui.selectable_value(&mut s.shape, own, "Your own");
                     }
                 });
             });

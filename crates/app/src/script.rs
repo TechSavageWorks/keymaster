@@ -233,6 +233,7 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
             a.prefs.shape = n(1) as u8;
             a.refresh_keys();
         }
+        "own" => a.load_own_shape(rest.into()),
         "largest" => {
             a.prefs.largest = n(1);
             a.refresh_keys();

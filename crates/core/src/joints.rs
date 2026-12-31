@@ -6,6 +6,7 @@ use crate::cut::{CutFace, Pieces};
 use crate::hinge::{self, Mover, Moving};
 use crate::mesh::TriMesh;
 use crate::grips::{self, Band, Line};
+use crate::own::Own;
 use crate::plug;
 use crate::rails;
 use crate::shells::tolerance;
@@ -36,6 +37,8 @@ pub enum Shape {
     Cross,
     /// The outline of the cut itself, a little smaller: see `plug`.
     Cut,
+    /// One the person brought, see `own`.
+    Own(Own),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -194,6 +197,7 @@ pub fn outline(shape: Shape, width: f64, grow: f64) -> Vec<DVec2> {
                 })
                 .collect()
         }
+        Shape::Own(l) => plug::offset(&l.line().iter().map(|p| *p * width).collect::<Vec<_>>(), grow),
         Shape::Hex => (0..6)
             .map(|i| DVec2::from_angle(PI / 3.0 * i as f64) * (r / (PI / 6.0).cos()))
             .collect(),
