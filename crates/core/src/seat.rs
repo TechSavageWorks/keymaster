@@ -109,6 +109,12 @@ fn give(a: &TriMesh, b: &TriMesh, tb: &Bvh, old: &[&TriMesh]) -> Option<(TriMesh
     if !mesh.health().closed() || mesh.volume() <= 0.0 {
         return None;
     }
+    let l = skins(&mesh, b, tb, old);
+    Some((mesh, l))
+}
+
+/// Where a solid follows the surface of another it was cut with, without what is part of `old`.
+pub(crate) fn skins(mesh: &TriMesh, b: &TriMesh, tb: &Bvh, old: &[&TriMesh]) -> Vec<TriMesh> {
     let eps = tolerance(&mesh.bounds()) * 0.05;
     let old: Vec<(&TriMesh, Bvh)> = old.iter().map(|m| (*m, Bvh::new(m))).collect();
     let on: Vec<usize> = (0..mesh.t.len())
@@ -122,7 +128,7 @@ fn give(a: &TriMesh, b: &TriMesh, tb: &Bvh, old: &[&TriMesh]) -> Option<(TriMesh
     let skin = mesh.subset(on);
     let spots = spots(&skin);
     let most = spots.iter().map(area).fold(0.0, f64::max);
-    Some((mesh, spots.into_iter().filter(|s| area(s) > most * SLIVER).collect()))
+    spots.into_iter().filter(|s| area(s) > most * SLIVER).collect()
 }
 
 /// Cuts the faces of a part that gave way down to what is left of them, or a key would stand on
@@ -171,7 +177,7 @@ fn trim(p: &mut Pieces, gave: usize, was: &TriMesh) {
 }
 
 /// The areas of a surface that don't touch each other.
-fn spots(m: &TriMesh) -> Vec<TriMesh> {
+pub(crate) fn spots(m: &TriMesh) -> Vec<TriMesh> {
     let (label, n) = m.shells(&m.neighbors());
     let mut tris = vec![Vec::new(); n];
     label.iter().enumerate().for_each(|(t, l)| tris[*l as usize].push(t));
@@ -179,7 +185,7 @@ fn spots(m: &TriMesh) -> Vec<TriMesh> {
 }
 
 /// The rims of a surface as seen in a frame, the outer one first.
-fn outline(skin: &TriMesh, frame: &Frame) -> Option<Vec<Vec<DVec2>>> {
+pub(crate) fn outline(skin: &TriMesh, frame: &Frame) -> Option<Vec<Vec<DVec2>>> {
     let loops = by_length(skin);
     (!loops.is_empty()).then(|| loops.iter().map(|l| l.iter().map(|&k| frame.to_2d(skin.v[k as usize])).collect()).collect())
 }
@@ -213,7 +219,7 @@ fn largest(m: TriMesh) -> Option<TriMesh> {
     Some(m.subset((0..m.t.len()).filter(|&t| size[label[t] as usize] == most || size[label[t] as usize] < 0.0)))
 }
 
-fn area(m: &TriMesh) -> f64 {
+pub(crate) fn area(m: &TriMesh) -> f64 {
     (0..m.t.len()).map(|t| m.cross(t).length() / 2.0).sum()
 }
 
@@ -224,7 +230,7 @@ fn facing(m: &TriMesh, n: DVec3) -> f64 {
 
 /// The direction a part goes in, from the surfaces it touches with: most of them face there, and
 /// little is in the way.
-fn into(skins: &[TriMesh]) -> DVec3 {
+pub(crate) fn into(skins: &[TriMesh]) -> DVec3 {
     const TRIES: usize = 600;
     /// How much worse a surface in the way is than one that only doesn't face there.
     const HOOKED: f64 = 20.0;

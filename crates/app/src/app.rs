@@ -43,6 +43,8 @@ pub enum Tool {
     Color,
     /// Trims the bottom flat for the print bed.
     Flatten,
+    /// Presses a shape into the surface.
+    Shape,
 }
 
 impl Tool {
@@ -484,6 +486,11 @@ pub struct App {
     pub scale_one: bool,
     /// Set one of two parts down on the other before they get keys.
     pub on_top: bool,
+    /// One of two chosen parts cuts the other, and whether that is the one chosen first.
+    pub cut_pair: bool,
+    pub swap_pair: bool,
+    pub cutter_stays: bool,
+    pub shaping: crate::shape::Shaping,
     /// Stands in for the mouse in scripts.
     pub pointer: Option<Pos2>,
     /// A click there, and whether Shift is held.
@@ -582,6 +589,10 @@ impl App {
             scale: 100.0,
             scale_one: false,
             on_top: false,
+            cut_pair: false,
+            swap_pair: false,
+            cutter_stays: false,
+            shaping: Default::default(),
             pointer: None,
             press: None,
             feed: Default::default(),
@@ -719,6 +730,7 @@ impl App {
                 Done::Met { ids, parts, said, warn } => {
                     self.remember();
                     let first = parts[0].id;
+                    self.parts.retain(|p| !ids.contains(&p.id) || parts.iter().any(|q| q.id == p.id));
                     let mut pins = Vec::new();
                     for p in parts {
                         match self.parts.iter().position(|q| ids.contains(&p.id) && q.id == p.id) {
@@ -940,6 +952,7 @@ impl App {
         self.tug = None;
         self.scale = 100.0;
         self.plane = None;
+        self.shaping.at = None;
         self.trim_gpu();
         if self.tool == Tool::Plane {
             self.center_plane(None);
@@ -1067,6 +1080,7 @@ impl App {
                     None => Spec::Plane { o, n, only },
                 }
             }),
+            Tool::Shape => self.shape_spec(),
             _ if self.paint_shown() => self.paint.as_ref().filter(|p| p.any()).map(|p| Spec::Painted {
                 mask: Arc::new(p.mask.clone()),
                 smooth: self.prefs.smooth as usize,
@@ -1193,7 +1207,7 @@ impl App {
         // Nobody should have to look for a key that isn't there.
         let bare = r.plan.settings.kind != Kind::None && r.plan.joints.iter().all(|j| j.problem.is_some());
         let what = match r.plan.pieces.faces.len() {
-            _ if !bare => "",
+            _ if !bare || self.tool == Tool::Shape => "",
             _ if r.plan.settings.kind == Kind::Moving => "Cut without a joint, as none fits there.",
             0 => "Cut. The parts are separate blocks that only touch, so there is no key between them.",
             _ if r.plan.unkeyed().1 > 0 => "Cut. The parts fit into each other, which lines them up without a key.",
@@ -1828,6 +1842,7 @@ impl App {
             Tool::Plane | Tool::Printer => true,
             Tool::Joint => self.joinery.open.is_some(),
             Tool::Color => false,
+            Tool::Shape => self.shaping.at.is_some(),
             Tool::Flatten => self.flat.by > 0.0,
         })
     }
@@ -1869,6 +1884,10 @@ impl App {
             Tool::Printer => self.count_grid(),
             Tool::Joint => self.let_go(),
             Tool::Color => {}
+            Tool::Shape => {
+                self.shaping.at = None;
+                self.preview();
+            }
             Tool::Flatten => self.set_flat(0.0),
         }
     }

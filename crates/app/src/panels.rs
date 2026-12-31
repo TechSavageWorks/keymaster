@@ -98,7 +98,7 @@ impl App {
                 self.remove(&ids);
             }
         }
-        for (k, t) in [(Key::Num1, Tool::Part), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer), (Key::Num7, Tool::Joint), (Key::Num8, Tool::Flatten), (Key::Num9, Tool::Color)] {
+        for (k, t) in [(Key::Num1, Tool::Part), (Key::Num2, Tool::Plane), (Key::Num3, Tool::Slice), (Key::Num4, Tool::Paint), (Key::Num5, Tool::Outline), (Key::Num6, Tool::Printer), (Key::Num7, Tool::Joint), (Key::Num8, Tool::Flatten), (Key::Num9, Tool::Color), (Key::Num0, Tool::Shape)] {
             if hit(Modifiers::NONE, k) {
                 self.use_tool(t);
             }
@@ -432,21 +432,30 @@ impl App {
                     });
                 }
                 let pal = theme::of(ui);
-                ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 8.0) / 2.0;
-                    for (t, i, l, tip) in [
+                let rows = [
+                    vec![
+                        (Tool::Shape, icon::SHAPES, "Cut a shape", "Press a round, square or six-sided shape into the model, as a part or a hole  (0)"),
                         (Tool::Joint, icon::PUZZLE_PIECE, "Edit a joint", "Shape a cut or move its keys after cutting. The other part follows.  (7)"),
-                        (Tool::Flatten, icon::ALIGN_BOTTOM, "Flatten bottom", "Trim the part so it lies flat on the print bed  (8)"),
-                    ] {
-                        let on = self.tool == t;
-                        let b = Button::new(bold(format!("{i}  {l}")).color(if on { pal.on_accent } else { pal.text })).min_size(vec2(w, 36.0)).corner_radius(9);
-                        let b = if on { b.fill(pal.accent) } else { b };
-                        if ui.add(b).on_hover_text(tip).clicked() {
-                            self.use_tool(t);
+                    ],
+                    vec![(Tool::Flatten, icon::ALIGN_BOTTOM, "Flatten bottom", "Trim the part so it lies flat on the print bed  (8)")],
+                ];
+                for r in rows {
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 8.0) / 2.0;
+                        let alone = r.len() == 1;
+                        for (t, i, l, tip) in r {
+                            let on = self.tool == t;
+                            let b = Button::new(bold(format!("{i}  {l}")).color(if on { pal.on_accent } else { pal.text })).min_size(vec2(w, 36.0)).corner_radius(9);
+                            let b = if on { b.fill(pal.accent) } else { b };
+                            if ui.add(b).on_hover_text(tip).clicked() {
+                                self.use_tool(t);
+                            }
                         }
-                    }
-                });
-                self.color_button(ui);
+                        if alone {
+                            self.color_button(ui);
+                        }
+                    });
+                }
                 ui.add_space(2.0);
                 match self.tool {
                     Tool::Part => {
@@ -473,6 +482,7 @@ impl App {
                     Tool::Joint => return self.joint_settings(ui),
                     Tool::Color => return self.color_settings(ui),
                     Tool::Flatten => return self.flat_settings(ui),
+                    Tool::Shape => self.shape_settings(ui),
                 }
                 ui.separator();
                 self.key_settings(ui);
@@ -785,6 +795,10 @@ impl App {
     /// Whether parts go into each other, and how deep. Says whether that was changed.
     fn pocket_settings(&mut self, ui: &mut Ui) -> bool {
         let mut c = false;
+        if self.tool == Tool::Shape || self.pair().is_some() && self.cut_pair {
+            // Those are a pocket already, or follow the shape of the cutter.
+            return c;
+        }
         ui.horizontal(|ui| {
             c |= ui
                 .checkbox(&mut self.prefs.sturdy, "Sink into a pocket")
@@ -1038,7 +1052,7 @@ impl App {
         } else if self.parts.is_empty() {
             ("Open a model to begin.".into(), pal.muted)
         } else if let Some(two) = self.pair() {
-            (format!("Puts keys between {}.", crate::meet::names(two)), pal.good)
+            (self.cutter_words().filter(|_| self.cut_pair).unwrap_or_else(|| format!("Puts keys between {}.", crate::meet::names(two))), pal.good)
         } else if !self.also.is_empty() {
             ("Several parts are chosen. Combine them on the left, or click one to cut it.".into(), pal.muted)
         } else if self.tool == Tool::Printer {
@@ -1070,6 +1084,8 @@ impl App {
                     } else if p.settings.kind == Kind::Moving && faces > 0 && p.sunk.is_none() {
                         let (t, good) = self.moving_words(p);
                         (t, if good { pal.good } else { pal.bad })
+                    } else if let Some(t) = self.shape_words(p, good) {
+                        (t, pal.good)
                     } else if let Some(w) = p.joints.iter().find_map(|j| j.problem) {
                         (format!("{bad} {} won't be made: {}.", if bad == 1 { "key" } else { "keys" }, w.to_lowercase()), pal.bad)
                     } else if let Some(d) = p.sunk {
@@ -1107,6 +1123,7 @@ impl App {
                         Tool::Paint => "Paint the area to cut off.",
                         Tool::Outline => "Click around the area to cut off.",
                         Tool::Slice => "Draw a line across the model.",
+                        Tool::Shape => "Click where the shape should go in.",
                         _ => "Choose a part to cut.",
                     }
                     .into(),
@@ -1161,7 +1178,11 @@ impl App {
                 self.clear();
             }
             if self.pair().is_some() {
-                if primary(ui, icon::PUZZLE_PIECE, "Key them together", self.busy.is_none()).clicked() {
+                if self.cut_pair {
+                    if primary(ui, icon::SCISSORS, "Cut", self.busy.is_none()).clicked() {
+                        self.cut_pair();
+                    }
+                } else if primary(ui, icon::PUZZLE_PIECE, "Key them together", self.busy.is_none()).clicked() {
                     self.key_pair();
                 }
                 return;
@@ -1386,6 +1407,7 @@ impl App {
                         ("Ctrl+O, Ctrl+S", "Open, export"),
                         ("1 to 6, 7 and 8", "Choose a cutting tool, edit a joint, flatten the bottom"),
                         ("9", "Color the model for filament"),
+                        ("0", "Cut a shape"),
                         ("Enter", "Cut or flatten"),
                         ("Esc", "Clear what is set up"),
                         ("[ and ]", "Smaller or bigger part, area or brush"),

@@ -56,6 +56,8 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 - **Paint a surface, get a solid part:** when only the front of something is painted, Keymaster lets the part into the model, so it is thick enough to print, lifts straight out and gets a key where there is room. Small spots you missed come along. **Take the whole part instead** shows on the model what it would take.
 - **Put parts back together:** choose the parts that belong together and press **Combine into one**. The cut and its keys close again.
 - **Change a joint after the cut:** press **Edit a joint**, and both cut faces open side by side like a book. Raise, carve, smooth or flatten either one with a brush, and the other part follows at once with the gap kept. Drag, turn, resize, add or remove keys the same way, and drag the points on both edges of a key or a pocket to give it any shape and slope. Depth, taper, round corners, size and gap have exact numbers too, also for pockets along a curved seam. The brush stops where a wall would get too thin to print. **Move the whole cut** takes the cut back so you can place it anew.
+- **Cut a shape:** press a round, square or six-sided shape into the model. What is inside comes out as a part that fits back in, with keys, or leaves a hole for a stand, a light or a magnet.
+- **Cut with another model:** choose two parts, and one cuts the other like a cookie cutter.
 - **Flatten the bottom:** one slider trims the underside so a part lies flat on the print bed. What comes off shows in red, every spot that will touch the bed in green, and the app says whether the part stands by itself. It warns before a trim cuts into a key, opens a hollow or leaves a layer too thin to print.
 - **Wireframe:** see the triangles over the model, together with any tool.
 - **See it first:** the parts, seams and keys show before you cut, an arrow shows which way a painted part slides off, red rings show where it would get stuck, and a legend says what the colors mean. **Together / Apart** moves the parts away from each other. The model stays where it is while you cut, and what comes off stands clear of it. Nothing is cut until you press **Cut**.
@@ -140,6 +142,13 @@ For filament printers that change colors.
 <summary>Dragging the seam to where the cut should run</summary>
 
 <img src="docs/images/seam.png" alt="The sample dragon's head in blue. The yellow line at the neck follows the mouse, with a label saying Moving the seam and a dashed ring that shows how much of the line comes along">
+
+</details>
+
+<details>
+<summary>Cutting a shape out of the surface</summary>
+
+<img src="docs/images/shape.png" alt="A six-sided piece of the sample dragon's chest in blue, moved out of the hole it was cut from, beside the settings for its shape, width, height and depth">
 
 </details>
 
@@ -250,6 +259,8 @@ For filament printers that change colors.
 - **Check that it will print:** choose **For resin** or **For filament**, set **Nozzle** for filament, and press **Thin spots**. Red walls may not print. **Show me** takes you to each of them, and pointing at red measures the wall right there. Scaling the part up is the quickest fix.
 - **Resize or turn a part:** use **Scale** and **Turn 90°** under **Selected part**.
 - **Combine parts:** hold Ctrl and click the other parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
+- **Cut a shape:** press **Cut a shape** and click the model. Drag the shape to move it, and set **Width**, **Height**, **Goes in** and **Turn**. **Make it a part** gives a piece that goes back in with your **Gap** all round; **Make a hole** takes it out for good. A depth larger than the model is thick goes right through. **As I look** sends it in along your view instead of square to the surface.
+- **Cut with another model:** open both, click the one to cut, hold Ctrl and click the cutter, and choose **Cut with the other**. **Swap them** trades places, **Take it away** leaves only a hole, and **Keep the cutter too** leaves the cutter in the list.
 - **Key two models together:** open both files, such as a figure and a base. Click one, hold Ctrl and click the other, then press **Key them together**. Parts that already touch or overlap a little stay where they are. When they are apart, or both files start at the same spot, the taller one is set on the flatter one; **Set one on top of the other first** always does that. **Goes in** sets how far they go into each other: more gives a larger face to glue on bumpy ground.
 - **Drag a seam:** after clicking a part, point at the yellow line and drag it to where the cut should run. With **Paint** and **Outline**, press **Drag the seam** first. A dashed ring shows how much of the line follows; change that with **Follows**. Drag as many spots as you like: each one is a step to undo, and **Undo all dragging** takes them all back.
 - **Move a whole seam:** drag **Move seam**. To the right the part grows, to the left it shrinks.
@@ -276,7 +287,7 @@ For filament printers that change colors.
 | X, W, C, T | See through, Wireframe, Section, Thin spots |
 | 1 to 6 | Choose a cutting tool |
 | 7, 8 | Edit a joint, flatten the bottom |
-| 9 | Color the model |
+| 9, 0 | Color the model, cut a shape |
 | Enter | Cut, or flatten |
 | Ctrl+click, Ctrl+J | Choose more parts, combine them |
 | [ and ] | Smaller or bigger part, area for Fill, or brush; less or more off the bottom |

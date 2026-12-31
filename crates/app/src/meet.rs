@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::joint::find;
 use crate::model::{self, Beside, Done, Fit, Part, Plan};
-use crate::theme::{bold, hint, number, row};
+use crate::theme::{hint, number, row};
 use eframe::egui::Ui;
 use keymaster_core::cut::Pieces;
 use keymaster_core::glam::DAffine3;
@@ -110,7 +110,10 @@ impl App {
 
     /// Takes the place of the tools while two parts are chosen.
     pub fn pair_settings(&mut self, ui: &mut Ui) {
-        ui.label(bold("Key two parts together").size(15.0));
+        crate::shape::heading(ui, &mut self.cut_pair);
+        if self.cut_pair {
+            return self.cutter_settings(ui);
+        }
         hint(ui, "For parts that were made apart, such as a figure and its base. Where they meet, the smaller one gets a face that fits, and keys go in between.");
         ui.checkbox(&mut self.on_top, "Set one on top of the other first").on_hover_text("Lowers the taller part onto the flatter one until it touches. That also happens by itself when they are far apart or right inside each other.");
         row(ui, "Goes in", "How far they go into each other where they only touch. More gives a larger face to glue on bumpy ground.", |ui| number(ui, &mut self.prefs.meet, 0.1..=20.0, 0.1, "mm"));
@@ -125,7 +128,7 @@ pub fn names([a, b]: [&Part; 2]) -> String {
 
 impl Plan {
     /// One that didn't come from a cut.
-    fn of(surf: Arc<keymaster_core::select::Surface>, pieces: Pieces, joints: Vec<joints::Joint>, settings: Settings, rings: Vec<Vec<keymaster_core::glam::DVec3>>, fit: Fit) -> Plan {
+    pub fn of(surf: Arc<keymaster_core::select::Surface>, pieces: Pieces, joints: Vec<joints::Joint>, settings: Settings, rings: Vec<Vec<keymaster_core::glam::DVec3>>, fit: Fit) -> Plan {
         let reach = keymaster_core::hinge::reach(&pieces, &joints, &settings);
         Plan { surf, pieces, joints, settings, by_hand: false, reach, room: Default::default(), rings, peel: None, sunk: None, filled: 0, layer: None, stray: false, left: vec![], fit, stays: None, caught: vec![], edge: vec![], apart: vec![], inks: vec![] }
     }

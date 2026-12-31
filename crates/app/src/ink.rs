@@ -393,6 +393,7 @@ impl App {
         let b = bold(format!("{}  Color the model", icon::PALETTE)).color(if on { pal.on_accent } else { pal.text });
         let b = Button::new(b).min_size(vec2(ui.available_width(), 36.0)).corner_radius(9);
         let b = if on { b.fill(pal.accent) } else { b };
+        ui.spacing_mut().button_padding.x = 2.0;
         let r = ui.add(b).on_hover_text("Give areas a color for filament printing. Doesn't cut.  (9)");
         // A strip of colors along the bottom, so it isn't taken for the brush that selects.
         let strip = r.rect.shrink2(vec2(10.0, 0.0));
