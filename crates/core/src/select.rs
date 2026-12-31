@@ -21,6 +21,8 @@ pub struct Surface {
     round: Vec<u32>,
     shells: OnceLock<Shells>,
     areas: OnceLock<Areas>,
+    /// How much surface the model had that this is a piece of.
+    whole: OnceLock<f64>,
     /// Vertices from this one on were put in by `held`. Smoothing leaves them on their side.
     held: usize,
 }
@@ -52,7 +54,7 @@ impl Surface {
             }
         }
         let held = m.v.len();
-        Surface { m, nb, tree, at, round, shells: OnceLock::new(), areas: OnceLock::new(), held }
+        Surface { m, nb, tree, at, round, shells: OnceLock::new(), areas: OnceLock::new(), whole: OnceLock::new(), held }
     }
 
     /// The closed shells the model is made of. Worked out once, when first needed.
@@ -72,6 +74,7 @@ impl Surface {
     /// The surface after some of its triangles were divided. What was found out about it stays.
     pub fn divided_into(&self, m: TriMesh) -> Surface {
         let s = Surface::new(m);
+        self.whole.get().map(|w| s.whole.set(*w));
         if let Some(a) = self.areas.get() {
             let patch = (0..s.m.t.len()).into_par_iter().map(|t| self.tree.nearest(&self.m, s.m.centroid(t)).map_or(0, |h| a.patch[h.tri])).collect();
             let _ = s.areas.set(a.on(patch));
@@ -79,9 +82,15 @@ impl Surface {
         s
     }
 
+    /// How much surface the model has, or had before anything was cut off it.
+    pub fn whole(&self) -> f64 {
+        self.whole.get().copied().unwrap_or_else(|| (0..self.m.t.len()).map(|t| self.m.cross(t).length() / 2.0).sum())
+    }
+
     /// Takes over what was found out about the surface this one was cut from, so that its other
     /// parts stay what they were.
     pub fn came_from(&self, from: &Surface) {
+        let _ = self.whole.set(from.whole());
         if let Some(a) = from.areas.get().and_then(|a| a.on_piece(from, self)) {
             let _ = self.areas.set(a);
         }

@@ -133,6 +133,46 @@ fn a_shoulder_brings_its_arm() {
     }
 }
 
+/// An arm bent close to the shoulder has two narrow places right beside each other that face
+/// different ways, with the shoulder block between them. Both are joints, so a click on the block
+/// takes the whole arm from the neck beside the chest, and nothing of the chest.
+#[test]
+fn a_shoulder_between_two_joints_keeps_both() {
+    let block = |a: [f64; 3], b: [f64; 3]| box_mesh(a.into(), b.into());
+    let body = block([-20.0, -14.0, -40.0], [20.0, 14.0, 40.0]);
+    let add = [
+        // The ledge on the chest, the neck, the shoulder, the upper arm and the forearm.
+        block([19.0, -8.0, 18.0], [22.0, 8.0, 34.0]),
+        block([21.0, -4.0, 21.0], [24.0, 4.0, 29.0]),
+        block([23.5, -8.0, 17.8], [39.0, 8.0, 34.0]),
+        block([23.7, -4.0, 8.0], [31.7, 4.0, 19.0]),
+        block([23.0, -9.0, -28.0], [41.0, 9.0, 9.0]),
+    ];
+    let m = Model::new(fine(solid::combine(&body, &add, &[]).unwrap(), 1.6));
+    let (hand, ledge) = (DVec3::new(32.0, 0.0, -28.0), DVec3::new(20.5, 8.0, 26.0));
+    m.takes(DVec3::new(32.0, 8.0, 26.0), &[hand, DVec3::new(39.0, 0.0, 26.0)], &[ledge, DVec3::new(0.0, -14.0, 0.0)]);
+    m.takes(DVec3::new(41.0, 0.0, -10.0), &[hand], &[ledge, DVec3::new(39.0, 0.0, 30.0)]);
+}
+
+/// A thigh that is narrowest halfway down still belongs to its leg: the fold is at the hip.
+#[test]
+fn a_leg_comes_off_at_the_hip() {
+    let block = |a: [f64; 3], b: [f64; 3]| box_mesh(a.into(), b.into());
+    let hips = block([-24.0, -12.0, 0.0], [24.0, 12.0, 40.0]);
+    let mut add = vec![];
+    for x in [-1.0, 1.0] {
+        let mut leg = |a: [f64; 3], b: [f64; 3]| add.push(block([(a[0] * x).min(b[0] * x), a[1], a[2]], [(a[0] * x).max(b[0] * x), b[1], b[2]]));
+        leg([9.0, -4.0, -4.0], [17.0, 4.0, 1.0]);
+        leg([6.0, -7.0, -14.0], [20.0, 7.0, -2.0]);
+        leg([7.0, -6.0, -26.0], [19.0, 6.0, -13.0]);
+        leg([4.0, -8.5, -80.0], [22.0, 8.5, -25.0]);
+    }
+    let m = Model::new(fine(solid::combine(&hips, &add, &[]).unwrap(), 1.6));
+    for x in [-1.0, 1.0] {
+        m.takes(DVec3::new(x * 13.0, -8.5, -50.0), &[DVec3::new(x * 20.0, 0.0, -5.0), DVec3::new(x * 13.0, 0.0, -80.0)], &[DVec3::new(-x * 13.0, 0.0, -80.0), DVec3::new(0.0, -12.0, 20.0)]);
+    }
+}
+
 /// Loose blocks go with the one they hang on.
 #[test]
 fn blocks_beyond_a_block_come_along() {

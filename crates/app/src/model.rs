@@ -1248,8 +1248,7 @@ pub enum Format {
     Zip,
 }
 
-/// Saves next to the target first, so a failed save never harms an existing file.
-/// Writes a file beside its final name first, so a failure never leaves half of one.
+/// Writes beside the target first, so a failed save never harms an existing file.
 fn write(to: &PathBuf, f: &dyn Fn(&mut std::fs::File) -> Result<(), String>) -> Result<(), String> {
     let mut tmp = to.clone().into_os_string();
     tmp.push(".part");
