@@ -17,6 +17,7 @@ mod script;
 mod several;
 mod theme;
 mod thinview;
+mod trial;
 mod tug;
 mod update;
 mod viewport;

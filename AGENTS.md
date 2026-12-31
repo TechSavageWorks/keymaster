@@ -1,6 +1,6 @@
 # Keymaster
 
-A native Windows program that cuts 3D models and sculpts into parts and adds keys (pegs, dowels, magnet pockets) so the parts line up when glued. Users are artists and hobbyists, not engineers. The bar is "feels like a polished tool," not "technically works."
+A native Windows program that cuts 3D models and sculpts into parts and adds keys (pegs, dowels, magnet pockets) so the parts line up when glued. Users are artists and hobbyists. The bar is "feels like a polished tool," not "technically works."
 
 Version 2 replaced a browser app of the same name in December 2026. Don't bring its rules or code back from the history.
 
@@ -8,9 +8,9 @@ Read [DEVELOPMENT_HANDOFF.md](DEVELOPMENT_HANDOFF.md) next, then [docs/REPOSITOR
 
 ## Layout
 
-- `crates/core` (`keymaster-core`): all geometry, no interface. `mesh` (triangles, welding, health), `bvh` (rays, inside tests), `cut` (splitting along a field), `cap` (filling cut faces), `recess` (letting a part in where its edge would be thin), `pocket` (the same on flat joints), `dent` (pockets on curved faces), `inlay` (making a solid part of a painted surface), `seat` (making overlapping blocks fit), `joints` (placing, checking and building keys), `chips` (spikes and flecks a cut leaves), `slide` (whether parts can be pulled apart, and cutting them so they can), `shape` (changing a cut face and its keys after the cut), `grips` (points to drag), `laid` (both faces laid open), `flatten` (trimming the bottom), `rails` (small keys for narrow contacts), `hinge` (joints that move, [rule 4](docs/agents/rules/001-010.md#rule-4)), `plug` (one key in the cut's own outline), `select` (limbs, painting, outlines), `areas` (dividing the surface where it folds), `gaps` (spots missed while painting), `layout` (where parts stand when the view is spread), `parts` (finding arms, heads and tails by themselves), `picks` (what a click with Part takes: joints and areas in one list), `shells` (which ones touch), `repair`, `solid` (booleans through `manifold-rust`, closing cuts again), `thin` (walls too thin to print), `fit` (printers), `io` (STL, OBJ, 3MF, ZIP), `gltf` (GLB), `color` (one color a triangle).
-- `crates/app` (`Keymaster.exe`): egui on wgpu, Direct3D 12 on Windows. `app` (state and actions), `panels` (everything around the 3D view), `viewport` (3D view, handles, mouse), `render` and `scene.wgsl`, `model` (background jobs), `natural` (the Part tool), `folds` (Fill), `tug` (dragging the seam), `several` (cutting off areas that don't touch, each planned by itself), `thinview` (Thin spots), `joint` and `edge` (Edit a joint), `flatten` (Flatten bottom), `ink` (Color), `theme`, `update`, `script`.
-- `scripts/make_icon.py` draws the icon; `logo` in `panels.rs` draws the same mark. `scripts/third_party.py` writes `docs/THIRD_PARTY.md`; run it when `Cargo.lock` changes.
+- `crates/core` (`keymaster-core`): all geometry, no interface. `mesh` (triangles, welding, health), `bvh` (rays, inside tests), `cut` (splitting along a field), `cap` (filling cut faces), `recess` (letting a part in where its edge would be thin), `pocket` (the same on flat joints), `dent` (pockets on curved faces), `inlay` (making a solid part of a painted surface), `seat` (making overlapping blocks fit), `joints` (placing, checking and building keys), `chips` (spikes and flecks a cut leaves), `slide` (whether parts can be pulled apart, and cutting them so they can), `shape` (changing a cut face and its keys after the cut), `grips` (points to drag), `laid` (both faces laid open), `flatten` (trimming the bottom), `rails` (small keys for narrow contacts), `hinge` (joints that move, [rule 4](docs/agents/rules/001-010.md#rule-4)), `plug` (one key in the cut's own outline), `select` (limbs, painting, outlines), `areas` (dividing the surface where it folds), `gaps` (spots missed while painting), `layout` (where parts stand when the view is spread), `parts` (finding arms, heads and tails by themselves), `picks` (what a click with Part takes: joints and areas in one list), `shells` (which ones touch), `repair`, `solid` (booleans through `manifold-rust`, closing cuts again), `thin` (walls too thin to print), `trial` (the fit test), `fit` (printers), `io` (STL, OBJ, 3MF, ZIP), `gltf` (GLB), `color` (one color a triangle).
+- `crates/app` (`Keymaster.exe`): egui on wgpu, Direct3D 12 on Windows. `app` (state and actions), `panels` (everything around the 3D view), `viewport` (3D view, handles, mouse), `render` and `scene.wgsl`, `model` (background jobs), `natural` (the Part tool), `folds` (Fill), `tug` (dragging the seam), `several` (cutting off areas that don't touch, each planned by itself), `thinview` (Thin spots), `joint` and `edge` (Edit a joint), `flatten` (Flatten bottom), `trial` (Find my gap), `ink` (Color), `theme`, `update`, `script`.
+- `scripts/make_icon.py` draws the icon; `logo` in `panels.rs` draws the same mark. `scripts/third_party.py` writes `docs/THIRD_PARTY.md`; run it when dependencies change.
 - `index.html` and `CNAME`: the download page at keymaster.techsavage3d.com, served by GitHub Pages from the root of `main`.
 
 ## Commands
@@ -29,7 +29,7 @@ target/release/Keymaster --review out model.stl random:7:3   # every kind of cut
 scripts/check-root.sh
 ```
 
-It also builds and runs on Linux (`xvfb-run` without a screen), for screenshots. Only Windows ships.
+It also runs on Linux (`xvfb-run`), for screenshots. Only Windows ships.
 
 ## Rules that must not break
 
@@ -39,7 +39,7 @@ It also builds and runs on Linux (`xvfb-run` without a screen), for screenshots.
 4. **Nothing is downloaded, installed or restarted without a press.**
 5. **Geometry never runs on the interface thread.** Use `App::work` for jobs and `Previewer` for previews. Both turn a panic into a message, so a bug never costs someone their session.
 6. **Never commit model files.** They are usually someone else's work. Make shapes in code.
-7. **Showing a value must not change it.** egui rounds values in sliders and number boxes; compare against `ROUNDING` before treating it as an edit, or the preview is worked out again on every frame.
+7. **Showing a value must not change it.** egui rounds values in sliders and boxes; compare against `ROUNDING` before treating it as an edit, or the preview is worked out again on every frame.
 
 ## How a cut works
 

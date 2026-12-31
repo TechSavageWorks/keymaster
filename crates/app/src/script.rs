@@ -464,6 +464,13 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         }
         "help" => a.dialog = Dialog::Help,
         "about" => a.dialog = Dialog::About,
+        // The window of the fit test, its file, and the socket that fit best, 1 to 6.
+        "trial" => a.dialog = Dialog::Trial,
+        "trial-save" => a.save_trial_to(rest.into()),
+        "trial-fits" => {
+            a.trial_fits(n(1) as usize - 1);
+            s.note(&format!("  gap {:.2}", a.prefs.gap));
+        }
         "done" => a.dialog = Dialog::None,
         "also" => {
             if let Some(id) = a.parts.get(n(1) as usize).map(|p| p.id) {

@@ -94,6 +94,8 @@ pub struct Prefs {
     pub size: f64,
     pub length: f64,
     pub gap: f64,
+    /// The gap that fit in a test print, for resin and for filament. 0 before one was tried.
+    pub tried: [f64; 2],
     pub taper: f64,
     /// A key in the shape of the cut: how high, how much its sides lean, and how large, percent.
     pub plug_height: f64,
@@ -168,6 +170,7 @@ impl Default for Prefs {
             size: 5.0,
             length: k.length_ratio,
             gap: joints::RESIN.gap,
+            tried: [0.0; 2],
             taper: k.taper,
             plug_height: k.plug_height,
             plug_lean: k.plug_lean,
@@ -245,6 +248,13 @@ impl Prefs {
     pub fn suit(&mut self, resin: bool) {
         self.resin = resin;
         (self.gap, self.wall) = (self.material().gap, self.material().wall);
+        if self.tried() > 0.0 {
+            self.gap = self.tried();
+        }
+    }
+    /// The gap that fit in a test print with this material, or 0.
+    pub fn tried(&self) -> f64 {
+        self.tried[!self.resin as usize]
     }
     /// How the parts are to move, if that is what the person wants.
     pub fn moving(&self) -> Option<Moving> {
@@ -357,6 +367,8 @@ pub enum Dialog {
     Help,
     About,
     Install,
+    /// Print a strip to find the gap that suits the printer.
+    Trial,
     /// Leave without saving?
     Quit,
 }
@@ -706,6 +718,8 @@ impl App {
                     self.leaving = false;
                     self.say(e, true)
                 }
+                Done::Tried(Ok(p)) => self.say(format!("Fit test saved to {}", p.display()), false),
+                Done::Tried(Err(e)) => self.say(e, true),
                 Done::Failed(e) => self.say(e, true),
                 Done::Update(s) => self.update = *s,
                 Done::Parts(s, f) => self.parts_found(s, f),

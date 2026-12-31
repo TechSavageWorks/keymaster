@@ -974,7 +974,7 @@ fn lead(j: &Joint, s: &Settings, peg: bool) -> f64 {
 
 /// Body of a key: from `from` below the face to `length` above it, with a lead-in at the tip. A
 /// `peg` gets narrower toward it. A socket is the same body `grow` larger on every side.
-fn body(face: &CutFace, j: &Joint, s: &Settings, up: bool, from: f64, grow: f64, peg: bool) -> TriMesh {
+pub(crate) fn body(face: &CutFace, j: &Joint, s: &Settings, up: bool, from: f64, grow: f64, peg: bool) -> TriMesh {
     let (lo, hi) = footing(face, j, s, grow);
     let sign = if up { 1.0 } else { -1.0 };
     let (base, foot) = if up { (hi, lo) } else { (-lo, -hi) };
