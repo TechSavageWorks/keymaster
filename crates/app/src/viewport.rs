@@ -31,6 +31,8 @@ pub enum Drag {
     Shape { side: usize },
     /// The shape that is pressed into the surface.
     Stamp,
+    /// The arrow for the way off, pointing at the viewer or away.
+    Way { front: bool },
     /// A key of theirs, and the side it was taken on: moving, turning, or making it wider.
     JointKey(usize, usize),
     JointTurn(usize, usize),
@@ -498,6 +500,7 @@ impl App {
         }
         self.shape_marks(paint, rect, pal);
         self.explain(paint, rect, pal);
+        self.way_marks(paint, rect, self.hover.filter(|h| rect.contains(*h)), matches!(self.drag, Drag::Way { .. }), pal);
         self.explain_joint(paint, rect, pal);
         self.flat_legend(paint, rect, pal);
         for (i, p) in self.key_dots(rect).into_iter().enumerate() {
@@ -532,7 +535,7 @@ impl App {
         let pointer = self.hover.filter(|h| rect.contains(*h) && !matches!(self.drag, Drag::Orbit | Drag::Pan));
         self.thin_marks(paint, rect, pointer.filter(|_| self.drag == Drag::None), pal);
         self.tug_marks(paint, rect, pointer, pal);
-        let tugs = |h: Pos2| self.tugging || self.drag == Drag::Seam || self.line_under(rect, h).is_some();
+        let tugs = |h: Pos2| self.tugging || matches!(self.drag, Drag::Seam | Drag::Way { .. }) || self.line_under(rect, h).is_some() || self.on_way(rect, h);
         if let Some(h) = pointer.filter(|h| !tugs(*h)) {
             if self.brushing() && self.also.is_empty() {
                 if !self.prefs.brush.frame() {
@@ -548,7 +551,7 @@ impl App {
         }
         if self.tool == Tool::Outline && !self.tugging {
             // Where a click would put the next point.
-            let free = |h: &Pos2| self.drag == Drag::None && !self.key_dots(rect).iter().any(|d| d.distance(*h) < 10.0);
+            let free = |h: &Pos2| self.drag == Drag::None && !self.on_way(rect, *h) && !self.key_dots(rect).iter().any(|d| d.distance(*h) < 10.0);
             if let Some(q) = pointer.filter(free).and_then(|h| self.next_stop(rect, h)) {
                 paint.circle(q, 5.0, pal.accent.gamma_multiply(0.45), Stroke::new(2.0, pal.accent));
             }
@@ -597,14 +600,17 @@ impl App {
             paint.rect(b, 6.0, pal.panel.gamma_multiply(0.92), Stroke::new(1.0, pal.line), StrokeKind::Inside);
             paint.galley(b.min + vec2(7.0, 4.0), g, pal.text);
         };
+        // With a way of one's own the model itself is red there too, which can be out of sight.
+        let red = self.way().is_some() && self.paint.as_ref().and_then(|p| p.way.as_ref()).is_some_and(|w| !w.caught.is_empty());
         if r.plan.fit == Fit::Stuck {
             for (i, q) in r.plan.caught.iter().filter_map(|q| self.cam.project(rect, home + *q)).enumerate() {
                 paint.circle(q, 8.0, pal.bad.gamma_multiply(0.25), Stroke::new(2.5, pal.bad));
-                if i == 0 {
+                // The arrow is in the middle of it then, and the line above Cut says so.
+                if i == 0 && !red {
                     words(q + vec2(16.0, -10.0), "Gets stuck here");
                 }
             }
-        } else if self.prefs.slide {
+        } else if self.prefs.slide && (self.way().is_none() || self.pulled()) {
             for (i, m) in r.plan.pieces.parts.iter().enumerate().filter(|(i, _)| r.plan.pieces.positive[*i]) {
                 let d = crate::model::way_out(&r.plan.pieces, i);
                 let b = m.bounds();
@@ -654,8 +660,11 @@ impl App {
         if r.plan.joints.iter().any(|j| j.problem.is_none()) {
             rows.push((pal.key, "Key inside"));
         }
+        if red {
+            rows.push((pal.bad, "Caught that way"));
+        }
         rows.push((pal.accent, "Where it is cut"));
-        let b = Rect::from_min_size(rect.min + vec2(14.0, 14.0), vec2(138.0, 12.0 + rows.len() as f32 * 21.0));
+        let b = Rect::from_min_size(rect.min + vec2(14.0, 14.0), vec2(142.0, 12.0 + rows.len() as f32 * 21.0));
         paint.rect(b, 8.0, pal.panel.gamma_multiply(0.92), Stroke::new(1.0, pal.line), StrokeKind::Inside);
         for (i, (col, text)) in rows.into_iter().enumerate() {
             let at = b.min + vec2(18.0, 17.0 + i as f32 * 21.0);
@@ -863,12 +872,13 @@ impl App {
         }
         self.read_folds();
         let over = self.hover.filter(|h| rect.contains(*h) && self.drag == Drag::None).and_then(|h| self.seen_ray(rect, h));
-        self.show_fill(over.filter(|_| !self.tugging), self.erasing());
+        let arrow = matches!(self.drag, Drag::Way { .. }) || self.hover.is_some_and(|h| self.on_way(rect, h));
+        self.show_fill(over.filter(|_| !self.tugging && !arrow), self.erasing());
         let Some(pos) = resp.interact_pointer_pos().or(self.hover) else { return };
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
 
         // Painting starts on the press itself, everything else once the pointer moves.
-        if self.brushing() && !self.tugging && self.busy.is_none() && !self.prefs.brush.frame() && !mods.command && self.also.is_empty() && resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) && self.drag == Drag::None {
+        if self.brushing() && !self.tugging && self.busy.is_none() && !self.prefs.brush.frame() && !mods.command && self.also.is_empty() && resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) && self.drag == Drag::None && !self.on_way(rect, pos) {
             if let Some((o, d)) = self.seen_ray(rect, pos) {
                 if self.current().is_some_and(|p| !p.pin && p.surf.pick(o, d).is_some()) && self.part_at(rect, pos).is_some_and(|h| Some(h.0) == self.selected) {
                     if self.tool == Tool::Color {
@@ -959,6 +969,11 @@ impl App {
                     self.move_tug(rect, pos);
                 }
             }
+            Drag::Way { front } => {
+                if delta != Vec2::ZERO {
+                    self.turn_way(rect, pos, front);
+                }
+            }
             Drag::Stamp => {
                 if delta != Vec2::ZERO {
                     if let Some((o, d)) = self.own_ray(rect, pos) {
@@ -986,7 +1001,7 @@ impl App {
                     self.look_over(!erase);
                     self.preview();
                 }
-                Drag::Slide { .. } | Drag::Tilt { .. } | Drag::Stamp => self.preview(),
+                Drag::Slide { .. } | Drag::Tilt { .. } | Drag::Stamp | Drag::Way { .. } => self.preview(),
                 // How far a joint bends at its new spot is worked out in the background.
                 Drag::Key(_) if self.prefs.moving().is_some() => self.wish(0.0),
                 Drag::Frame { erase, .. } => {
@@ -997,7 +1012,7 @@ impl App {
             }
         }
         let press = self.press.take();
-        if (press.is_some() || resp.clicked()) && self.busy.is_none() {
+        if (press.is_some() || resp.clicked()) && self.busy.is_none() && !self.on_way(rect, pos) {
             let shift = press.unwrap_or(mods.shift);
             self.click(rect, pos, Modifiers { shift, ..mods });
         }
@@ -1022,7 +1037,8 @@ impl App {
         }
         let c = match self.drag {
             Drag::Orbit | Drag::Pan => Some(CursorIcon::Grabbing),
-            Drag::Slide { .. } | Drag::Tilt { .. } | Drag::Key(_) | Drag::Seam | Drag::Stamp => Some(CursorIcon::Grabbing),
+            Drag::Slide { .. } | Drag::Tilt { .. } | Drag::Key(_) | Drag::Seam | Drag::Stamp | Drag::Way { .. } => Some(CursorIcon::Grabbing),
+            Drag::None if self.on_way(rect, pos) => Some(CursorIcon::Grab),
             Drag::None if self.own_ray(rect, pos).is_some_and(|(o, d)| self.on_shape(o, d)) => Some(CursorIcon::Grab),
             Drag::None if self.line_under(rect, pos).is_some() => Some(CursorIcon::Grab),
             _ if self.tugging => None,
@@ -1041,6 +1057,9 @@ impl App {
         }
         if !first || mods.alt || self.busy.is_some() {
             return Drag::Orbit;
+        }
+        if self.on_way(rect, p) {
+            return Drag::Way { front: self.way_in_front() };
         }
         if let Some(i) = self.key_dots(rect).iter().position(|k| k.distance(p) < 12.0) {
             return Drag::Key(i);

@@ -381,6 +381,10 @@ fn planned(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> 
             _ => p,
         });
     }
+    // Along a way the person picked it is all or nothing, and what catches is shown.
+    if k.way.is_some() && matches!(&all, Ok(p) if p.peel.is_none() && p.layer.is_none()) {
+        return all;
+    }
     // Areas that don't work out together may each by itself, and a patch painted elsewhere by
     // accident shouldn't stand in the way of the rest.
     let all = several::one_by_one(s, spec, k, all.as_ref().ok()).unwrap_or(all);
@@ -408,7 +412,7 @@ fn at_joint(s: &Arc<Surface>, flat: Spec, (mask, smooth): (&Arc<Vec<bool>>, usiz
     }
     let fold = Spec::Painted { mask: mask.clone(), smooth, flat: false, shift: Shift::default() };
     let good = |p: &Plan| works(p) && sunk(p) && p.fit == Fit::Slides && p.pieces.parts.len() == 2 && (ALIKE..1.0 / ALIKE).contains(&(least(p) / least(&flat)));
-    Ok(match plan_area(s, &fold, &Settings { two: false, ..k.clone() }, false) {
+    Ok(match plan_area(s, &fold, &Settings { two: false, way: None, ..k.clone() }, false) {
         Ok(p) if good(&p) => Plan { edge: vec![], left: vec![], settings: k.clone(), ..p },
         _ => flat,
     })
@@ -596,6 +600,12 @@ pub fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: b
             if sink || !k.slide || peeled(&p, k.thinnest).is_some() {
                 return (p, r, f);
             }
+            if let Some(d) = k.way {
+                let c = slide::one_way(s, &f, p, r, d);
+                fit.set(if !c.stuck.is_empty() { Fit::Stuck } else if c.stays.is_some() { Fit::BitStays } else { Fit::Slides });
+                stays.replace(c.stays);
+                return (c.pieces, c.rings, f);
+            }
             let c = slide::loosened(s, &f, p, r);
             if c.stuck.is_empty() {
                 return (c.pieces, c.rings, f);
@@ -664,7 +674,7 @@ pub fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: b
                         let [a, b] = [p.1.iter().map(|l| long(&l.p)).sum::<f64>(), long(&r.p)];
                         p.0.parts.len() == 2 && a < b * 1.25 && a > b * 0.75
                     };
-                    match flat.filter(same) {
+                    match flat.filter(same).filter(|p| k.way.is_none() || slides(&p.0, k.way)) {
                         Some(p) => Ok(p),
                         None => along(f),
                     }
@@ -693,7 +703,7 @@ pub fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: b
     if peel.is_none() {
         seat(&mut pieces);
         if k.slide && free {
-            slide::aligned(&mut pieces);
+            slide::aligned(&mut pieces, k.way);
         }
         if k.recess > 0.0 && sunk.is_none() {
             // Small models get a shallower one.
@@ -702,13 +712,13 @@ pub fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: b
             let by = Recess { depth, gap: k.gap, wall: k.wall };
             recess(&mut pieces, &s.m, &s.tree, &by);
             // A wall must not hold the part it is there for. Then each face is tried by itself.
-            if let Some(was) = was.filter(|_| pieces.faces.iter().any(|f| f.fill.is_some()) && !slides(&pieces)) {
-                if slides(&was) {
+            if let Some(was) = was.filter(|_| pieces.faces.iter().any(|f| f.fill.is_some()) && !slides(&pieces, k.way)) {
+                if slides(&was, k.way) {
                     let many = was.faces.len() > 1;
                     pieces = was;
                     for i in (0..pieces.faces.len()).filter(|_| many) {
                         let mut next = pieces.clone();
-                        if recess_at(&mut next, i, &s.m, &s.tree, &by) && slides(&next) {
+                        if recess_at(&mut next, i, &s.m, &s.tree, &by) && slides(&next, k.way) {
                             pieces = next;
                         }
                     }
@@ -716,7 +726,7 @@ pub fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: b
             }
         }
         if k.slide && free && matches!(fit, Fit::Slides | Fit::Stuck) {
-            fit = if slides(&pieces) { Fit::Slides } else { Fit::Stuck };
+            fit = if slides(&pieces, k.way) { Fit::Slides } else { Fit::Stuck };
         }
     }
     // Nobody wants keys on a skin.
@@ -733,15 +743,15 @@ pub fn plan_on(s: &Arc<Surface>, spec: &Spec, k: &Settings, split: bool, sink: b
     });
     // A bit that stays is only worth its name if the part comes off then. On piles of blocks that
     // run through each other it may still catch, and the person has to know.
-    let fit = if fit == Fit::BitStays && k.slide && !slides(&pieces) { Fit::Stuck } else { fit };
-    let caught = if fit == Fit::Stuck { slide::ways(&pieces).into_iter().filter(|w| !w.2.free()).flat_map(|w| slide::caught(&pieces, w)).collect() } else { vec![] };
+    let fit = if fit == Fit::BitStays && k.slide && !slides(&pieces, k.way) { Fit::Stuck } else { fit };
+    let caught = if fit == Fit::Stuck { slide::off(&pieces, k.way).into_iter().filter(|w| !w.2.free()).flat_map(|w| slide::caught(&pieces, w)).collect() } else { vec![] };
     let reach = hinge::reach(&pieces, &joints, k);
     Ok((Plan { surf: s.clone(), pieces, joints, settings: k.clone(), by_hand: false, reach, room: Default::default(), rings, peel, sunk, filled: 0, layer, stray: stray.get(), left: vec![], fit, stays, caught, edge: vec![], apart: vec![], inks: vec![] }, field, crossed))
 }
 
-/// Whether all parts of a cut come off each other.
-fn slides(p: &Pieces) -> bool {
-    slide::ways(p).iter().all(|w| w.2.free())
+/// Whether all parts of a cut come off each other, the way the person picked if there is one.
+fn slides(p: &Pieces, way: Option<DVec3>) -> bool {
+    slide::off(p, way).iter().all(|w| w.2.free())
 }
 
 /// Average thickness of a painted piece that is only the surface peeled off. A wing painted all over
@@ -801,7 +811,7 @@ fn cleaned(plan: &Plan) -> Pieces {
     let mut p = plan.pieces.clone();
     if plan.peel.is_none() && !p.faces.is_empty() {
         chips::clear(&mut p, &plan.surf.m, &plan.surf.tree, plan.settings.thinnest);
-        if plan.fit != Fit::Stuck && plan.settings.slide && slides(&plan.pieces) && !slides(&p) {
+        if plan.fit != Fit::Stuck && plan.settings.slide && slides(&plan.pieces, plan.settings.way) && !slides(&p, plan.settings.way) {
             return plan.pieces.clone();
         }
     }
@@ -1526,7 +1536,7 @@ mod tests {
         let (k, _) = crate::review::settings(0);
         let p = plan(&s, &Spec::Painted { mask: Arc::new(mask), smooth: 14, flat: false, shift: Shift::default() }, &k).unwrap();
         assert!(p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
-        assert!(p.fit == Fit::Stuck || slides(&p.pieces), "{:?} although it catches", p.fit);
+        assert!(p.fit == Fit::Stuck || slides(&p.pieces, None), "{:?} although it catches", p.fit);
     }
 
     #[test]

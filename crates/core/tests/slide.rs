@@ -8,7 +8,7 @@ use keymaster_core::mesh::box_mesh;
 use keymaster_core::recess::{recess, Recess};
 use keymaster_core::seat::seat;
 use keymaster_core::select::Surface;
-use keymaster_core::slide::{cut, divided, eased, ways, Cut, Pair, Seam};
+use keymaster_core::slide::{cut, divided, eased, off, one_way, ways, Cut, Draft, Pair, Seam};
 use keymaster_core::solid::combine;
 use keymaster_core::TriMesh;
 
@@ -208,4 +208,63 @@ fn a_part_that_hooks_a_little_stays_one_piece() {
     assert!(c.pieces.faces.iter().any(|f| f.keys));
     let stays = c.stays.unwrap();
     assert!(stays.bits.volume() > 1.0 && !stays.line.is_empty());
+}
+
+/// The way is the person's to pick: the same painted corner goes up, to the side or at a slant.
+#[test]
+fn a_part_goes_the_way_that_was_picked() {
+    let s = fine(box_mesh(DVec3::ZERO, DVec3::new(40.0, 40.0, 40.0)), 2.0);
+    let on = paint(&s, |c| c.x > 24.0 && c.z > 22.0);
+    let field = s.seam_moved(&on, 1, 0.0);
+    for d in [DVec3::X, DVec3::Z, DVec3::new(1.0, 0.0, 1.0), DVec3::new(1.0, 0.0, 0.3), DVec3::new(0.5, 0.0, 1.0)].map(|d| d.normalize()) {
+        let (p, rings) = cut_painted(&s, &field).unwrap();
+        let c = one_way(&s, &field, p, rings, d);
+        let stays = c.stays.as_ref().map_or(0.0, |b| b.bits.volume());
+        // Right along a side the least wave of the seam catches.
+        assert!(c.stuck.is_empty() && stays < 20.0, "{d}: {stays} of the part stays, {:?}", c.stuck);
+        assert!(off(&c.pieces, Some(d)).iter().all(|w| w.2.free()));
+        for f in c.pieces.faces.iter().filter(|f| f.keys) {
+            let n = if c.pieces.positive[f.a] { -f.frame.n } else { f.frame.n };
+            assert!(n.dot(d) > 0.99, "keys along {n} instead of {d}");
+        }
+        assert!(check_along(&s, c, d) > 0, "no key along {d}");
+    }
+    // Into the block it can't go, and that is said.
+    let (p, rings) = cut_painted(&s, &field).unwrap();
+    assert!(!one_way(&s, &field, p, rings, -DVec3::X).stuck.is_empty());
+}
+
+fn check_along(s: &Surface, c: Cut, d: DVec3) -> usize {
+    let k = Settings::default();
+    let joints = place(&s.m, &s.tree, &c.pieces.faces, &k);
+    let made = build(&c.pieces, &joints, &k).parts;
+    assert!(made.iter().all(|m| m.health().closed() && m.volume() > 0.0));
+    let a = c.pieces.positive.iter().position(|p| *p).unwrap();
+    let keyed = Pair::new(&made[a], &made[1 - a], &faces(&c.pieces, a, 1 - a)).along(d);
+    assert!(keyed.free(), "with keys along {d}: {keyed:?}");
+    joints.iter().filter(|j| j.problem.is_none()).count()
+}
+
+/// A shelf over a block that stands on the floor: what is under it can't go up.
+#[test]
+fn what_is_caught_shows() {
+    let m = combine(&box_mesh(DVec3::ZERO, DVec3::new(40.0, 40.0, 10.0)), &[box_mesh(DVec3::new(0.0, 0.0, 5.0), DVec3::new(5.0, 40.0, 40.0)), box_mesh(DVec3::new(0.0, 0.0, 30.0), DVec3::new(22.0, 40.0, 40.0)), box_mesh(DVec3::new(10.0, 10.0, 5.0), DVec3::new(34.0, 30.0, 25.0))], &[]).unwrap();
+    let s = fine(m, 1.5);
+    let on = paint(&s, |c| c.x > 9.99 && c.x < 34.01 && c.y > 9.99 && c.y < 30.01 && c.z > 10.01 && c.z < 25.01);
+    let draft = Draft::new(&s.m, &on);
+    let up = draft.caught(DVec3::Z);
+    assert!(!up.is_empty() && up.iter().all(|&t| on[t] && s.m.centroid(t).x < 22.1));
+    let top = |t: &usize| s.m.centroid(*t).z > 24.99;
+    let under = (0..on.len()).filter(|t| on[*t] && top(t) && s.m.centroid(*t).x < 21.0).count();
+    assert!(up.iter().filter(|t| top(t)).count() >= under);
+    assert!(draft.caught(DVec3::X).is_empty());
+    // What the body keeps is only worth it if the rest comes off then. Else nothing is taken away.
+    let field = s.seam_moved(&on, 1, 0.0);
+    for d in [DVec3::Z, DVec3::new(0.6, 0.0, 1.0).normalize()] {
+        let (p, rings) = cut_painted(&s, &field).unwrap();
+        let mut c = one_way(&s, &field, p, rings, d);
+        assert!(c.stays.is_none() || c.stuck.is_empty());
+        seat(&mut c.pieces);
+        assert_eq!(c.stuck.is_empty(), off(&c.pieces, Some(d)).iter().all(|w| w.2.free()), "{d}");
+    }
 }

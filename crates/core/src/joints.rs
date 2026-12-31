@@ -68,6 +68,8 @@ pub struct Settings {
     pub slide: bool,
     /// Whether a part that gets stuck may be cut in two.
     pub two: bool,
+    /// The way a painted part has to come off, where the person picked one.
+    pub way: Option<DVec3>,
     /// How far a key in the shape of the cut reaches, mm.
     pub plug_height: f64,
     /// How much its sides lean in, degrees.
@@ -98,6 +100,7 @@ impl Default for Settings {
             recess: 1.2,
             slide: true,
             two: false,
+            way: None,
             plug_height: 4.0,
             plug_lean: 8.0,
             plug_share: 0.8,

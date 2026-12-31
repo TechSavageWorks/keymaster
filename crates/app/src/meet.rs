@@ -47,7 +47,7 @@ pub fn keyed(a: Part, b: Part, k: &Settings, deep: f64, on_top: bool, beside: &B
     let mut free = slides(&pieces);
     if !free {
         let mut turned = pieces.clone();
-        slide::aligned(&mut turned);
+        slide::aligned(&mut turned, None);
         if slides(&turned) {
             (pieces, free) = (turned, true);
         }
