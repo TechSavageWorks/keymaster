@@ -194,8 +194,52 @@ impl std::fmt::Display for CutError {
 }
 impl std::error::Error for CutError {}
 
+/// How far each corner lies in front of a plane.
 pub fn plane_field(m: &TriMesh, o: DVec3, n: DVec3) -> Vec<f64> {
-    m.v.par_iter().map(|p| (*p - o).dot(n)).collect()
+    let mut f: Vec<f64> = m.v.par_iter().map(|p| (*p - o).dot(n)).collect();
+    off_faces(m, &mut f);
+    f
+}
+
+/// Where the model ends in a face right in the plane, puts all of that face on the side the model
+/// is on. Two fingers on one palm are cut in the same plane, one after the other. Rounding leaves
+/// the face of the first cut a hair to either side, and the second would shave a film off it.
+fn off_faces(m: &TriMesh, f: &mut [f64]) {
+    /// As good as in the plane, mm.
+    const IN: f64 = 1e-5;
+    let flat: Vec<bool> = f.iter().map(|x| x.abs() < IN).collect();
+    if !flat.contains(&true) {
+        return;
+    }
+    // Corners in the plane that hang together, and on which sides the model goes on from them.
+    let mut up: HashMap<u32, u32> = HashMap::new();
+    fn root(up: &mut HashMap<u32, u32>, mut v: u32) -> u32 {
+        while let Some(&o) = up.get(&v) {
+            // Every second step is left out next time, so long rows stay fast.
+            let next = up.get(&o).copied().unwrap_or(o);
+            up.insert(v, next);
+            v = next;
+        }
+        v
+    }
+    let edges = || m.t.iter().flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]);
+    for (a, b) in edges().filter(|e| flat[e.0 as usize] && flat[e.1 as usize]) {
+        let (a, b) = (root(&mut up, a), root(&mut up, b));
+        if a != b {
+            up.insert(a, b);
+        }
+    }
+    let mut sides: HashMap<u32, [bool; 2]> = HashMap::new();
+    for (a, b) in edges().flat_map(|(a, b)| [(a, b), (b, a)]).filter(|e| flat[e.0 as usize] && !flat[e.1 as usize]) {
+        sides.entry(root(&mut up, a)).or_default()[(f[b as usize] > 0.0) as usize] = true;
+    }
+    for v in (0..f.len()).filter(|&v| flat[v]) {
+        match sides.get(&root(&mut up, v as u32)) {
+            Some([false, true]) => f[v] = IN,
+            Some([true, false]) => f[v] = -IN,
+            _ => {}
+        }
+    }
 }
 
 /// Keeps values off zero, so a cut never runs exactly through a vertex.

@@ -8,5 +8,6 @@ Longer rules that not every change needs go in `rules/`, ten to a file (`001-010
 4. [Joints that move](rules/001-010.md#rule-4): loose pieces, room to bend on both parts, what is said is measured on the parts.
 5. [Colors](rules/001-010.md#rule-5): coloring is not selecting, new parts take colors from old ones, and few colors with clean borders.
 6. [Turned cut faces, and keys that stand on their part](rules/001-010.md#rule-6): the outline comes from the real rim, and a peg nothing holds is left out.
+7. [Joint or fold: what a click with Part takes](rules/001-010.md#rule-7): a firm fold wins over a weak flat cut, and a limb stays a limb on what is left of the model.
 
 The rules of the browser app (before version 2) no longer apply and were removed.
