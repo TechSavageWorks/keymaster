@@ -864,6 +864,7 @@ impl App {
             };
         }
         c |= row(ui, "Gap", "Space on every side. More if parts are tight, less if they wobble.", |ui| two(ui, &mut self.prefs.gap, 0.0..=2.0, 0.01, "mm"));
+        self.trial_button(ui);
         c |= !cut && row(ui, "How many", "Per cut face", |ui| {
             let mut ch = false;
             ComboBox::from_id_salt("count").width(86.0).selected_text(if self.prefs.count == 0 { "Auto".into() } else { self.prefs.count.to_string() }).show_ui(ui, |ui| {
@@ -1414,6 +1415,7 @@ impl App {
                 });
                 close |= r.should_close();
             }
+            Dialog::Trial => close = self.trial_dialog(&ctx, frame(&ctx)),
             Dialog::Install => {
                 let update::State::Ready(u, _) = self.update.clone() else {
                     self.dialog = Dialog::None;
@@ -1573,7 +1575,7 @@ impl App {
     }
 }
 
-fn main_button(ui: &mut Ui, t: &str) -> bool {
+pub fn main_button(ui: &mut Ui, t: &str) -> bool {
     let p = theme::of(ui);
     ui.add(Button::new(bold(t).color(p.on_accent)).fill(p.accent)).clicked()
 }

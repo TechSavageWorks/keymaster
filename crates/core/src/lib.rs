@@ -33,6 +33,7 @@ pub mod shells;
 pub mod slide;
 pub mod solid;
 pub mod thin;
+pub mod trial;
 
 pub use glam;
 pub use mesh::TriMesh;

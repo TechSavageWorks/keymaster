@@ -965,6 +965,8 @@ pub enum Done {
     /// The listed parts become one.
     Combined { ids: Vec<u64>, part: Box<Part>, note: String, again: Option<crate::joint::Again> },
     Saved(Result<PathBuf, String>),
+    /// A fit test, which says nothing about whether the parts are saved.
+    Tried(Result<PathBuf, String>),
     Failed(String),
     Update(Box<crate::update::State>),
     /// The natural parts of a surface, or nothing where the search failed.
@@ -1247,22 +1249,37 @@ pub enum Format {
 }
 
 /// Saves next to the target first, so a failed save never harms an existing file.
+/// Writes a file beside its final name first, so a failure never leaves half of one.
+fn write(to: &PathBuf, f: &dyn Fn(&mut std::fs::File) -> Result<(), String>) -> Result<(), String> {
+    let mut tmp = to.clone().into_os_string();
+    tmp.push(".part");
+    let tmp = PathBuf::from(tmp);
+    let r = std::fs::File::create(&tmp)
+        .map_err(|e| e.to_string())
+        .and_then(|mut h| f(&mut h).and_then(|_| h.sync_all().map_err(|e| e.to_string())))
+        .and_then(|_| std::fs::rename(&tmp, to).map_err(|e| e.to_string()));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// The strip and key of a fit test in one STL file, side by side as they are to be printed.
+pub fn save_trial(s: Settings, resin: bool, to: PathBuf) -> Done {
+    use keymaster_core::trial;
+    let made = trial::trial(&s, &trial::gaps(resin)).and_then(|t| {
+        let mut m = t.strip;
+        if let Some(k) = &t.key {
+            m.append(k);
+        }
+        write(&to, &|f| std::io::Write::write_all(f, &io::stl_bytes(&m)).map_err(|e| e.to_string()))
+    });
+    Done::Tried(made.map(|_| to).map_err(|e| format!("The fit test could not be saved: {e}")))
+}
+
 pub fn save(parts: Vec<Part>, format: Format, to: PathBuf) -> Done {
     let list: Vec<(String, &TriMesh)> = parts.iter().map(|p| (p.name.clone(), p.mesh())).collect();
     let colored: Vec<(String, &TriMesh, Option<&Coat>)> = parts.iter().map(|p| (p.name.clone(), p.mesh(), p.coat.as_deref())).collect();
-    let write = |to: &PathBuf, f: &dyn Fn(&mut std::fs::File) -> Result<(), String>| -> Result<(), String> {
-        let mut tmp = to.clone().into_os_string();
-        tmp.push(".part");
-        let tmp = PathBuf::from(tmp);
-        let r = std::fs::File::create(&tmp)
-            .map_err(|e| e.to_string())
-            .and_then(|mut h| f(&mut h).and_then(|_| h.sync_all().map_err(|e| e.to_string())))
-            .and_then(|_| std::fs::rename(&tmp, to).map_err(|e| e.to_string()));
-        if r.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        r
-    };
     let r = match format {
         Format::ThreeMf => write(&to, &|f| io::write_3mf_colored(f, &colored, true)),
         Format::Together => write(&to, &|f| io::write_3mf_colored(f, &colored, false)),

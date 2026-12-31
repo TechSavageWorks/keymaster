@@ -66,6 +66,7 @@ Keymaster is for sculptors, figure makers and hobbyists who print models in piec
 ### Keys
 
 - **For resin or filament:** one press sets the gap, the walls and the smallest key that prints well. For filament, set your nozzle size too.
+- **A fit test for your printer:** press **Find my gap** and print one small strip with six holes and a key. Try the key, click the hole that fits best, and every key from then on uses that gap. Resin and filament each keep their own.
 - **Three kinds:** pegs that are part of one side, loose dowels for both sides, or round pockets for magnets.
 - **Joints that move:** choose **Moving** and an arm, leg or head can be posed after printing. **Ball** bends every way, **Hinge** bends one way or both on a loose pin, **Turns only** keeps the look of the cut. Set how far it bends: two violet lines show what is cut away for that, and the line above **Cut** says how far it really gets before the parts meet.
 - **Six shapes:** square, round, hexagon, D-shape, slot and cross. All but round also stop parts from turning.
@@ -183,6 +184,13 @@ For filament printers that change colors.
 </details>
 
 <details>
+<summary>Finding the gap for your printer</summary>
+
+<img src="docs/images/fit-test.png" alt="The fit test window: three short steps, and six keys in holes with one to six dots, from 0.05 to 0.30 mm, with 0.15 mm chosen">
+
+</details>
+
+<details>
 <summary>Cut to fit a small printer</summary>
 
 <img src="docs/images/printer-light.png" alt="The sample dragon cut into 9 keyed parts that fit a 100 mm printer">
@@ -229,13 +237,14 @@ For filament printers that change colors.
 ## How to use
 
 - **Cut a part again:** click it, or pick it in the **Parts** list, and cut as before.
-- **Make parts easier to push together:** raise **Gap**. **For resin** starts at 0.1 mm on each side and **For filament** at 0.2 mm.
+- **Make parts easier to push together:** raise **Gap**. **For resin** starts at 0.1 mm on each side and **For filament** at 0.2 mm. To know for sure, print the fit test below.
 - **Check that it will print:** choose **For resin** or **For filament**, set **Nozzle** for filament, and press **Thin spots**. Red walls may not print. **Show me** takes you to each of them, and pointing at red measures the wall right there. Scaling the part up is the quickest fix.
 - **Resize or turn a part:** use **Scale** and **Turn 90°** under **Selected part**.
 - **Combine parts:** hold Ctrl and click the other parts, in the view or in the list, then press **Combine into one**. Shift+click in the list chooses everything in between.
 - **Drag a seam:** after clicking a part, point at the yellow line and drag it to where the cut should run. With **Paint** and **Outline**, press **Drag the seam** first. A dashed ring shows how much of the line follows; change that with **Follows**. Drag as many spots as you like: each one is a step to undo, and **Undo all dragging** takes them all back.
 - **Move a whole seam:** drag **Move seam**. To the right the part grows, to the left it shrinks.
 - **Use a key like the cut:** choose **Like the cut** under **Shape**. Where the cut is a ring or very narrow, ordinary keys or small rails go in instead.
+- **Find the gap for your printer:** press **Find my gap** under **Gap**, then **Save fit test**, and print the file with your usual settings. Try the key in each of the six holes, numbered by dots on the front. Press **Find my gap** again and click the one that goes in by hand without wobbling. With **Magnets**, the strip is for trying your own magnets.
 - **Shape a finished joint:** press **Edit a joint** and click its number. Under **Cut**, brush on either face; hold Shift to switch between **Raise** and **Carve**, and use **Restore brush** or **Restore all** to go back. Under **Edge**, drag any spot of the yellow line to move where both parts meet on the outside; **Follows** sets how much of the line comes along. Under **Keys**, drag a key, turn or widen it by its handles, click an empty spot to add one, and right-click one to remove it. White points move a side of the key and filled ones move its top, which gives the side a slope. Hold Shift to move only the edge you grabbed. A small dot adds a point, and a right-click takes one out. **Taper** and **Round corners** set all sides at once, and **Undo its reshaping** brings the plain key back. A joint that sinks into a pocket also has **Pocket**, with the same points on its rim and floor and with **Depth**, **Taper**, **Length**, **Width**, **Round corners** and **Gap**. **As it was cut** brings the first pocket back. Every change is in both parts right away, so just press **Done**. **Move the whole cut** takes the cut back and sets it up again.
 - **Make a limb that moves:** pick the part, choose **Moving** under **Keys**, then **Ball**, **Hinge** or **Turns only**, and set how far it **Bends**. After printing, glue the foot of the loose ball into one part and snap the ball into the other; for a hinge, push the pin through and glue only its ends. If a pose doesn't hold, lower **Play** under **More joint settings** and print the ball again.
 - **Make a part lie flat on the print bed:** choose the part, press **Flatten bottom** and move **Take off** until enough is green, then press **Flatten**. **From below** shows what touches the bed, **From the side** what comes off. Another side should be at the bottom? Turn the part first with **Turn 90°**.

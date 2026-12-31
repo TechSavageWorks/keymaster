@@ -162,6 +162,12 @@ tool printer
 bed 100 100 100
 cut
 list
+# The fit test: its window, its file, and the gap that fit.
+trial
+trial-save dist/fit.stl
+trial-fits 2
+shot dist/trial.png
+done
 # Walls too thin to print.
 nozzle 0.6
 thin 1
