@@ -84,7 +84,7 @@ const SNUG: f64 = 0.1;
 
 /// Whether a corner or an edge of `a` runs inside `b`, and not just under its surface. Two bars that
 /// cross have no corner in each other.
-fn sunk(a: &TriMesh, b: &TriMesh, tb: &Bvh) -> bool {
+pub(crate) fn sunk(a: &TriMesh, b: &TriMesh, tb: &Bvh) -> bool {
     let (room, tol) = (b.bounds(), tolerance(&a.bounds().union(b.bounds())).max(SNUG));
     let within = |p: &DVec3| p.cmpge(room.min).all() && p.cmple(room.max).all();
     let deep = |p: &DVec3| within(p) && tb.winding(b, *p) > 0 && !tb.within(b, *p, tol);

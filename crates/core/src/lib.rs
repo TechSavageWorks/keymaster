@@ -18,6 +18,7 @@ pub mod io;
 pub mod joints;
 pub mod laid;
 pub mod layout;
+pub mod meet;
 pub mod mesh;
 pub mod parts;
 pub mod picks;

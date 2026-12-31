@@ -8,6 +8,7 @@ mod flatten;
 mod folds;
 mod ink;
 mod joint;
+mod meet;
 mod model;
 mod natural;
 mod panels;

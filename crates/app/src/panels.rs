@@ -407,6 +407,14 @@ impl App {
         let active = !self.parts.is_empty() && self.busy.is_none() && self.also.is_empty();
         Panel::bottom("go").resizable(false).show_separator_line(false).frame(Frame::new().inner_margin(Margin { top: 10, ..Margin::ZERO })).show(ui, |ui| self.go(ui));
         ScrollArea::vertical().id_salt("tool").auto_shrink([false, false]).show(ui, |ui| {
+            if self.pair().is_some() {
+                ui.add_enabled_ui(self.busy.is_none(), |ui| {
+                    self.pair_settings(ui);
+                    ui.separator();
+                    self.key_settings(ui);
+                });
+                return;
+            }
             ui.add_enabled_ui(active, |ui| {
                 ui.label(bold("Choose how to cut").size(15.0));
                 let w = (ui.available_width() - 16.0) / 3.0;
@@ -1029,6 +1037,8 @@ impl App {
             (format!("{b}…"), pal.muted)
         } else if self.parts.is_empty() {
             ("Open a model to begin.".into(), pal.muted)
+        } else if let Some(two) = self.pair() {
+            (format!("Puts keys between {}.", crate::meet::names(two)), pal.good)
         } else if !self.also.is_empty() {
             ("Several parts are chosen. Combine them on the left, or click one to cut it.".into(), pal.muted)
         } else if self.tool == Tool::Printer {
@@ -1149,6 +1159,12 @@ impl App {
             let clear = Button::new(format!("{}  Clear", icon::X)).min_size(vec2(84.0, 42.0)).corner_radius(9);
             if ui.add_enabled(self.can_clear(), clear).on_hover_text("Start this cut over  (Esc)").clicked() {
                 self.clear();
+            }
+            if self.pair().is_some() {
+                if primary(ui, icon::PUZZLE_PIECE, "Key them together", self.busy.is_none()).clicked() {
+                    self.key_pair();
+                }
+                return;
             }
             if primary(ui, icon::SCISSORS, "Cut", self.can_cut()).on_hover_text("Enter").clicked() {
                 self.cut();

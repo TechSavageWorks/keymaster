@@ -464,6 +464,13 @@ fn run(a: &mut App, s: &mut Script, line: &str) {
         }
         "help" => a.dialog = Dialog::Help,
         "about" => a.dialog = Dialog::About,
+        // Keys between the two chosen parts, so many mm into each other.
+        "key-pair" => {
+            if n(1) > 0.0 {
+                a.prefs.meet = n(1);
+            }
+            a.key_pair();
+        }
         // Resizes all parts, or with `one` just the chosen one, to so many percent.
         "scale" => {
             (a.scale, a.scale_one) = (n(1), w.get(2) == Some(&"one"));
