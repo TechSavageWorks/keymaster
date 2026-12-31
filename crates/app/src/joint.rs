@@ -366,6 +366,54 @@ pub fn carried(k: &Kept, a: Part, b: Part, link: Arc<Link>, right: DVec3, epoch:
     Ok((o, p.parts, same))
 }
 
+/// A joint whose keys and gaps were made again.
+pub struct Refit {
+    pub parts: [Part; 2],
+    pub pins: Vec<TriMesh>,
+    pub link: Arc<Link>,
+    /// Keys that no longer fit.
+    pub lost: usize,
+}
+
+/// After both parts were resized: the gap goes back to what it was before, magnets keep their
+/// real size, and keys get at least as thick as prints. None where there is no gap to keep.
+pub fn refit(a: Part, b: Part, link: &Arc<Link>, by: f64) -> Result<Option<Refit>, String> {
+    let c = &link.contact;
+    if c.joints.is_empty() && c.face.sunk.is_none() && c.face.fill.is_none() && c.face.relief.is_none() {
+        return Ok(None);
+    }
+    let mut o = open(a.clone(), b.clone(), link.clone(), DVec3::X, 0)?;
+    let s = &mut o.settings;
+    s.gap /= by;
+    if s.kind == Kind::Magnet {
+        (s.magnet_width, s.magnet_height) = (s.magnet_width / by, s.magnet_height / by);
+    }
+    for j in o.wished.iter_mut().filter(|j| j.rail == 0.0) {
+        match s.kind {
+            Kind::Magnet => (j.width, j.length) = (s.magnet_width, s.magnet_height),
+            _ => j.width = j.width.max(s.smallest),
+        }
+    }
+    match &mut o.form {
+        Some(f) => f.gap /= by,
+        None if c.face.sunk.is_some() || c.face.fill.is_some() => return Err("The pocket here can't be made again.".into()),
+        None => {}
+    }
+    o.reshape();
+    // What no longer fits where it was may still fit somewhere else, or as a smaller kind.
+    let good = |l: &[Joint]| l.iter().filter(|j| j.problem.is_none()).count();
+    let had = good(&c.joints);
+    if good(&o.joints) < had {
+        let fresh = joints::place(&o.bench.whole, &o.bench.tree, std::slice::from_ref(&o.face), &o.settings);
+        if good(&fresh) > good(&o.joints) {
+            (o.wished, o.joints) = (fresh.clone(), fresh);
+        }
+    }
+    let p = build(o.change(), link, [&a, &b])?;
+    let has = good(&p.made.joints);
+    Ok(Some(Refit { parts: p.parts, pins: p.pins, link: p.link, lost: had.saturating_sub(has) }))
+}
+
 /// The joint nearest to a spot, opened.
 #[cfg(test)]
 pub fn opened(parts: &[Part], near: DVec3) -> Box<Open> {

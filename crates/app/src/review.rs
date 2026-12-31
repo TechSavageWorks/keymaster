@@ -3,7 +3,8 @@
 //! and a picture of both sides of each cut to `<folder>/<model>/`. CASES picks the kinds of cut
 //! (plane, part, area, blob, slice, printer), MOST how many of each, PICTURES=0 leaves pictures out.
 //! EDIT=1 also changes every joint by hand afterwards, twice, and measures the parts again.
-//! EDIT=edge only moves the outer edges.
+//! EDIT=edge only moves the outer edges. RESIZE=0.6 also resizes all parts together and says what
+//! became of them.
 //!
 //! Everything is measured on the finished parts, keys included, with code of its own, so that it
 //! doesn't repeat what the cut believed while it was planned.
@@ -80,6 +81,28 @@ impl<'a> Solid<'a> {
     fn far(&self, p: DVec3) -> f64 {
         self.tree.nearest(self.m, p).map_or(f64::INFINITY, |h| h.p.distance(p))
     }
+}
+
+/// Resizes finished parts and measures them again.
+fn resized(parts: &[Part], by: f64, whole: f64) -> String {
+    let t = Instant::now();
+    let lap = |l: &[&Part]| (0..l.len()).flat_map(|i| (0..i).map(move |j| (i, j))).map(|(i, j)| keymaster_core::solid::common(l[i].mesh(), l[j].mesh()).map_or(0.0, |m| m.volume())).sum::<f64>();
+    let model::Done::Resized { parts: new, warn, .. } = crate::resize::resized(parts.to_vec(), by) else { return "NOT RESIZED".into() };
+    let secs = t.elapsed().as_secs_f64();
+    let real = |l: &[Part]| -> Vec<Part> { l.iter().filter(|p| !p.pin).cloned().collect() };
+    let (old, now) = (real(parts), real(&new));
+    let open = new.iter().filter(|p| !p.mesh().health().closed() || p.mesh().volume() <= 0.0).count();
+    let (was, is) = (lap(&old.iter().collect::<Vec<_>>()) * by.powi(3), lap(&now.iter().collect::<Vec<_>>()));
+    let gaps = |l: &[Part]| {
+        let mut g: Vec<String> = crate::joint::find(l).iter().filter(|s| !s.link.contact.joints.is_empty()).map(|s| format!("{:.2}", s.link.contact.settings.gap)).collect();
+        g.sort();
+        g.join(" ")
+    };
+    let one = match model::combine(now, &Beside::default()) {
+        model::Done::Combined { part, .. } => part.mesh().volume() / (whole * by.powi(3)) - 1.0,
+        _ => f64::NAN,
+    };
+    format!("resized {by}: {secs:.1}s, OPEN {open}, in each other {was:.3} then {is:.3}, gaps {} then {}, again one {one:+.4}, {}", gaps(parts), gaps(&new), warn.unwrap_or_default())
 }
 
 /// Spots spread over a surface: the middle of about `n` triangles, largest counted most.
@@ -724,6 +747,9 @@ pub fn run(args: &[String]) {
                     }
                     if pictures {
                         picture(s, &plan, &parts, &dir.join(format!("{}-{}.png", c.tool, c.what.replace(' ', "_"))));
+                    }
+                    if let Some(by) = std::env::var("RESIZE").ok().and_then(|b| b.parse::<f64>().ok()) {
+                        seen.warnings.push(resized(&parts, by, s.m.volume()));
                     }
                     let edited = std::env::var("EDIT").is_ok().then(|| {
                         let (parts, words) = crate::joint::tried(parts, count, true);

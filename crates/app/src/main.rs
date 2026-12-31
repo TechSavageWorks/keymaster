@@ -12,6 +12,7 @@ mod model;
 mod natural;
 mod panels;
 mod render;
+mod resize;
 mod review;
 mod script;
 mod several;

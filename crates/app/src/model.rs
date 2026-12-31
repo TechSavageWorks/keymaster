@@ -965,6 +965,8 @@ pub enum Done {
     /// The listed parts become one.
     Combined { ids: Vec<u64>, part: Box<Part>, note: String, again: Option<crate::joint::Again> },
     Saved(Result<PathBuf, String>),
+    /// All parts in another size, in their order, with what to say about it.
+    Resized { parts: Vec<Part>, said: String, warn: Option<String> },
     /// A fit test, which says nothing about whether the parts are saved.
     Tried(Result<PathBuf, String>),
     Failed(String),
@@ -1216,26 +1218,39 @@ pub fn flattened(p: &Part, f: &Flat) -> Done {
 }
 
 pub fn transform(p: &Part, m: DAffine3) -> Done {
-    let mut q = Part::new(p.name.clone(), p.color, p.mesh().transformed(&m));
-    // Its triangles stay in the same order.
-    q.coat = p.coat.clone();
-    q.spread = m.transform_vector3(p.spread);
-    q.pin = p.pin;
-    q.places = p.places.iter().map(|k| k.transformed(&m)).collect();
-    q.keys = p.keys.iter().map(|k| Arc::new(k.transformed(&m))).collect();
-    q.seams = p.seams.iter().map(|s| Arc::new(s.transformed(&m))).collect();
-    q.of = p.of;
-    q.links = p
-        .links
-        .iter()
-        .map(|l| {
-            let seam = p.seams.iter().position(|s| Arc::ptr_eq(s, &l.seam)).map_or_else(|| Arc::new(l.seam.transformed(&m)), |i| q.seams[i].clone());
-            let key = |k: &Arc<TriMesh>| p.keys.iter().position(|o| Arc::ptr_eq(o, k)).map_or_else(|| Arc::new(k.transformed(&m)), |i| q.keys[i].clone());
-            let rings = l.rings.iter().map(|r| r.iter().map(|v| m.transform_point3(*v)).collect()).collect();
-            Arc::new(Link { contact: l.contact.transformed(&m), seam, keys: l.keys.iter().map(key).collect(), rings: Arc::new(rings) })
-        })
-        .collect();
-    Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "", was_cut: false }
+    Done::Replaced { id: p.id, parts: transformed(std::slice::from_ref(p), m), warnings: vec![], what: "", was_cut: false }
+}
+
+/// The same parts somewhere else or of another size, in the same order. What they shared they
+/// still share.
+pub fn transformed(parts: &[Part], m: DAffine3) -> Vec<Part> {
+    let mut seams: HashMap<*const Seam, Arc<Seam>> = HashMap::new();
+    let mut keys: HashMap<*const TriMesh, Arc<TriMesh>> = HashMap::new();
+    let mut links: HashMap<*const Link, Arc<Link>> = HashMap::new();
+    let mut out = Vec::new();
+    for p in parts {
+        let mut seam = |s: &Arc<Seam>| seams.entry(Arc::as_ptr(s)).or_insert_with(|| Arc::new(s.transformed(&m))).clone();
+        let mut key = |k: &Arc<TriMesh>| keys.entry(Arc::as_ptr(k)).or_insert_with(|| Arc::new(k.transformed(&m))).clone();
+        let mut q = Part::new(p.name.clone(), p.color, p.mesh().transformed(&m));
+        // Its triangles stay in the same order.
+        q.coat = p.coat.clone();
+        q.spread = m.transform_vector3(p.spread);
+        q.visible = p.visible;
+        q.pin = p.pin;
+        q.of = p.of;
+        q.places = p.places.iter().map(|k| k.transformed(&m)).collect();
+        q.keys = p.keys.iter().map(&mut key).collect();
+        q.seams = p.seams.iter().map(&mut seam).collect();
+        for l in &p.links {
+            let new = links.entry(Arc::as_ptr(l)).or_insert_with(|| {
+                let rings = l.rings.iter().map(|r| r.iter().map(|v| m.transform_point3(*v)).collect()).collect();
+                Arc::new(Link { contact: l.contact.transformed(&m), seam: seam(&l.seam), keys: l.keys.iter().map(&mut key).collect(), rings: Arc::new(rings) })
+            });
+            q.links.push(new.clone());
+        }
+        out.push(q);
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
