@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "keymaster"
-version = "2.27.0"
+version = "2.28.0"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -1808,7 +1808,7 @@ dependencies = [
 
 [[package]]
 name = "keymaster-core"
-version = "2.27.0"
+version = "2.28.0"
 dependencies = [
  "glam",
  "image",

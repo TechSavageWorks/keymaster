@@ -104,7 +104,7 @@ mod tests {
     /// a little less than the gap nothing touches, and by a little more it does.
     #[test]
     fn gaps_stay_as_wide() {
-        for (kind, shape) in [(Kind::Peg, Shape::Square), (Kind::Peg, Shape::Cut)] {
+        for (kind, shape) in [(Kind::Peg, Shape::Square), (Kind::Peg, Shape::Cut), (Kind::Peg, crate::own::star())] {
             for by in [0.5, 2.0] {
                 let s = Settings { kind, shape, ..Settings::default() };
                 let (own, _, warn) = three(&s, by);

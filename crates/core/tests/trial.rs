@@ -1,14 +1,22 @@
 //! The fit test: it has to print, and its gaps have to be the ones it says.
 
-use keymaster_core::glam::{DMat3, DVec3};
+use keymaster_core::glam::{DMat3, DVec2, DVec3};
 use keymaster_core::joints::{Kind, Settings, Shape, FILAMENT, RESIN};
+use keymaster_core::own::{plain, Own};
 use keymaster_core::solid::common;
 use keymaster_core::trial::{gaps, trial, TRIES};
 use keymaster_core::TriMesh;
+use std::f64::consts::TAU;
 
 fn settings(kind: Kind, shape: Shape, resin: bool) -> Settings {
     let m = if resin { RESIN } else { FILAMENT };
     Settings { kind, shape, gap: m.gap, wall: m.wall, smallest: m.smallest, taper: 0.0, ..Settings::default() }
+}
+
+/// A star, as it comes from a file.
+fn star() -> Shape {
+    let l: Vec<DVec2> = (0..10).map(|i| DVec2::from_angle(TAU * i as f64 / 10.0) * if i % 2 == 0 { 7.0 } else { 3.5 }).collect();
+    Shape::Own(Own::new(&plain(&l).unwrap().0))
 }
 
 /// The key turned over and put into a socket, moved sideways and held just off the bottom.
@@ -31,7 +39,7 @@ fn every_gap_is_what_it_says() {
     for resin in [true, false] {
         let gaps = gaps(resin);
         assert!(gaps.windows(2).all(|g| g[1] > g[0]));
-        for (kind, shape) in [(Kind::Peg, Shape::Square), (Kind::Peg, Shape::DShape), (Kind::Dowel, Shape::Round), (Kind::Peg, Shape::Slot), (Kind::Peg, Shape::Cross), (Kind::Peg, Shape::Hex), (Kind::Peg, Shape::Cut)] {
+        for (kind, shape) in [(Kind::Peg, Shape::Square), (Kind::Peg, Shape::DShape), (Kind::Dowel, Shape::Round), (Kind::Peg, Shape::Slot), (Kind::Peg, Shape::Cross), (Kind::Peg, Shape::Hex), (Kind::Peg, Shape::Cut), (Kind::Peg, star())] {
             let t = trial(&settings(kind, shape, resin), &gaps).unwrap();
             let key = t.key.unwrap();
             for m in [&t.strip, &key] {

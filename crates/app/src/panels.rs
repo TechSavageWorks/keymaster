@@ -2,6 +2,7 @@
 
 use crate::joint::Next;
 use crate::app::{App, BrushKind, Dialog, Tool, KINDS, STYLES, SHAPES};
+use crate::own::OWN;
 use crate::model::{bounds, Fit, Format};
 use crate::theme::{self, bold, heading, hint, icon_button, number, primary, row, segmented, slider, PARTS};
 use crate::update;
@@ -864,17 +865,28 @@ impl App {
             c |= row(ui, "Width", "Diameter of the magnet", |ui| two(ui, &mut self.prefs.magnet_width, 1.0..=40.0, 0.1, "mm"));
             c |= row(ui, "Thickness", "", |ui| two(ui, &mut self.prefs.magnet_height, 0.5..=20.0, 0.1, "mm"));
         } else {
+            let mut ask = false;
             c |= row(ui, "Shape", "Every shape but Round also stops parts turning", |ui| {
                 let mut ch = false;
-                ComboBox::from_id_salt("shape").width(118.0).selected_text(SHAPES[self.prefs.shape as usize % SHAPES.len()].1).show_ui(ui, |ui| {
+                ComboBox::from_id_salt("shape").width(118.0).selected_text(if self.prefs.shape == OWN { "Your own" } else { SHAPES[self.prefs.shape as usize % SHAPES.len()].1 }).show_ui(ui, |ui| {
                     for (i, s) in SHAPES.iter().enumerate() {
                         ch |= ui.selectable_value(&mut self.prefs.shape, i as u8, s.1).changed();
+                    }
+                    if ui.selectable_value(&mut self.prefs.shape, OWN, "Your own…").changed() {
+                        ask = self.prefs.own.is_empty();
+                        ch = !ask;
                     }
                 });
                 ch
             });
+            if self.prefs.shape == OWN {
+                self.own_shape_settings(ui);
+            }
+            if ask {
+                self.ask_own_shape();
+            }
         }
-        let cut = kind != Kind::Magnet && SHAPES[self.prefs.shape as usize % SHAPES.len()].0 == keymaster_core::joints::Shape::Cut;
+        let cut = kind != Kind::Magnet && self.prefs.key_shape() == keymaster_core::joints::Shape::Cut;
         if cut {
             hint(ui, "One large key with the outline of the cut. It goes in only one way round. Where the cut is a ring or very narrow, ordinary keys go in.");
             c |= row(ui, "Height", "How far it reaches into the other part. Less where that is thin.", |ui| two(ui, &mut self.prefs.plug_height, 0.8..=40.0, 0.1, "mm"));

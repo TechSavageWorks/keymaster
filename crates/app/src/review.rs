@@ -4,7 +4,7 @@
 //! (plane, part, area, blob, slice, printer), MOST how many of each, PICTURES=0 leaves pictures out.
 //! EDIT=1 also changes every joint by hand afterwards, twice, and measures the parts again.
 //! EDIT=edge only moves the outer edges. RESIZE=0.6 also resizes all parts together and says what
-//! became of them.
+//! became of them. SHAPE=cut or star sets the shape of the keys.
 //!
 //! Everything is measured on the finished parts, keys included, with code of its own, so that it
 //! doesn't repeat what the cut believed while it was planned.
@@ -721,7 +721,11 @@ pub fn run(args: &[String]) {
                 }
                 let (mut k, set) = settings(count);
                 if std::env::var("RECESS").as_deref() == Ok("0") { k.recess = 0.0 }
-                if std::env::var("SHAPE").as_deref() == Ok("cut") { k.shape = Shape::Cut }
+                match std::env::var("SHAPE").as_deref() {
+                    Ok("cut") => k.shape = Shape::Cut,
+                    Ok("star") => k.shape = crate::own::star(),
+                    _ => {}
+                }
                 if std::env::var("KEYS").as_deref() == Ok("0") { k.kind = Kind::None }
                 if let Ok(style) = std::env::var("MOVING") {
                     use keymaster_core::hinge::Style;
