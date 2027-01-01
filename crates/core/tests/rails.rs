@@ -137,3 +137,29 @@ fn a_roomy_face_gets_no_rail() {
         assert!(!j.is_empty() && j.iter().all(|j| j.rail == 0.0));
     }
 }
+
+/// A hip: the leg meets the body at a small block and at a long thin plate beside it. The plate is
+/// the larger face, but the block has more room round the rail.
+#[test]
+fn a_rail_goes_where_there_is_the_most_room() {
+    let b = |a: [f64; 3], b: [f64; 3]| box_mesh(DVec3::from_array(a), DVec3::from_array(b));
+    let body = b([-20.0, -20.0, -15.0], [20.0, 20.0, 0.0]);
+    let leg = [b([-1.7, -1.7, -1.0], [1.7, 1.7, 9.0]), b([3.0, -9.0, -1.0], [4.9, 9.0, 9.0]), b([-1.7, -9.0, 8.0], [4.9, 9.0, 20.0])];
+    let s = fine(solid::combine(&body, &leg, &[]).unwrap(), 2.0);
+    let mut on: Vec<bool> = (0..s.m.t.len()).map(|t| s.m.centroid(t).z > 1e-6).collect();
+    let s = s.held(&mut on, true).map_or(s, |(finer, _)| finer);
+    let (p, _) = cut_painted(&s, &s.seam_moved(&on, 1, 0.0)).unwrap();
+    assert!(p.parts.len() == 2 && p.faces.len() == 2);
+    for k in materials() {
+        let j = joints::place(&s.m, &s.tree, &p.faces, &k);
+        assert!(!j.is_empty() && j.iter().all(|j| j.rail > 0.0), "{j:?}");
+        for j in &j {
+            let at = p.faces[j.face].frame.at(j.at, 0.0);
+            assert!(at.x.abs() < 1.7 && at.y.abs() < 1.7, "it is on the plate: {at}");
+        }
+        let b = built(&p, &j, &k);
+        assert!(shared(&b.parts[0], &b.parts[1]) < 1e-3, "they run into each other");
+        let whole = solid::rejoin(&b.parts.iter().collect::<Vec<_>>(), &b.seams.iter().collect::<Vec<_>>()).unwrap();
+        near(whole.volume(), s.m.volume(), s.m.volume() * 3e-4, "volume");
+    }
+}

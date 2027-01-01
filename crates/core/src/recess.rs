@@ -7,10 +7,11 @@
 //! side as on the other wherever there is room for that, or its floor would look warped.
 
 use crate::bvh::Bvh;
-use crate::cap;
+use crate::cap::{self, signed_area};
 use crate::cut::{CutFace, Pieces};
 use crate::dent;
 use crate::mesh::{TriMesh, NONE};
+use crate::joints::same_parts;
 use crate::pocket::pocket;
 use crate::shells::tolerance;
 use glam::DVec3;
@@ -61,6 +62,8 @@ const PLAIN: f64 = 2.2;
 const PARTLY: f64 = 1.2;
 /// How much of the full depth a spot has to ask for to get it.
 const WANTED: f64 = 0.25;
+/// From this share of a face on, what goes in counts as all of it.
+const WHOLE: f64 = 0.7;
 
 fn smooth(x: f64, (from, to): (f64, f64)) -> f64 {
     let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
@@ -83,23 +86,48 @@ pub fn larger(depth: f64) -> f64 {
 /// Lets the parts of a cut into each other, so their edges are sturdy and they line up. `m` is the
 /// model before the cut.
 pub fn recess(p: &mut Pieces, m: &TriMesh, tree: &Bvh, r: &Recess) {
-    (0..p.faces.len()).for_each(|i| {
-        recess_at(p, i, m, tree, r);
-    });
+    // What goes in over only part of a face leaves a step in the middle of it. Where the same two
+    // parts already sit in each other somewhere else, that is worse than none.
+    let size = |f: &CutFace| f.outline.iter().map(|l| signed_area(l)).sum::<f64>().abs();
+    let mut halves = Vec::new();
+    let mut sits: Vec<(usize, f64)> = Vec::new();
+    for i in 0..p.faces.len() {
+        let all = size(&p.faces[i]);
+        if let Some(done) = sunk(p, i, m, tree, r) {
+            if size(&done.0) < all * WHOLE {
+                halves.push((i, all));
+            } else {
+                sits.push((i, all));
+                set(p, i, done);
+            }
+        }
+    }
+    for (i, all) in halves {
+        if !sits.iter().any(|(k, other)| *other > all * 0.5 && same_parts(&p.faces[*k], &p.faces[i])) {
+            recess_at(p, i, m, tree, r);
+        }
+    }
 }
 
 /// The same for one face. Says whether there was room for it.
 pub fn recess_at(p: &mut Pieces, i: usize, m: &TriMesh, tree: &Bvh, r: &Recess) -> bool {
+    sunk(p, i, m, tree, r).map(|done| set(p, i, done)).is_some()
+}
+
+/// A face with one part let into the other, and both parts.
+fn sunk(p: &Pieces, i: usize, m: &TriMesh, tree: &Bvh, r: &Recess) -> Option<(CutFace, TriMesh, TriMesh)> {
     let f = &p.faces[i];
     if f.a == f.b {
-        return false;
+        return None;
     }
     // Thin and leaning edges get a wall that starts right at the seam.
     let done = if f.flat || f.outline.len() != 1 { None } else { one(f, &p.parts[f.a], &p.parts[f.b], m, tree, r) };
-    let Some((face, a, b)) = done.or_else(|| pocket(p, i, r)) else { return false };
+    done.or_else(|| pocket(p, i, r))
+}
+
+fn set(p: &mut Pieces, i: usize, (face, a, b): (CutFace, TriMesh, TriMesh)) {
     (p.parts[face.a], p.parts[face.b]) = (a, b);
     p.faces[i] = face;
-    true
 }
 
 /// The triangles of a part that make up a cut face.
