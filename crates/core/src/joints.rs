@@ -568,6 +568,17 @@ fn wanted(s: &Settings, j: &Joint) -> (f64, f64) {
 /// gap and the taper take up.
 const ALONG: f64 = 0.996;
 
+/// How many of the faces between two parts are compared at once when one of them is to get a rail.
+const RIVALS: usize = 4;
+
+/// Radius of the largest circle on a cut face.
+fn roomiest(f: &CutFace) -> f64 {
+    const GRID: usize = 32;
+    let (lo, hi) = f.outline[0].iter().fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |a, p| (a.0.min(*p), a.1.max(*p)));
+    let at = |k: usize| lo + (hi - lo) * DVec2::new((k % GRID) as f64 + 0.5, (k / GRID) as f64 + 0.5) / GRID as f64;
+    (0..GRID * GRID).map(|k| cap::clearance(at(k), &f.outline)).fold(0.0, f64::max)
+}
+
 /// Finds places for keys on every cut face. `skin` is the solid before it was cut.
 pub fn place(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], s: &Settings) -> Vec<Joint> {
     if s.kind == Kind::None {
@@ -610,15 +621,25 @@ pub fn place(skin: &TriMesh, tree: &Bvh, faces: &[CutFace], s: &Settings) -> Vec
             }
         }
     }
-    // Small parts need something to line them up too. The largest face with room for a rail gets it.
+    // Small parts need something to line them up too. Of all spots where two parts meet, the one
+    // with the widest rail and the most room round it gets one: the block in the middle of a hip,
+    // not the thin plate beside it, however long that is.
     let size = |i: usize| (0..faces[i].skin.t.len()).map(|t| faces[i].skin.cross(t).length()).sum::<f64>();
     let mut bare: Vec<(f64, usize)> = (0..faces.len()).filter(|&i| faces[i].keys && !kept.iter().any(|j| same_parts(&faces[j.face], &faces[i]))).map(|i| (size(i), i)).collect();
     bare.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, i) in bare {
-        if !kept.iter().any(|j| same_parts(&faces[j.face], &faces[i])) {
-            let rails = rails::place(skin, tree, &faces[i], i, s);
-            if !rails.iter().any(|r| kept.iter().any(|k| crossing(faces, k, r, s))) {
+    while let Some(&(_, first)) = bare.first() {
+        let (own, rest): (Vec<_>, Vec<_>) = bare.into_iter().partition(|b| same_parts(&faces[b.1], &faces[first]));
+        bare = rest;
+        for some in own.chunks(RIVALS) {
+            let best = some
+                .par_iter()
+                .map(|&(_, i)| (rails::place(skin, tree, &faces[i], i, s), i))
+                .filter(|(l, _)| !l.is_empty() && !l.iter().any(|r| kept.iter().any(|k| crossing(faces, k, r, s))))
+                .map(|(l, i)| (l[0].width * roomiest(&faces[i]), l))
+                .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1[0].face.cmp(&a.1[0].face)));
+            if let Some((_, rails)) = best {
                 kept.extend(rails);
+                break;
             }
         }
     }

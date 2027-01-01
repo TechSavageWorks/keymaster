@@ -148,7 +148,8 @@ fn a_sturdy_edge_gets_no_recess() {
 /// Cuts a post off a block it stands on, with a pocket.
 fn posted(m: TriMesh, top: impl Fn(DVec3) -> bool) -> (Surface, Pieces) {
     let s = Surface::new(m);
-    let on = mask(&s, top);
+    let mut on = mask(&s, top);
+    let s = s.held(&mut on, true).map_or(s, |(finer, _)| finer);
     let (mut p, _) = cut_painted(&s, &s.seam_moved(&on, 1, 0.0)).unwrap();
     recess(&mut p, &s.m, &s.tree, &Recess { depth: 1.2, gap: 0.1, wall: 1.0 });
     p.parts.iter().for_each(|m| assert_solid(m, "part"));
@@ -345,4 +346,24 @@ fn a_hair_of_overlap_is_left_alone() {
     let (mut p, _) = cut_painted(&s, &s.seam_field(&on, 14)).unwrap();
     seat(&mut p);
     assert!(p.faces.is_empty());
+}
+
+/// Where only half of a face has room, a pocket ends in the middle of it with a step. Next to a spot
+/// where the same parts already sit in each other that one is left out, and on its own it stays.
+#[test]
+fn no_half_pocket_beside_a_whole_one() {
+    let body = block([-20.0, -20.0, -15.0], [20.0, 20.0, 0.0]);
+    let (post, plate, over) = (block([-5.0, -4.0, -1.0], [5.0, 4.0, 9.0]), block([8.0, -6.0, -1.0], [12.0, 6.0, 9.0]), block([-5.0, -6.0, 8.0], [12.0, 6.0, 20.0]));
+    // Below one end of the plate the body is hollow.
+    let hollow = block([6.0, 1.5, -6.0], [14.0, 12.0, -0.6]);
+    let sunk = |legs: &[TriMesh]| {
+        let whole = solid::combine(&solid::combine(&body, legs, &[]).unwrap(), &[], std::slice::from_ref(&hollow)).unwrap();
+        let (_, p) = posted(whole, |c| c.z > 0.01);
+        assert!(p.parts.len() == 2 && shared(&p.parts[0], &p.parts[1]) < 1e-3, "they run into each other");
+        let mut l: Vec<(bool, bool)> = p.faces.iter().map(|f| (f.frame.at(f.outline[0][0], 0.0).x > 7.0, f.fill.is_some())).collect();
+        l.sort();
+        l
+    };
+    assert_eq!(sunk(&[post, plate.clone(), over]), [(false, true), (true, false)]);
+    assert_eq!(sunk(&[plate]), [(true, true)]);
 }
