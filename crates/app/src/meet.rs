@@ -63,7 +63,7 @@ pub fn keyed(a: Part, b: Part, k: &Settings, deep: f64, on_top: bool, beside: &B
     let n = joints.iter().filter(|j| j.problem.is_none()).count();
     let rings = pieces.faces.iter().flat_map(|f| f.seam()).collect();
     let mut plan = Plan::of(s, pieces, joints, k.clone(), rings, if free { Fit::Slides } else { Fit::Stuck });
-    plan.lay_out(whole.spread, beside);
+    plan.lay_out(whole.spread, beside, false);
     let (mut parts, warnings) = model::finish(&whole, &plan, beside);
     for (p, was) in parts.iter_mut().zip([&a, &b]) {
         (p.id, p.name, p.color, p.visible) = (was.id, was.name.clone(), was.color, true);

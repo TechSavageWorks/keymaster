@@ -51,6 +51,13 @@ const FIRM: f64 = 1.0;
 const ROUND: f64 = 0.9;
 const SURE: f64 = 3.0;
 const LEFT: f64 = 0.02;
+/// More of the surface than this is no first guess while a joint takes less.
+const HALF: f64 = 0.5;
+/// This share of a pick has to lie in the next larger one, and in the one a click took first for
+/// what is offered as smaller. Something small that stands across the edge of a part is still
+/// worth having.
+const WITHIN: f64 = 0.9;
+const MOSTLY: f64 = 0.5;
 
 /// One thing a click can take.
 pub struct Pick {
@@ -87,6 +94,8 @@ pub struct Picks {
     first: Vec<Option<u32>>,
     /// Largest share of this surface that is a part and not the body.
     most: f64,
+    /// How much surface each patch has.
+    size: Vec<f64>,
 }
 
 impl Picks {
@@ -197,7 +206,7 @@ impl Picks {
         first.iter_mut().flatten().for_each(|i| *i = to[*i as usize]);
         let mut sorted: Vec<(u32, Pick)> = to.into_iter().zip(all).collect();
         sorted.sort_by_key(|p| p.0);
-        Picks { natural, areas: areas.on(vec![]), all: sorted.into_iter().map(|p| p.1).collect(), first, most }
+        Picks { natural, areas: areas.on(vec![]), all: sorted.into_iter().map(|p| p.1).collect(), first, most, size }
     }
 
     pub fn all(&self) -> &[Pick] {
@@ -221,8 +230,33 @@ impl Picks {
             let half = self.all[list[f]].half();
             (f + 1..list.len()).find(|&i| half && self.all[list[i]].neck.is_some()).filter(|&i| self.all[list[i]].share < self.most).unwrap_or(f)
         };
-        let first = first.map(whole).or_else(joint)?;
-        Some((list, first))
+        // Half a robot with the arm that was clicked is no first guess, its arm is.
+        let less = |f: usize| if self.all[list[f]].share > HALF { joint().filter(|&j| self.all[list[j]].share < HALF).unwrap_or(f) } else { f };
+        let first = first.map(whole).map(less).or_else(joint)?;
+        // From there every step up has all of the one before it, and every step down is part of it.
+        let mut out = vec![list[first]];
+        for &i in &list[first + 1..] {
+            if self.within(out[out.len() - 1], i) >= WITHIN {
+                out.push(i);
+            }
+        }
+        let mut below = vec![list[first]];
+        for &i in list[..first].iter().rev() {
+            if self.within(i, below[below.len() - 1]) >= MOSTLY {
+                below.push(i);
+            }
+        }
+        let at = below.len() - 1;
+        below.reverse();
+        below.extend(&out[1..]);
+        Some((below, at))
+    }
+
+    /// How much of the smaller of two picks lies in the larger one.
+    fn within(&self, small: usize, large: usize) -> f64 {
+        let on = &self.all[small].on;
+        let own = |also: &dyn Fn(usize) -> bool| (0..on.len()).filter(|&p| on[p] && also(p)).map(|p| self.size[p]).sum::<f64>();
+        own(&|p| self.all[large].on[p]) / own(&|_| true).max(1e-300)
     }
 
     /// Whether these are the picks of a surface, however its triangles were divided since.

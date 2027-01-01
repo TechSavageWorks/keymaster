@@ -257,3 +257,28 @@ fn a_level_face_stays_whole_between_two_posts() {
         assert!(took < 1e-3, "at {by} the posts take {took:.2} mm2 of the face below them");
     }
 }
+
+/// Going bigger spreads from what was clicked, and going smaller stays in it. The first guess is
+/// never half of the model when the arm that was clicked has a joint of its own.
+#[test]
+fn bigger_and_smaller_stay_round_the_click() {
+    for (name, m) in [("robot", robot()), ("trooper", trooper()), ("figure", figure())] {
+        let m = Model::new(Surface::new(repair(m).0));
+        let area = |on: &dyn Fn(usize) -> bool| (0..m.s.m.t.len()).filter(|&t| on(t)).map(|t| m.s.m.cross(t).length()).sum::<f64>();
+        let masks: Vec<Vec<bool>> = (0..m.picks.all().len()).map(|i| m.mask(i)).collect();
+        let mut steps = 0;
+        for t in (0..m.s.m.t.len()).step_by(m.s.m.t.len() / 150 + 1) {
+            let Some((list, first)) = m.picks.at(&m.s, m.s.m.centroid(t), m.s.m.normal(t), t) else { continue };
+            for (k, w) in list.windows(2).enumerate() {
+                let (a, b) = (&masks[w[0]], &masks[w[1]]);
+                let within = area(&|t| a[t] && b[t]) / area(&|t| a[t]);
+                assert!(within > if k >= first { 0.85 } else { 0.45 }, "{name}: step {k} of {list:?} keeps {within:.2} at {}", m.s.m.centroid(t));
+                steps += 1;
+            }
+            let share = |i: usize| m.picks.all()[i].share;
+            let joint = list.iter().any(|&i| m.picks.all()[i].neck.is_some() && share(i) < 0.5 && share(i) > 0.02);
+            assert!(!joint || share(list[first]) <= 0.5, "{name}: half of it at {}", m.s.m.centroid(t));
+        }
+        assert!(steps > 20, "{name}: {steps}");
+    }
+}

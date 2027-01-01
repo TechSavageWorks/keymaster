@@ -68,7 +68,7 @@ pub fn cut_with(a: Part, b: Part, k: &Settings, keep: bool, stays: bool, beside:
     let joints = joints::place(&a.surf.m, &a.surf.tree, &c.pieces.faces, k);
     let keys = joints.iter().filter(|j| j.problem.is_none()).count();
     let mut plan = Plan::of(a.surf.clone(), c.pieces, joints, k.clone(), c.rings, if free { Fit::Slides } else { Fit::Stuck });
-    plan.lay_out(a.spread, beside);
+    plan.lay_out(a.spread, beside, false);
     let n = plan.pieces.parts.len();
     // The part that stays where it is keeps its name.
     let main = plan.pieces.positive.iter().position(|p| !p).unwrap_or(0);
