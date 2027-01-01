@@ -615,7 +615,7 @@ fn in_turn(from: &Part, name: &str, dir: &Path, smooth: usize, most: usize, pict
         let t = Instant::now();
         let done = model::guarded(|| {
             let mut plan = model::plan(&s, &spec, &k)?;
-            plan.lay_out(DVec3::ZERO, &Beside::default());
+            plan.lay_out(DVec3::ZERO, &Beside::default(), false);
             let (parts, warnings) = model::finish(&body, &plan, &Beside::default());
             let secs = t.elapsed().as_secs_f64();
             let mut seen = measure(&s, &plan, &parts, warnings);
@@ -815,7 +815,7 @@ pub fn run(args: &[String]) {
                 let t = Instant::now();
                 let done = model::guarded(|| {
                     let mut plan = model::plan(s, &c.spec, &k)?;
-                    plan.lay_out(DVec3::ZERO, &Beside::default());
+                    plan.lay_out(DVec3::ZERO, &Beside::default(), false);
                     let (parts, warnings) = model::finish(&part, &plan, &Beside::default());
                     let secs = t.elapsed().as_secs_f64();
                     let mut seen = measure(s, &plan, &parts, warnings);

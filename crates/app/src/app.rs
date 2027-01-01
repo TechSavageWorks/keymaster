@@ -685,12 +685,17 @@ impl App {
                 Done::Replaced { id, parts, warnings, what, was_cut } => {
                     self.remember();
                     let mut parts = parts;
+                    let mut main_part = None;
                     let biggest = parts
                         .iter()
                         .filter(|p| !p.pin)
                         .max_by(|a, b| a.mesh().volume().total_cmp(&b.mesh().volume()))
                         .map(|p| p.id);
                     if let Some(at) = self.parts.iter().position(|p| p.id == id) {
+                        // What was picked comes off even when it is the larger piece. The rest didn't move.
+                        let stood = self.parts[at].spread;
+                        let biggest = parts.iter().find(|p| was_cut && !p.pin && p.spread == stood).map(|p| p.id).or(biggest);
+                        main_part = biggest;
                         let own: Vec<u64> = parts.iter().filter(|p| !p.pin).map(|p| p.id).collect();
                         let main = own.iter().position(|id| Some(*id) == biggest).unwrap_or(0);
                         let colors = self.piece_colors(&self.parts[at], own.len(), main);
@@ -709,7 +714,7 @@ impl App {
                             self.say(what, false);
                         }
                     }
-                    self.select(biggest);
+                    self.select(main_part.or(biggest));
                     warnings.into_iter().for_each(|w| self.say(w, true));
                     self.saved = false;
                 }
@@ -1104,11 +1109,17 @@ impl App {
             }),
             _ => None,
         };
+        let picked = match &spec {
+            Some(Spec::Painted { .. } | Spec::Joint { .. }) => true,
+            // A joint that was moved or turned by hand since.
+            Some(Spec::Plane { .. }) => self.tool == Tool::Part && self.natural.choice.is_some(),
+            _ => false,
+        };
         // With several parts chosen there is nothing to cut until one is picked.
         let pinned = self.current().is_none_or(|p| p.pin) || !self.also.is_empty();
         match (self.current(), spec) {
             (Some(p), Some(spec)) if !pinned => {
-                self.previewer.ask(Request { ticket: self.ticket, surf: p.surf.clone(), coat: p.coat.clone(), spec, settings, wished, from: p.spread, beside: Beside::new(&self.parts, &[p.id]) });
+                self.previewer.ask(Request { ticket: self.ticket, surf: p.surf.clone(), coat: p.coat.clone(), spec, picked, settings, wished, from: p.spread, beside: Beside::new(&self.parts, &[p.id]) });
             }
             _ => {
                 self.ready = None;

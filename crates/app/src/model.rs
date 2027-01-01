@@ -273,10 +273,14 @@ impl Plan {
         self.by_hand = true;
     }
 
-    /// Finds where the pieces go when they are shown apart. The largest stays.
-    pub fn lay_out(&mut self, from: DVec3, beside: &Beside) {
+    /// Finds where the pieces go when they are shown apart. The largest stays, or of a cut round
+    /// something that was `picked` the largest of the rest: what was picked is what comes off, also
+    /// when it is more than half of the model.
+    pub fn lay_out(&mut self, from: DVec3, beside: &Beside, picked: bool) {
         let shapes: Vec<Body> = self.pieces.parts.iter().map(Body::new).collect();
-        let list: Vec<(&Body, f64, DVec3)> = shapes.iter().enumerate().map(|(i, s)| (s, self.pieces.parts[i].volume(), way_out(&self.pieces, i))).collect();
+        let size: Vec<f64> = self.pieces.parts.iter().map(|m| m.volume()).collect();
+        let stays = (0..size.len()).filter(|&i| picked && !self.pieces.positive[i]).max_by(|&a, &b| size[a].total_cmp(&size[b]));
+        let list: Vec<(&Body, f64, DVec3)> = shapes.iter().enumerate().map(|(i, s)| (s, if Some(i) == stays { f64::INFINITY } else { size[i] }, way_out(&self.pieces, i))).collect();
         self.apart = beside.layout(self.surf.m.bounds()).split(&list, from).into_iter().map(|by| by - from).collect();
     }
 
@@ -1339,6 +1343,8 @@ pub struct Request {
     pub surf: Arc<Surface>,
     pub coat: Option<Arc<Coat>>,
     pub spec: Spec,
+    /// The cut goes round something the person picked, rather than just across the model.
+    pub picked: bool,
     pub settings: Settings,
     /// Joints that move as the person put them, and how far to turn them.
     pub wished: Option<(Vec<Joint>, f64)>,
@@ -1373,7 +1379,7 @@ impl Previewer {
                 if let Some((l, by)) = &r.wished {
                     p.wish(l, *by);
                 }
-                p.lay_out(r.from, &r.beside);
+                p.lay_out(r.from, &r.beside, r.picked);
                 if r.coat.is_some() {
                     p.inks = p.pieces.parts.iter().map(|m| color::matched(&[(&*r.surf, r.coat.as_deref())], m).map_or(vec![], |c| c.now)).collect();
                 }
@@ -1597,6 +1603,23 @@ mod tests {
         assert!(p.sunk.is_none() && p.filled == 0);
     }
 
+    /// What was picked comes off, also when it is the larger piece. A plain cut leaves that one.
+    #[test]
+    fn what_was_picked_comes_off() {
+        let s = Arc::new(Surface::new(box_mesh(DVec3::ZERO, DVec3::new(20.0, 20.0, 40.0))));
+        for (n, z, picked, stays_low) in [(DVec3::Z, 10.0, true, true), (DVec3::Z, 30.0, true, true), (-DVec3::Z, 30.0, true, false), (DVec3::Z, 10.0, false, false), (-DVec3::Z, 30.0, false, true)] {
+            let o = DVec3::new(10.0, 10.0, z);
+            let mut p = plan(&s, &Spec::Plane { o, n, only: vec![] }, &Settings::default()).unwrap();
+            p.lay_out(DVec3::ZERO, &Beside::default(), picked);
+            let low = (0..2).min_by(|&a, &b| p.pieces.parts[a].bounds().min.z.total_cmp(&p.pieces.parts[b].bounds().min.z)).unwrap();
+            let stays = if stays_low { low } else { 1 - low };
+            assert!(p.apart[stays] == DVec3::ZERO && p.apart[1 - stays] != DVec3::ZERO, "{n} at {z}, picked {picked}");
+            assert!(!picked || !p.pieces.positive[stays]);
+            let parts = finish(&Part::new("block".into(), 0, s.m.clone()), &p, &Beside::default()).0;
+            assert!(parts.iter().all(|p| p.mesh().health().closed() && p.mesh().volume() > 0.0));
+        }
+    }
+
     /// What is shown as painted is what comes off, also where smoothing moves the cut.
     #[test]
     fn the_paint_shows_where_the_cut_runs() {
@@ -1702,7 +1725,7 @@ mod tests {
             let beside = Beside::new(parts, &[parts[i].id]);
             let from = parts.remove(i);
             let mut p = plan(&from.surf, &Spec::Plane { o, n, only: vec![] }, &k).unwrap();
-            p.lay_out(from.spread, &beside);
+            p.lay_out(from.spread, &beside, false);
             assert_eq!(p.apart.iter().filter(|by| **by == DVec3::ZERO).count(), 1, "one piece stays");
             let stood: Vec<(u64, DVec3)> = parts.iter().map(|p| (p.id, p.spread)).collect();
             let new = finish(&from, &p, &beside).0;
