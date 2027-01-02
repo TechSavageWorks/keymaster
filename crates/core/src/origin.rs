@@ -73,24 +73,26 @@ impl Origin {
         (on.dot(n) > 0.9).then_some((h.p, on, h.tri))
     }
 
+    /// The same for a spot on a triangle of the piece. A needle points anywhere, so where it lies
+    /// has to do.
+    pub fn spot_on(&self, s: &Surface, p: DVec3, t: usize) -> Option<(DVec3, DVec3, usize)> {
+        self.spot(p, s.m.normal(t)).or_else(|| {
+            let root = &self.root.s;
+            let size = self.to.matrix3.determinant().abs().cbrt().max(1e-12);
+            let [a, b, c] = s.m.tri(t);
+            let long = a.distance(b).max(b.distance(c)).max(c.distance(a));
+            let thin = s.m.cross(t).length() * size < long * self.near;
+            let h = root.tree.nearest_within(&root.m, self.to.transform_point3(p), self.near).filter(|_| thin)?;
+            Some((h.p, root.m.normal(h.tri), h.tri))
+        })
+    }
+
     /// What of the model's picks is still there on a piece.
     pub(crate) fn still(&self, s: &Surface) -> Vec<Still> {
         let root = &self.root;
         let count = s.m.t.len();
-        let near = self.near;
         let size = self.to.matrix3.determinant().abs().cbrt().max(1e-12);
-        let of = |t: usize| {
-            let (c, n) = (s.m.centroid(t), s.m.normal(t));
-            self.spot(c, n).map(|h| h.2).or_else(|| {
-                // A needle points anywhere, so where it lies has to do.
-                let [a, b, c2] = s.m.tri(t);
-                let long = a.distance(b).max(b.distance(c2)).max(c2.distance(a));
-                let thin = s.m.cross(t).length() * size < long * near;
-                let p = self.to.transform_point3(c);
-                root.s.tree.nearest_within(&root.s.m, p, near).filter(|_| thin).map(|h| h.tri)
-            })
-        };
-        let from: Vec<u32> = (0..count).into_par_iter().map(|t| of(t).map_or(NONE, |t| t as u32)).collect();
+        let from: Vec<u32> = (0..count).into_par_iter().map(|t| self.spot_on(s, s.m.centroid(t), t).map_or(NONE, |h| h.2 as u32)).collect();
         let area: Vec<f64> = (0..count).into_par_iter().map(|t| s.m.cross(t).length() / 2.0).collect();
         let all: f64 = area.iter().sum();
         // Surface of the piece's own, each connected stretch of it.

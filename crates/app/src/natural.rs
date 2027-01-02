@@ -21,9 +21,9 @@ pub struct Found {
 
 impl Found {
     fn new(s: &Surface, natural: Arc<Natural>, from: Option<&Origin>) -> Found {
-        let triangles = natural.triangles(s);
+        let mut triangles = natural.triangles(s);
         let picks = match from {
-            Some(from) => Picks::of_piece(s, natural, &triangles, from),
+            Some(from) => Picks::of_piece(s, natural, &mut triangles, from),
             None => Picks::new(s, natural, &triangles),
         };
         Found { picks: Arc::new(picks), triangles: Arc::new(triangles) }

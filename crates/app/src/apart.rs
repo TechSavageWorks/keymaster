@@ -164,6 +164,10 @@ pub fn run(part: &Part, name: &str, dir: &Path, pictures: bool, say: &mut impl F
         if i % 2 == 1 { order.reverse() }
         if !orders.contains(&order) { orders.push(order) }
     }
+    // `TAKE=5;0,2,5` takes just these parts off, in just these orders.
+    if let Ok(take) = std::env::var("TAKE") {
+        orders = take.split(';').map(|o| o.split(',').filter_map(|i| i.trim().parse().ok()).filter(|i| *i < n).collect()).collect();
+    }
     let (mut wrong, mut asked, mut bad, mut cuts) = (0, 0, 0, 0);
     for (o, order) in orders.into_iter().take(most).enumerate() {
         let mut body = whole.clone();
@@ -182,14 +186,24 @@ pub fn run(part: &Part, name: &str, dir: &Path, pictures: bool, say: &mut impl F
                 if own > all * 0.95 {
                     continue;
                 }
+                // A cut before may have taken most of it along. Nobody can pick what is gone.
+                let had: f64 = (0..aims[j].mask.len()).filter(|&t| aims[j].mask[t]).map(|t| first.s.m.cross(t).length()).sum();
+                if own < had * 0.5 {
+                    say(format!("{name}\tapart\torder {o} step {step} {}\t\tNOTE\tmostly gone with a cut before", about(&aims[j])));
+                    continue;
+                }
                 let mut off = Vec::new();
                 for p in &aims[j].spots {
                     let Some(h) = now.s.tree.nearest(&now.s.m, *p).filter(|h| h.p.distance(*p) < 0.05) else { continue };
                     asked += 1;
                     let got = now.first(h.p, h.tri);
-                    // The same cut is the same part, wherever its triangles are counted.
+                    // The same cut is the same part, whichever side the triangles right at it are
+                    // counted to. What else the part takes along still counts.
                     let cut = |k: &Neck| aims[j].neck.as_ref().is_some_and(|o| o.at().distance(k.at()) < 0.05 && o.n.dot(k.n) > 0.9999 && o.spots.len() == k.spots.len());
-                    let same = got.map_or(0.0, |g| if now.neck(g).is_some_and(cut) { 1.0 } else { alike(&now.mask(g), &now.across(g), &aims[j], &from, &now.s) });
+                    let same = got.map_or(0.0, |g| {
+                        let same = alike(&now.mask(g), &now.across(g), &aims[j], &from, &now.s);
+                        if same > 0.93 && now.neck(g).is_some_and(cut) { 1.0 } else { same }
+                    });
                     // A joint the model didn't have may stand for the same part once it came free.
                     let freed = got.and_then(|g| now.neck(g)).is_some_and(|k| !first.found.picks.natural.all().iter().any(|o| o.at().distance(k.at()) < o.width * 0.3 && o.n.dot(k.n).abs() > 0.9));
                     if freed && (0.9..0.975).contains(&same) {
@@ -214,6 +228,7 @@ pub fn run(part: &Part, name: &str, dir: &Path, pictures: bool, say: &mut impl F
             let what = format!("order {o} step {step} {}", about(&aims[i]));
             let Some(got) = mine else { continue };
             let spec = spec_of(&now.s, &now.found.picks.natural, now.found.joints(), &now.found.picks, got, smooth);
+            say(format!("{name}\tapart\t{what}\t\tNOTE\ttakes {:.1}% at a {}", now.found.picks.all()[got].share * 100.0, now.kind(got)));
             let t = Instant::now();
             let done = model::guarded(|| {
                 let mut plan = model::plan(&now.s, &spec, &k)?;

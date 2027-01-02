@@ -226,11 +226,14 @@ impl Picks {
 
     /// The same for a piece of a model. What was found on the whole model and is still there stays
     /// what it was, and what the piece shows by itself is only added to that.
-    pub fn of_piece(s: &Surface, natural: Arc<Natural>, joints: &[Vec<u32>], from: &Origin) -> Picks {
+    pub fn of_piece(s: &Surface, natural: Arc<Natural>, joints: &mut [Vec<u32>], from: &Origin) -> Picks {
         /// From this much overlap a joint of the piece is the one the model had, and from this much
         /// if it is in the same place too. Where triangles are large, many reach across it.
         const JOINT: f64 = 0.85;
         const THERE: f64 = 0.5;
+        /// Triangles right at a joint are counted to either side by chance. With less than this in
+        /// common, what belongs to the part was taken wrong on the piece.
+        const COUNTED: f64 = 0.95;
         let mut new = Picks::new(s, natural, joints);
         let patch = &s.areas().patch;
         let per = |on: &mut dyn Iterator<Item = usize>| {
@@ -267,7 +270,16 @@ impl Picks {
                 let (o, n) = (from.to.inverse().transform_point3(old.at()), from.to.inverse().transform_vector3(old.n).normalize_or(old.n));
                 let there = |i: usize| new.all[i].neck.map(|j| &new.natural.all()[j]).is_some_and(|k| k.at().distance(o) < k.width * 0.3 && k.n.dot(n) > 0.95);
                 let same = || (0..own.len()).filter(|&i| there(i)).map(|i| (alike(&own[i], &on), i)).filter(|l| l.0 > THERE).max_by(|a, b| a.0.total_cmp(&b.0));
-                at[k.was] = like(true).filter(|l| l.0 > JOINT).or_else(|| same()).map(|l| l.1 as u32);
+                let best = like(true).filter(|l| l.0 > JOINT).or_else(|| same());
+                at[k.was] = best.map(|l| l.1 as u32);
+                // What lies close to a joint may look joined to the part once something else is
+                // gone. What the part is was settled on the whole model.
+                if let Some((_, i)) = best.filter(|l| l.0 < COUNTED) {
+                    let pick = &mut new.all[i];
+                    pick.share = on.iter().sum::<f64>() / total;
+                    pick.on = on.iter().zip(&new.size).map(|(o, s)| *o > s * 0.5).collect();
+                    joints[pick.neck.unwrap_or_default()] = (0..k.on.len()).filter(|&t| k.on[t]).map(|t| t as u32).collect();
+                }
                 continue;
             }
             let p = &was[k.was];
@@ -323,14 +335,14 @@ impl Picks {
     /// What a click on a spot can take, smallest first, and which of them it takes. `n` points
     /// out of the model at `p`, on triangle `t`.
     pub fn at(&self, s: &Surface, p: DVec3, n: DVec3, t: usize) -> Option<(Vec<usize>, usize)> {
-        let (list, first) = self.known(p, n, self.here(s, p, n, t)).or_else(|| self.here(s, p, n, t))?;
+        let (list, first) = self.known(s, p, t, self.here(s, p, n, t)).or_else(|| self.here(s, p, n, t))?;
         Some(self.steps(&list, first))
     }
 
     /// What the spot took on the whole model, as long as it is still there.
-    fn known(&self, p: DVec3, n: DVec3, here: Option<(Vec<usize>, usize)>) -> Option<(Vec<usize>, usize)> {
+    fn known(&self, s: &Surface, p: DVec3, t: usize, here: Option<(Vec<usize>, usize)>) -> Option<(Vec<usize>, usize)> {
         let (from, at) = self.from.as_ref()?;
-        let (q, m, u) = from.spot(p, n)?;
+        let (q, m, u) = from.spot_on(s, p, t)?;
         let (was, first) = from.root.picks.here(&from.root.s, q, m, u)?;
         // What was cut off is no step any more. The next larger thing is, unless that is most of
         // what is left.

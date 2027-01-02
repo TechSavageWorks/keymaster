@@ -345,8 +345,8 @@ fn what_is_cut_off_changes_nothing_about_the_rest() {
             s.came_from(&left.s);
         }
         let n = Arc::new(Natural::of_piece(&s, &places));
-        let joints = n.triangles(&s);
-        let picks = Picks::of_piece(&s, n, &joints, &from);
+        let mut joints = n.triangles(&s);
+        let picks = Picks::of_piece(&s, n, &mut joints, &from);
         places = picks.natural.places();
         let to_piece = from.to.inverse();
         left = Model { s, joints, picks };
@@ -361,5 +361,27 @@ fn what_is_cut_off_changes_nothing_about_the_rest() {
             }
             assert!(both > any * 0.97, "after {} cuts a click at {p} takes something else: {:.2} alike", i + 1, both / any);
         }
+    }
+}
+
+/// What lies close beside a joint can look joined to the part on a piece. The belly beside a horn
+/// came along that way, as two loose flaps. What belongs to the part was settled on the whole model.
+#[test]
+fn a_joint_takes_along_on_a_piece_what_it_took_on_the_whole() {
+    let whole = Model::new(fine(figure(), 2.5));
+    let (s, joints) = (Arc::new(Surface::new(whole.s.m.clone())), Arc::new(whole.joints.clone()));
+    let n = whole.picks.natural.clone();
+    let from = Origin::new(Arc::new(Root { s, picks: Arc::new(Picks::new(&whole.s, n.clone(), &joints)), joints: joints.clone() }));
+    assert!(!joints.is_empty());
+    for j in 0..joints.len() {
+        let mut more = whole.joints.clone();
+        let other: Vec<u32> = (0..whole.s.m.t.len() as u32).filter(|t| !more[j].contains(t)).take(more[j].len() / 4).collect();
+        more[j].extend(other);
+        Picks::of_piece(&whole.s, n.clone(), &mut more, &from);
+        more[j].sort_unstable();
+        let mut was = joints[j].clone();
+        was.sort_unstable();
+        assert_eq!(more[j].len(), was.len(), "joint {j} at {}", n.all()[j].at());
+        assert!(more[j] == was);
     }
 }
