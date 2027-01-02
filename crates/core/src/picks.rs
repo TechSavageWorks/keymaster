@@ -5,6 +5,7 @@
 //! narrow place: a shield, a shell, hair or a leg up to the hip only have a fold around them.
 //! Where both mean the same part, the joint wins, for its flat cut.
 
+use crate::gaps::Flow;
 use crate::areas::Areas;
 use crate::mesh::NONE;
 use crate::parts::Natural;
@@ -132,6 +133,7 @@ impl Picks {
             next[b as usize].push(a);
         }
         let edges = borders(s, size.len());
+        let folds = areas.folds();
         let mut first = vec![None; size.len()];
         let mut larger: Vec<(usize, Vec<Option<u32>>)> = Vec::new();
         for (l, level) in LEVELS.into_iter().enumerate() {
@@ -145,7 +147,7 @@ impl Picks {
                 if m.iter().map(|&p| size[p as usize]).sum::<f64>() < total * LEAST {
                     continue;
                 }
-                let on = with_ends(&next, &size, &m);
+                let on = steady(&folds, &next, &size, with_ends(&next, &size, &m));
                 let share = on.iter().zip(&size).filter(|(on, _)| **on).map(|(_, s)| s).sum::<f64>() / total;
                 if share > most {
                     continue;
@@ -305,6 +307,60 @@ fn with_ends(next: &[Vec<u32>], size: &[f64], area: &[u32]) -> Vec<bool> {
     on
 }
 
+/// The same area with its border in one fold. A short neck has a fold at either end, equally deep,
+/// and its walls may be divided between both sides then, so that the seam climbs from one fold to
+/// the other. Small patches beside the border change sides where that leaves less of the seam out
+/// in the open.
+fn steady(folds: &[(u32, u32, f64, f64)], next: &[Vec<u32>], size: &[f64], on: Vec<bool>) -> Vec<bool> {
+    /// Largest patch that may change sides, and how much may in all, as shares of the area.
+    const SMALL: f64 = 0.004;
+    const MOVED: f64 = 0.02;
+    /// How many patches away from the border.
+    const DEEP: usize = 4;
+    /// A fold this deep, in radians, is as good a place for a seam as any.
+    const FOLD: f64 = 1.0;
+    /// What an open seam costs more than a longer one, and how much it has to get better.
+    const SHORT: f64 = 0.1;
+    const BETTER: f64 = 0.75;
+    let all: f64 = on.iter().zip(size).filter(|(on, _)| **on).map(|(_, s)| s).sum();
+    let mut at: HashMap<u32, usize> = HashMap::new();
+    let mut line: Vec<u32> = folds.iter().filter(|(a, b, ..)| on[*a as usize] != on[*b as usize]).flat_map(|(a, b, ..)| [*a, *b]).collect();
+    for _ in 0..DEEP {
+        let mut then = Vec::new();
+        for p in line {
+            if size[p as usize] < all * SMALL && !at.contains_key(&p) {
+                at.insert(p, at.len() + 2);
+                then.extend(&next[p as usize]);
+            }
+        }
+        line = then;
+    }
+    if at.is_empty() {
+        return on;
+    }
+    let cost = |long: f64, fold: f64| long * ((1.0 - fold / FOLD).max(0.0) + SHORT);
+    let mut flow = Flow::new(at.len() + 2);
+    for &(a, b, long, fold) in folds {
+        let node = |p: u32| at.get(&p).copied().unwrap_or(if on[p as usize] { 0 } else { 1 });
+        let (a, b) = (node(a), node(b));
+        if a != b && a + b > 1 {
+            flow.join(a, b, cost(long, fold));
+        }
+    }
+    let with = flow.cut(0, 1);
+    let mut to = on.clone();
+    at.iter().for_each(|(p, i)| to[*p as usize] = with[*i]);
+    // What the border costs, and how deep the fold along it is on average.
+    let round = |on: &[bool]| {
+        let border = folds.iter().filter(|(a, b, ..)| on[*a as usize] != on[*b as usize]);
+        let (all, long, fold) = border.fold((0.0, 0.0, 0.0), |s, &(_, _, l, f)| (s.0 + cost(l, f), s.1 + l, s.2 + l * f));
+        (all, fold / f64::max(long, 1e-12))
+    };
+    let moved: f64 = (0..on.len()).filter(|&p| on[p] != to[p]).map(|p| size[p]).sum();
+    let (was, now) = (round(&on), round(&to));
+    if moved <= all * MOVED && now.0 < was.0 * BETTER && now.1 >= was.1 { to } else { on }
+}
+
 /// The edges round every patch: the patch across, and both ends.
 fn borders(s: &Surface, count: usize) -> Vec<Vec<(u32, u32, u32)>> {
     let patch = &s.areas().patch;
@@ -403,5 +459,41 @@ mod tests {
             assert!(!area(out, fold, held).half(), "{what}");
         }
         assert!(!Pick { neck: Some(0), ..area(2.0, 0.0, 0.0) }.half(), "a joint");
+    }
+
+    /// A head on a short neck with four walls, equally folded in at either end, as on a robot whose
+    /// neck was divided between head and chest.
+    #[test]
+    fn the_walls_of_a_short_neck_stay_together() {
+        // Head, chest, and the walls round the neck.
+        let size = [5000.0, 9000.0, 2.0, 1.5, 2.0, 1.5];
+        let neck = |top: f64, foot: f64| {
+            let mut l = vec![];
+            for k in 2..6u32 {
+                l.push((0, k, 12.0, top));
+                l.push((1, k, 12.0, foot));
+                l.push((k.min(2 + (k - 1) % 4), k.max(2 + (k - 1) % 4), 1.5, 0.0));
+            }
+            l
+        };
+        let of = |l: &[(u32, u32, f64, f64)], on: [bool; 6]| {
+            let mut next = vec![vec![]; 6];
+            for &(a, b, ..) in l {
+                next[a as usize].push(b);
+                next[b as usize].push(a);
+            }
+            steady(l, &next, &size, on.to_vec())
+        };
+        // Which end it is doesn't matter, as long as all of them are on the same one.
+        for walls in [[true, false, false, false], [true, true, false, false], [true, false, true, false], [true, true, true, false]] {
+            let to = of(&neck(1.3, 1.3), [true, false, walls[0], walls[1], walls[2], walls[3]]);
+            assert!(to[0] && !to[1] && to[2..].iter().all(|w| *w == to[2]), "{walls:?} became {to:?}");
+        }
+        // The deeper fold wins.
+        assert_eq!(of(&neck(1.3, 0.3), [true, false, true, true, false, false]), [true, false, false, false, false, false]);
+        assert_eq!(of(&neck(0.3, 1.3), [true, false, true, true, false, false]), [true, false, true, true, true, true]);
+        // What is fine stays as it is.
+        let fine = [true, false, false, false, false, false];
+        assert_eq!(of(&neck(1.3, 1.3), fine), fine);
     }
 }

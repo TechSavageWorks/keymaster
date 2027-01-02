@@ -400,10 +400,14 @@ fn planned(s: &Arc<Surface>, spec: &Spec, k: &Settings) -> Result<Plan, String> 
 
 /// A flat cut can run through the short stub of an arm that stands on a flat side, where nothing is
 /// beside it to sink into. The fold at the end of the arm is the better place then, if the part gets
-/// a pocket there.
+/// a pocket there. Only a fold that is level itself will do: one that runs over steps and corners
+/// gives a face with ledges and slivers, far worse than a flat one without a pocket.
 fn at_joint(s: &Arc<Surface>, flat: Spec, (mask, smooth): (&Arc<Vec<bool>>, usize), k: &Settings) -> Result<Plan, String> {
     /// How much larger or smaller the part may come out.
     const ALIKE: f64 = 0.8;
+    /// How far the fold may leave its level, against its size. Folds round a limb on a flat side
+    /// stay within 0.03, ones over steps reach 0.2.
+    const LEVEL: f64 = 0.04;
     let sunk = |p: &Plan| p.pieces.faces.iter().any(|f| f.fill.is_some());
     let least = |p: &Plan| p.pieces.parts.iter().map(|m| m.volume()).fold(f64::INFINITY, f64::min);
     let flat = plan(s, &flat, k)?;
@@ -411,7 +415,7 @@ fn at_joint(s: &Arc<Surface>, flat: Spec, (mask, smooth): (&Arc<Vec<bool>>, usiz
         return Ok(flat);
     }
     // Blocks that run through each other can take minutes to fit, so those keep the flat cut.
-    if cut::cut_painted(s, &s.seam_moved(mask, smooth, 0.0)).map_or(true, |(p, _)| overlap(&p)) {
+    if cut::cut_painted(s, &s.seam_moved(mask, smooth, 0.0)).map_or(true, |(p, r)| overlap(&p) || r.iter().any(|r| unlevel(&r.p) > LEVEL)) {
         return Ok(flat);
     }
     let fold = Spec::Painted { mask: mask.clone(), smooth, flat: false, shift: Shift::default() };
@@ -420,6 +424,14 @@ fn at_joint(s: &Arc<Surface>, flat: Spec, (mask, smooth): (&Arc<Vec<bool>>, usiz
         Ok(p) if good(&p) => Plan { edge: vec![], left: vec![], settings: k.clone(), ..p },
         _ => flat,
     })
+}
+
+/// How far a closed line leaves its level, against its size.
+fn unlevel(line: &[DVec3]) -> f64 {
+    let n = keymaster_core::cap::loop_normal(line).normalize_or(DVec3::Z);
+    let size = line.iter().fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |a, p| (a.0.min(*p), a.1.max(*p)));
+    let (lo, hi) = line.iter().map(|p| p.dot(n)).fold((f64::INFINITY, f64::NEG_INFINITY), |a, h| (a.0.min(h), a.1.max(h)));
+    (hi - lo) / (size.1 - size.0).length().max(1e-9)
 }
 
 /// What is painted can't come off as it is, so this works out what was meant: spots that were
@@ -1502,6 +1514,30 @@ mod tests {
         // Without pockets the straight cut stays.
         let p = plan(&s, &joint, &Settings { recess: 0.0, ..k }).unwrap();
         assert!(sunk(&p) == 0 && p.pieces.faces[0].flat);
+    }
+
+    /// Where the foot of the arm runs over a step, the fold there is no place for a joint: the face
+    /// gets ledges and slivers, with or without a pocket. The straight cut stays, at every setting.
+    #[test]
+    fn a_joint_stays_out_of_a_fold_that_runs_over_a_step() {
+        let v = |x: f64, y: f64, z: f64| DVec3::new(x, y, z);
+        let wall = solid::combine(&box_mesh(v(-20.0, -20.0, -20.0), v(0.0, 20.0, 20.0)), &[box_mesh(v(-1.0, -20.0, -20.0), v(1.5, 20.0, -1.0))], &[]).unwrap();
+        let arm = solid::combine(&box_mesh(v(-1.0, -5.0, -5.0), v(5.0, 5.0, 5.0)), &[box_mesh(v(4.0, -9.0, -30.0), v(22.0, 9.0, 9.0))], &[]).unwrap();
+        let s = Arc::new(Surface::new(solid::combine(&wall, &[arm], &[]).unwrap()));
+        let on_arm = |t: usize| {
+            let (c, n) = (s.m.centroid(t), s.m.normal(t));
+            let step = c.x < 1.5 + 1e-6 && (n.x > 0.9 || c.y.abs() > 6.0 || (c.z + 1.0).abs() < 1e-6 || c.z < -6.0);
+            c.x > 1e-6 && !step
+        };
+        let mask: Arc<Vec<bool>> = Arc::new((0..s.m.t.len()).map(on_arm).collect());
+        let o = v(2.1, 0.0, 0.0);
+        for smooth in [1, 3, 5, 14] {
+            let joint = Spec::Joint { o, n: DVec3::X, only: vec![o], mask: mask.clone(), smooth };
+            let p = plan(&s, &joint, &Settings::default()).unwrap();
+            assert!(p.fit == Fit::Slides && p.pieces.parts.len() == 2);
+            assert!(p.pieces.faces.iter().all(|f| f.flat), "smooth {smooth}");
+            assert!(p.pieces.parts.iter().all(|m| m.health().closed() && m.volume() > 0.0));
+        }
     }
 
     /// A flat cut that also clips the tip of something leaves that tip where it is, and one that

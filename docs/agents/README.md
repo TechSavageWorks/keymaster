@@ -12,5 +12,6 @@ Longer rules that not every change needs go in `rules/`, ten to a file (`001-010
 8. [Level faces and slivers](rules/001-010.md#rule-8): a level face belongs to one part, and limbs are checked cut off one after another.
 9. [The way off, picked by hand](rules/001-010.md#rule-9): it counts everywhere, exactly, and red shows what it costs.
 10. [Two parts that meet in several spots](rules/001-010.md#rule-10): the small key goes where there is the most room, and no half pocket beside a whole one.
+11. [One seam in one place](rules/011-020.md#rule-11): a joint found again stays where it was, flat cuts only move into level folds, and a short neck stays whole.
 
 The rules of the browser app (before version 2) no longer apply and were removed.
