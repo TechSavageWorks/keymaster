@@ -5,7 +5,7 @@ use keymaster_core::glam::DVec3;
 use keymaster_core::io::{parse, write_3mf_apart};
 use keymaster_core::joints::{self, Settings, FILAMENT, RESIN};
 use keymaster_core::mesh::{box_mesh, Aabb};
-use keymaster_core::parts::{Natural, Place};
+use keymaster_core::parts::{Natural, Place, Was};
 use keymaster_core::repair::repair;
 use keymaster_core::select::Surface;
 use keymaster_core::TriMesh;
@@ -163,6 +163,21 @@ fn a_leftover_keeps_its_joints() {
     }
     let size = now.m.volume();
     assert!(left.all().iter().all(|k| k.share * size > 30.0), "a key is no part");
+}
+
+/// A joint found right where a limb stands on a block is found again at the very same spot, as
+/// after an undo. It once moved over, and the same click gave another cut than the first time.
+#[test]
+fn a_joint_right_at_a_block_stays_where_it_was() {
+    let v = DVec3::new;
+    // The joint is narrower than what the cut goes through, as where its edges are beveled.
+    for off in [0.1, 0.5] {
+        let s = Surface::new(joined(&[box_mesh(v(-40., -20., -20.), v(0., 20., 20.)), box_mesh(v(-1., -5., -5.), v(30., 5., 5.)), box_mesh(v(29., -9., -9.), v(60., 9., 9.))]));
+        let at = v(off, 0., 0.);
+        let known = [Place { at, n: DVec3::X, width: 6.5, clear: 4.0, kind: Was::Joint }];
+        let n = Natural::of_piece(&s, &known);
+        assert!(n.all().iter().any(|k| k.at().distance(at) < 1e-9 && k.n.x > 0.99), "{off}: {:?}", n.all().iter().map(|k| k.at()).collect::<Vec<_>>());
+    }
 }
 
 /// A helmet with flat ear discs and thin fins on them, made from separate blocks.

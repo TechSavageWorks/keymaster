@@ -477,6 +477,12 @@ impl Areas {
         out
     }
 
+    /// Every two patches that meet, how long their border is, and how far the surface folds inward
+    /// there on average, in radians.
+    pub fn folds(&self) -> Vec<(u32, u32, f64, f64)> {
+        self.borders.iter().map(|(a, b, e)| (*a, *b, e.long, e.fold / e.long.max(1e-12))).collect()
+    }
+
     /// How far the surface folds inward along the border of these patches, on average.
     pub fn fold_round(&self, on: &[bool]) -> f64 {
         let mut all = Border::default();

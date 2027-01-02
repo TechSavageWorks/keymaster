@@ -520,18 +520,18 @@ impl Painted {
 }
 
 /// The cheapest way to separate two nodes, by filling every way between them until none is left.
-struct Flow {
+pub(crate) struct Flow {
     /// Where each link goes and what still fits through it. Links come in pairs, there and back.
     links: Vec<(usize, f64)>,
     at: Vec<Vec<usize>>,
 }
 
 impl Flow {
-    fn new(nodes: usize) -> Flow {
+    pub(crate) fn new(nodes: usize) -> Flow {
         Flow { links: vec![], at: vec![vec![]; nodes] }
     }
 
-    fn join(&mut self, a: usize, b: usize, room: f64) {
+    pub(crate) fn join(&mut self, a: usize, b: usize, room: f64) {
         for (from, to) in [(a, b), (b, a)] {
             self.at[from].push(self.links.len());
             self.links.push((to, room));
@@ -556,7 +556,7 @@ impl Flow {
     }
 
     /// Which nodes stay with the start.
-    fn cut(&mut self, from: usize, to: usize) -> Vec<bool> {
+    pub(crate) fn cut(&mut self, from: usize, to: usize) -> Vec<bool> {
         loop {
             let far = self.steps(from);
             if far[to] == NONE {
