@@ -138,8 +138,8 @@ fn origin(s: &Surface, whole: &Surface) -> Vec<Option<u32>> {
         .into_par_iter()
         .map(|t| {
             let c = s.m.centroid(t);
-            let h = whole.tree.nearest(&whole.m, c)?;
-            (h.p.distance(c) < 0.01 && whole.m.normal(h.tri).dot(s.m.normal(t)) > 0.9).then_some(h.tri as u32)
+            let h = whole.tree.nearest_within(&whole.m, c, 0.01)?;
+            (whole.m.normal(h.tri).dot(s.m.normal(t)) > 0.9).then_some(h.tri as u32)
         })
         .collect()
 }

@@ -220,6 +220,13 @@ impl Bvh {
 
     /// Nearest point of the surface.
     pub fn nearest(&self, m: &TriMesh, p: DVec3) -> Option<Hit> {
+        self.nearest_within(m, p, f64::INFINITY)
+    }
+
+    /// The same, if it is closer than `r`. Deep inside a model that is known at once, while a search
+    /// for the nearest wall would try most of them.
+    pub fn nearest_within(&self, m: &TriMesh, p: DVec3, r: f64) -> Option<Hit> {
+        let most = r * r;
         let mut best: Option<Hit> = None;
         let mut stack = vec![0u32];
         if self.nodes.is_empty() {
@@ -227,7 +234,7 @@ impl Bvh {
         }
         while let Some(i) = stack.pop() {
             let n = &self.nodes[i as usize];
-            let limit = best.map_or(f64::INFINITY, |h| h.t);
+            let limit = best.map_or(most, |h| h.t);
             if box_dist2(&n.b, p) >= limit {
                 continue;
             }
@@ -235,7 +242,7 @@ impl Bvh {
                 for &t in &self.order[n.at as usize..(n.at + n.count) as usize] {
                     let q = closest_on_tri(p, m.tri(t as usize));
                     let d = q.distance_squared(p);
-                    if d < best.map_or(f64::INFINITY, |h| h.t) {
+                    if d < best.map_or(most, |h| h.t) {
                         best = Some(Hit { t: d, tri: t as usize, p: q });
                     }
                 }

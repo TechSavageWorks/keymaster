@@ -27,6 +27,8 @@ pub struct Origin {
     pub root: Arc<Root>,
     /// From the piece to the model.
     pub to: DAffine3,
+    /// This close to the model's surface a spot lies on it, mm.
+    near: f64,
 }
 
 /// Something the model had that is still there on the piece, whole, along with the rest of the
@@ -48,12 +50,12 @@ const REST: f64 = 0.03;
 
 impl Origin {
     pub fn new(root: Arc<Root>) -> Origin {
-        Origin { root, to: DAffine3::IDENTITY }
+        Origin { near: tolerance(&root.s.m.bounds()), root, to: DAffine3::IDENTITY }
     }
 
     /// The same for the piece after it was moved by `m`.
     pub fn transformed(&self, m: &DAffine3) -> Origin {
-        Origin { root: self.root.clone(), to: self.to * m.inverse() }
+        Origin { to: self.to * m.inverse(), ..self.clone() }
     }
 
     /// Whether these are two pieces of one model that still lie as they did there.
@@ -66,16 +68,16 @@ impl Origin {
     pub fn spot(&self, p: DVec3, n: DVec3) -> Option<(DVec3, DVec3, usize)> {
         let s = &self.root.s;
         let (p, n) = (self.to.transform_point3(p), self.to.transform_vector3(n).normalize_or(n));
-        let h = s.tree.nearest(&s.m, p)?;
+        let h = s.tree.nearest_within(&s.m, p, self.near)?;
         let on = s.m.normal(h.tri);
-        (h.p.distance(p) < tolerance(&s.m.bounds()) && on.dot(n) > 0.9).then_some((h.p, on, h.tri))
+        (on.dot(n) > 0.9).then_some((h.p, on, h.tri))
     }
 
     /// What of the model's picks is still there on a piece.
     pub(crate) fn still(&self, s: &Surface) -> Vec<Still> {
         let root = &self.root;
         let count = s.m.t.len();
-        let near = tolerance(&root.s.m.bounds());
+        let near = self.near;
         let size = self.to.matrix3.determinant().abs().cbrt().max(1e-12);
         let of = |t: usize| {
             let (c, n) = (s.m.centroid(t), s.m.normal(t));
@@ -85,7 +87,7 @@ impl Origin {
                 let long = a.distance(b).max(b.distance(c2)).max(c2.distance(a));
                 let thin = s.m.cross(t).length() * size < long * near;
                 let p = self.to.transform_point3(c);
-                root.s.tree.nearest(&root.s.m, p).filter(|h| thin && h.p.distance(p) < near).map(|h| h.tri)
+                root.s.tree.nearest_within(&root.s.m, p, near).filter(|_| thin).map(|h| h.tri)
             })
         };
         let from: Vec<u32> = (0..count).into_par_iter().map(|t| of(t).map_or(NONE, |t| t as u32)).collect();

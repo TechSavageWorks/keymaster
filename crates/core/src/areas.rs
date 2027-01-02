@@ -535,7 +535,7 @@ impl Areas {
             .map(|t| {
                 was.get(&key(&s.m, t)).copied().unwrap_or_else(|| {
                     let c = s.m.centroid(t);
-                    let on = from.tree.nearest(&from.m, c).filter(|h| h.p.distance(c) < near && from.m.normal(h.tri).dot(s.m.normal(t)) > 0.9);
+                    let on = from.tree.nearest_within(&from.m, c, near).filter(|h| from.m.normal(h.tri).dot(s.m.normal(t)) > 0.9);
                     on.map_or(NONE, |h| self.patch[h.tri])
                 })
             })
