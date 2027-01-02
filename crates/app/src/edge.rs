@@ -182,7 +182,7 @@ impl Edge {
 fn again(p: &Part, m: TriMesh) -> Part {
     let new = Part::of(&[p], p.name.clone(), p.color, m);
     new.surf.came_from(&p.surf);
-    Part { spread: p.spread, seams: p.seams.clone(), links: p.links.clone(), keys: p.keys.clone(), places: p.places.clone(), ..new }
+    Part { spread: p.spread, seams: p.seams.clone(), links: p.links.clone(), keys: p.keys.clone(), places: p.places.clone(), origin: p.origin.clone(), ..new }
 }
 
 /// Lines as triangles without any width, for asking a tree about them.

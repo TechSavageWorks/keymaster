@@ -1,6 +1,7 @@
 //! Keymaster: cut 3D models into parts that fit together.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apart;
 mod app;
 mod camera;
 mod edge;

@@ -461,6 +461,7 @@ fn build(mut c: Change, old: &Link, [a, b]: [&Part; 2]) -> Result<Box<Pair>, Str
         p.spread = was.spread;
         p.visible = was.visible;
         p.places = was.places.clone();
+        p.origin = was.origin.clone();
         p.links = was.links.iter().map(|l| if l.contact.id == c.id { link.clone() } else { l.clone() }).collect();
         p.seams = was.seams.iter().map(|s| if Arc::ptr_eq(s, &old.seam) { seam.clone() } else { s.clone() }).collect();
         p.keys = was.keys.iter().filter(|k| !old.keys.iter().any(|o| Arc::ptr_eq(o, k))).cloned().collect();

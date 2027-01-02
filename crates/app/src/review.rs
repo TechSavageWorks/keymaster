@@ -30,7 +30,7 @@ use std::time::Instant;
 
 /// What was measured on one cut.
 #[derive(Default)]
-struct Seen {
+pub(crate) struct Seen {
     parts: usize,
     open: usize,
     /// Share of the volume that is gone or new.
@@ -63,7 +63,7 @@ struct Seen {
     shells: bool,
     none: bool,
     warnings: Vec<String>,
-    secs: f64,
+    pub secs: f64,
 }
 
 struct Solid<'a> {
@@ -219,7 +219,7 @@ fn tiny_shells(m: &TriMesh) -> usize {
     size.iter().filter(|b| b.size().max_element() < 1.0).count()
 }
 
-fn measure(whole: &Surface, plan: &Plan, parts: &[Part], warnings: Vec<String>) -> Seen {
+pub(crate) fn measure(whole: &Surface, plan: &Plan, parts: &[Part], warnings: Vec<String>) -> Seen {
     let k = &plan.settings;
     let real: Vec<&Part> = parts.iter().filter(|p| !p.pin).collect();
     let mut s = Seen { shells: whole.shells().count > 1 || whole.m.shells(&whole.nb).1 > 1, none: k.kind == Kind::None, holes: matches!(k.kind, Kind::Dowel | Kind::Magnet), parts: real.len(), fit: Some(plan.fit), warnings, ..Default::default() };
@@ -334,7 +334,7 @@ fn shade(parts: &[(&Solid, DVec3, Vec<bool>)], eye: DVec3, w: usize, c: DVec3, r
 }
 
 /// Both sides of the largest cut face, each part by itself and both a little apart.
-fn picture(whole: &Surface, plan: &Plan, parts: &[Part], to: &Path) {
+pub(crate) fn picture(whole: &Surface, plan: &Plan, parts: &[Part], to: &Path) {
     let w: usize = std::env::var("SIZE").ok().and_then(|m| m.parse().ok()).unwrap_or(440);
     let real: Vec<&Part> = parts.iter().filter(|p| !p.pin).collect();
     let area = |f: &keymaster_core::cut::CutFace| (0..f.skin.t.len()).map(|t| f.skin.cross(t).length()).sum::<f64>();
@@ -592,10 +592,9 @@ fn in_turn(from: &Part, name: &str, dir: &Path, smooth: usize, most: usize, pict
     let mut tried: Vec<DVec3> = Vec::new();
     for i in 0..if rays.is_empty() { most } else { rays.len() } {
         let s = body.surf.clone();
-        let natural = Arc::new(Natural::of_piece(&s, &body.places));
-        let tris = natural.triangles(&s);
-        let picks = Picks::new(&s, natural.clone(), &tris);
-        body.places = natural.places();
+        let found = crate::natural::Found::on(&body, None);
+        found.known_to(&mut body);
+        let (picks, natural, tris) = (&found.picks, &found.picks.natural, found.joints());
         let spot = match rays.get(i) {
             Some((o, d)) => s.pick(*o, *d).map(|h| (h.p, h.tri)),
             // The largest part a click takes that isn't half the model, at a spot not tried yet.
@@ -610,7 +609,7 @@ fn in_turn(from: &Part, name: &str, dir: &Path, smooth: usize, most: usize, pict
         tried.push(p);
         let Some((l, first)) = picks.at(&s, p, s.m.normal(t), t) else { continue };
         let pick = &picks.all()[l[first]];
-        let spec = spec_of(&s, &natural, &tris, &picks, l[first], smooth);
+        let spec = spec_of(&s, natural, tris, picks, l[first], smooth);
         let what = format!("{i} smooth {smooth} {} at {:.0}", if pick.neck.is_some() { "joint" } else { "area" }, p);
         let t = Instant::now();
         let done = model::guarded(|| {
@@ -647,7 +646,7 @@ fn save(parts: &[Part], name: &str) {
     }
 }
 
-fn spec_of(s: &Surface, natural: &Natural, tris: &[Vec<u32>], picks: &Picks, i: usize, smooth: usize) -> Spec {
+pub(crate) fn spec_of(s: &Surface, natural: &Natural, tris: &[Vec<u32>], picks: &Picks, i: usize, smooth: usize) -> Spec {
     match picks.all()[i].neck {
         Some(j) => {
             let k = &natural.all()[j];
@@ -691,7 +690,7 @@ pub(crate) fn settings(i: usize) -> (Settings, String) {
 }
 
 /// Settings changed from outside, to see what each step does to a cut.
-fn asked(k: &mut Settings) {
+pub(crate) fn asked(k: &mut Settings) {
     if std::env::var("RECESS").as_deref() == Ok("0") { k.recess = 0.0 }
     match std::env::var("SHAPE").as_deref() {
         Ok("cut") => k.shape = Shape::Cut,
@@ -707,7 +706,7 @@ fn asked(k: &mut Settings) {
     if std::env::var("SLIDE").as_deref() == Ok("0") { k.slide = false }
 }
 
-fn line(model: &str, tool: &str, what: &str, set: &str, r: &Result<Seen, String>) -> String {
+pub(crate) fn line(model: &str, tool: &str, what: &str, set: &str, r: &Result<Seen, String>) -> String {
     let mut l = format!("{model}\t{tool}\t{what}\t{set}\t");
     match r {
         Err(e) => {
@@ -797,6 +796,12 @@ pub fn run(args: &[String]) {
             say(format!("{name}\tload\t\t\tNOTE\t{} triangles, {} shells, {:.0} mm, closed {}", s.m.t.len(), s.shells().count, s.m.bounds().size(), s.m.health().closed()));
             let dir = to.join(&name);
             let _ = std::fs::create_dir_all(&dir);
+            if kinds.contains(&"apart") {
+                if let Err(e) = model::guarded(|| crate::apart::run(&part, &name, &dir, pictures, &mut say)) {
+                    say(format!("{name}\tapart\t\t\tPANIC\t{e}"));
+                }
+                continue;
+            }
             let list = match model::guarded(|| cases(s, &kinds, most)) {
                 Ok(l) => l,
                 Err(e) => {

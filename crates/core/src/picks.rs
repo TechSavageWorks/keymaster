@@ -8,6 +8,7 @@
 use crate::gaps::Flow;
 use crate::areas::Areas;
 use crate::mesh::NONE;
+use crate::origin::Origin;
 use crate::parts::Natural;
 use crate::select::Surface;
 use crate::shells::tolerance;
@@ -74,6 +75,8 @@ pub struct Pick {
     pub held: f64,
     /// Patches it is made of, whole.
     on: Vec<bool>,
+    /// Its triangles, where they were taken over from the whole model and not from the patches.
+    exact: Option<Vec<bool>>,
 }
 
 impl Pick {
@@ -97,6 +100,8 @@ pub struct Picks {
     most: f64,
     /// How much surface each patch has.
     size: Vec<f64>,
+    /// The model this is a piece of, and where each of its picks is in `all`, if it is still there.
+    from: Option<(Origin, Vec<Option<u32>>)>,
 }
 
 impl Picks {
@@ -118,7 +123,7 @@ impl Picks {
         let mut all: Vec<Pick> = necks
             .iter()
             .enumerate()
-            .map(|(i, on)| Pick { neck: Some(i), share: on.iter().sum::<f64>() / total, out: f64::INFINITY, fold: 0.0, held: 1.0, on: on.iter().zip(&size).map(|(o, s)| *o > s * 0.5).collect() })
+            .map(|(i, on)| Pick { neck: Some(i), share: on.iter().sum::<f64>() / total, out: f64::INFINITY, fold: 0.0, held: 1.0, on: on.iter().zip(&size).map(|(o, s)| *o > s * 0.5).collect(), exact: None })
             .collect();
         let same = |a: &Pick, on: &[bool], share: f64| {
             let both = match a.neck {
@@ -185,7 +190,7 @@ impl Picks {
                         if open > 0.0 && (out * fold < CLEAR || out < FLAT) {
                             continue;
                         }
-                        all.push(Pick { neck: None, share, out, fold, held, on });
+                        all.push(Pick { neck: None, share, out, fold, held, on, exact: None });
                         all.len() - 1
                     }
                 };
@@ -200,15 +205,115 @@ impl Picks {
                 *f = f.or(*i);
             }
         }
-        // Smallest first, and what a click takes along with it.
+        let mut out = Picks { natural, areas: areas.on(vec![]), all, first, most, size, from: None };
+        out.sort();
+        out
+    }
+
+    /// Smallest first, and what a click takes along with it.
+    fn sort(&mut self) {
+        let all = std::mem::take(&mut self.all);
         let mut order: Vec<usize> = (0..all.len()).collect();
         order.sort_by(|&a, &b| all[a].share.total_cmp(&all[b].share));
         let mut to = vec![0u32; all.len()];
         order.iter().enumerate().for_each(|(new, &old)| to[old] = new as u32);
-        first.iter_mut().flatten().for_each(|i| *i = to[*i as usize]);
+        let from = self.from.iter_mut().flat_map(|f| &mut f.1);
+        self.first.iter_mut().chain(from).flatten().for_each(|i| *i = to[*i as usize]);
         let mut sorted: Vec<(u32, Pick)> = to.into_iter().zip(all).collect();
         sorted.sort_by_key(|p| p.0);
-        Picks { natural, areas: areas.on(vec![]), all: sorted.into_iter().map(|p| p.1).collect(), first, most, size }
+        self.all = sorted.into_iter().map(|p| p.1).collect();
+    }
+
+    /// The same for a piece of a model. What was found on the whole model and is still there stays
+    /// what it was, and what the piece shows by itself is only added to that.
+    pub fn of_piece(s: &Surface, natural: Arc<Natural>, joints: &[Vec<u32>], from: &Origin) -> Picks {
+        /// From this much overlap a joint of the piece is the one the model had, and from this much
+        /// if it is in the same place too. Where triangles are large, many reach across it.
+        const JOINT: f64 = 0.85;
+        const THERE: f64 = 0.5;
+        let mut new = Picks::new(s, natural, joints);
+        let patch = &s.areas().patch;
+        let per = |on: &mut dyn Iterator<Item = usize>| {
+            let mut sum = vec![0.0; new.size.len()];
+            on.for_each(|t| sum[patch[t] as usize] += s.m.cross(t).length() / 2.0);
+            sum
+        };
+        let total: f64 = new.size.iter().sum::<f64>().max(1e-300);
+        let alike = |a: &[f64], b: &[f64]| {
+            let (both, any) = a.iter().zip(b).fold((0.0, 0.0), |s, (a, b)| (s.0 + a.min(*b), s.1 + a.max(*b)));
+            both / f64::max(any, 1e-300)
+        };
+        let own: Vec<Vec<f64>> = new
+            .all
+            .iter()
+            .map(|p| match p.neck {
+                Some(k) => per(&mut joints[k].iter().map(|&t| t as usize)),
+                None => p.on.iter().zip(&new.size).map(|(on, s)| if *on { *s } else { 0.0 }).collect(),
+            })
+            .collect();
+        let was = from.root.picks.all();
+        let mut at: Vec<Option<u32>> = vec![None; was.len()];
+        // Areas of the piece that the model had already, and which that is.
+        let mut instead: Vec<Option<u32>> = vec![None; new.all.len()];
+        let mut add = Vec::new();
+        // The joints first: they say which of the piece's own are new.
+        let mut still = from.still(s);
+        still.sort_by_key(|k| was[k.was].neck.is_none());
+        for k in still {
+            let on = per(&mut (0..k.on.len()).filter(|&t| k.on[t]));
+            let like = |neck: bool| (0..own.len()).filter(|&i| new.all[i].neck.is_some() == neck).map(|i| (alike(&own[i], &on), i)).max_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some(j) = was[k.was].neck {
+                let old = &from.root.picks.natural.all()[j];
+                let (o, n) = (from.to.inverse().transform_point3(old.at()), from.to.inverse().transform_vector3(old.n).normalize_or(old.n));
+                let there = |i: usize| new.all[i].neck.map(|j| &new.natural.all()[j]).is_some_and(|k| k.at().distance(o) < k.width * 0.3 && k.n.dot(n) > 0.95);
+                let same = || (0..own.len()).filter(|&i| there(i)).map(|i| (alike(&own[i], &on), i)).filter(|l| l.0 > THERE).max_by(|a, b| a.0.total_cmp(&b.0));
+                at[k.was] = like(true).filter(|l| l.0 > JOINT).or_else(|| same()).map(|l| l.1 as u32);
+                continue;
+            }
+            let p = &was[k.was];
+            // A tail that lay on a base had no joint until the base was gone. One that came free
+            // stands for the same part, but never where the fold round it is firm: with the other leg
+            // gone, a flat cut right through the hips looks like a joint too. One the model had
+            // already was weighed there.
+            let free = |i: usize| {
+                let Some(j) = new.all[i].neck.filter(|_| !at.contains(&Some(i as u32))) else { return false };
+                let j = &new.natural.all()[j];
+                let (o, n) = (from.to.transform_point3(j.at()), from.to.transform_vector3(j.n).normalize_or(j.n));
+                let known = from.root.picks.natural.all().iter().any(|k| k.at().distance(o) < k.width * 0.3 && k.n.dot(n).abs() > 0.9);
+                !known && (p.fold < FIRM || p.held < ROUND)
+            };
+            if let Some((_, i)) = like(true).filter(|l| l.0 > ALIKE && free(l.1)) {
+                at[k.was] = Some(i as u32);
+                continue;
+            }
+            let i = (new.all.len() + add.len()) as u32;
+            at[k.was] = Some(i);
+            for o in (0..own.len()).filter(|&o| new.all[o].neck.is_none() && alike(&own[o], &on) > SAME) {
+                instead[o] = Some(i);
+            }
+            // Mostly the patches say it just as well, without a list of all triangles.
+            let whole = on.iter().zip(&new.size).all(|(o, s)| o.min(s - o) <= s * 1e-9);
+            add.push(Pick { neck: None, share: on.iter().sum::<f64>() / total, out: p.out, fold: p.fold, held: p.held, on: on.iter().zip(&new.size).map(|(o, s)| *o > s * 0.5).collect(), exact: (!whole).then_some(k.on) });
+        }
+        new.all.extend(add);
+        // Without the ones that came twice.
+        let mut to = Vec::new();
+        let mut count = 0;
+        for i in 0..new.all.len() {
+            to.push(count);
+            count += instead.get(i).is_none_or(|i| i.is_none()) as u32;
+        }
+        let place = |i: u32| to[instead.get(i as usize).copied().flatten().unwrap_or(i) as usize];
+        new.first.iter_mut().flatten().for_each(|i| *i = place(*i));
+        at.iter_mut().flatten().for_each(|i| *i = place(*i));
+        let mut i = 0;
+        new.all.retain(|_| {
+            i += 1;
+            instead.get(i - 1).is_none_or(|i| i.is_none())
+        });
+        new.from = Some((from.clone(), at));
+        new.sort();
+        new
     }
 
     pub fn all(&self) -> &[Pick] {
@@ -218,6 +323,27 @@ impl Picks {
     /// What a click on a spot can take, smallest first, and which of them it takes. `n` points
     /// out of the model at `p`, on triangle `t`.
     pub fn at(&self, s: &Surface, p: DVec3, n: DVec3, t: usize) -> Option<(Vec<usize>, usize)> {
+        let (list, first) = self.known(p, n, self.here(s, p, n, t)).or_else(|| self.here(s, p, n, t))?;
+        Some(self.steps(&list, first))
+    }
+
+    /// What the spot took on the whole model, as long as it is still there.
+    fn known(&self, p: DVec3, n: DVec3, here: Option<(Vec<usize>, usize)>) -> Option<(Vec<usize>, usize)> {
+        let (from, at) = self.from.as_ref()?;
+        let (q, m, u) = from.spot(p, n)?;
+        let (was, first) = from.root.picks.here(&from.root.s, q, m, u)?;
+        // What was cut off is no step any more. The next larger thing is, unless that is most of
+        // what is left.
+        let first = was[first..].iter().find_map(|&i| at[i]).map(|i| i as usize).filter(|&i| at[was[first]] == Some(i as u32) || self.all[i].share < HALF)?;
+        let mut list: Vec<usize> = was.iter().filter_map(|&i| at[i]).map(|i| i as usize).chain(here.into_iter().flat_map(|h| h.0)).collect();
+        list.sort_unstable();
+        list.dedup();
+        let i = list.iter().position(|&i| i == first)?;
+        Some((list, i))
+    }
+
+    /// The same by what this surface shows by itself, without leaving anything out.
+    fn here(&self, s: &Surface, p: DVec3, n: DVec3, t: usize) -> Option<(Vec<usize>, usize)> {
         let patch = s.areas().patch[t] as usize;
         let necks = self.natural.at(p, n);
         let list: Vec<usize> = (0..self.all.len()).filter(|&i| self.all[i].neck.map_or(self.all[i].on[patch], |k| necks.contains(&k))).collect();
@@ -235,6 +361,10 @@ impl Picks {
         // Half a robot with the arm that was clicked is no first guess, its arm is.
         let less = |f: usize| if self.all[list[f]].share > HALF { joint().filter(|&j| self.all[list[j]].share < HALF).unwrap_or(f) } else { f };
         let first = first.map(whole).map(less).or_else(joint)?;
+        Some((list, first))
+    }
+
+    fn steps(&self, list: &[usize], first: usize) -> (Vec<usize>, usize) {
         // From there every step up has all of the one before it, and every step down is part of it.
         let mut out = vec![list[first]];
         for &i in &list[first + 1..] {
@@ -251,7 +381,7 @@ impl Picks {
         let at = below.len() - 1;
         below.reverse();
         below.extend(&out[1..]);
-        Some((below, at))
+        (below, at)
     }
 
     /// How much of the smaller of two picks lies in the larger one.
@@ -268,7 +398,10 @@ impl Picks {
 
     /// The triangles of an area.
     pub fn triangles(&self, s: &Surface, i: usize) -> Vec<bool> {
-        s.areas().patch.iter().map(|&p| self.all[i].on[p as usize]).collect()
+        match &self.all[i].exact {
+            Some(on) if on.len() == s.m.t.len() => on.clone(),
+            _ => s.areas().patch.iter().map(|&p| self.all[i].on[p as usize]).collect(),
+        }
     }
 }
 
@@ -451,7 +584,7 @@ mod tests {
     /// Areas as they were measured on a robot and an ogre, and one behind a faint fold.
     #[test]
     fn some_sides_of_a_block_are_half_of_something() {
-        let area = |out, fold, held| Pick { neck: None, share: 0.01, out, fold, held, on: vec![] };
+        let area = |out, fold, held| Pick { neck: None, share: 0.01, out, fold, held, on: vec![], exact: None };
         for (what, out, fold, held) in [("shoulder, front and side", 2.55, 0.90, 0.71), ("shoulder, back", 1.57, 0.64, 0.52), ("top of a head", 2.11, 0.75, 0.60), ("behind a faint fold", 2.0, 0.4, 0.9)] {
             assert!(area(out, fold, held).half(), "{what}");
         }
