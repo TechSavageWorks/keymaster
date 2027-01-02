@@ -3,8 +3,9 @@
 mod common;
 use common::*;
 use keymaster_core::cut::cut_painted;
-use keymaster_core::glam::DVec3;
+use keymaster_core::glam::{DAffine3, DVec3};
 use keymaster_core::mesh::{box_mesh, TriMesh};
+use keymaster_core::origin::{Origin, Root};
 use keymaster_core::parts::{Natural, Place};
 use keymaster_core::picks::Picks;
 use keymaster_core::repair::repair;
@@ -280,5 +281,107 @@ fn bigger_and_smaller_stay_round_the_click() {
             assert!(!joint || share(list[first]) <= 0.5, "{name}: half of it at {}", m.s.m.centroid(t));
         }
         assert!(steps > 20, "{name}: {steps}");
+    }
+}
+
+/// A figure of blocks, standing in a pose: a chest with a head and arms, hips that hang over the
+/// legs, and legs held by a post between two rails.
+fn figure() -> TriMesh {
+    let b = |x: [f64; 2], y: [f64; 2], z: [f64; 2]| box_mesh(DVec3::new(x[0], y[0], z[0]), DVec3::new(x[1], y[1], z[1]));
+    let mut add = vec![
+        b([-7.0, 7.0], [-5.0, 5.0], [38.0, 44.0]),
+        b([-12.0, 12.0], [-10.0, 8.0], [18.0, 39.0]),
+        b([-4.0, 4.0], [-4.0, 4.0], [38.0, 74.0]),
+        b([-9.0, 9.0], [-9.0, 9.0], [72.0, 92.0]),
+        b([-10.0, 10.0], [-12.0, -8.0], [78.0, 84.0]),
+    ];
+    for (x, y) in [(-1.0, 3.0), (1.0, -3.0)] {
+        let side = |a: f64, c: f64| if x > 0.0 { [a, c] } else { [-c, -a] };
+        // Arms.
+        add.push(b(side(12.0, 22.0), [-3.0, 3.0], [58.0, 64.0]));
+        add.push(b(side(19.0, 29.0), [-5.0, 5.0], [32.0 + y, 68.0]));
+        // Legs, one a step ahead of the other.
+        add.push(b(side(5.0, 11.0), [y - 3.0, y + 3.0], [6.0, 22.0]));
+        add.push(b(side(2.0, 14.0), [y - 7.0, y + 7.0], [-34.0, 10.0]));
+        for o in [-7.0, 5.0] {
+            add.push(b(side(2.5, 13.5), [y + o, y + o + 2.0], [6.0, 18.4]));
+        }
+        add.push(b(side(1.0, 15.0), [y - 13.0, y + 8.0], [-44.0, -32.0]));
+    }
+    solid::combine(&b([-15.0, 15.0], [-9.0, 9.0], [43.0, 72.0]), &add, &[]).unwrap()
+}
+
+/// However much of the figure is off already, a click takes what it took on the whole of it. Its
+/// pieces by themselves say something else: with both arms and a leg gone, the head brought the
+/// chest along, and the leg the underside of the hips.
+#[test]
+fn what_is_cut_off_changes_nothing_about_the_rest() {
+    let whole = Model::new(fine(figure(), 2.5));
+    let (s, joints) = (Arc::new(Surface::new(whole.s.m.clone())), Arc::new(whole.joints.clone()));
+    let origin = Origin::new(Arc::new(Root { s, picks: Arc::new(Picks::new(&whole.s, whole.picks.natural.clone(), &joints)), joints }));
+    let parts = [DVec3::new(-29.0, 0.0, 45.0), DVec3::new(29.0, 0.0, 45.0), DVec3::new(-14.0, 3.0, -10.0), DVec3::new(14.0, -3.0, -10.0), DVec3::new(0.0, 9.0, 86.0)];
+    let first = |m: &Model, p: DVec3| {
+        let (l, f) = m.at(p).unwrap_or_else(|| panic!("nothing at {p}"));
+        m.mask(l[f])
+    };
+    let was: Vec<Vec<bool>> = parts.iter().map(|p| first(&whole, *p)).collect();
+    let mut left = Model::new(Surface::new(whole.s.m.clone()));
+    let mut places = whole.picks.natural.places();
+    for i in 0..3 {
+        let (cut, _) = cut_painted(&left.s, &left.s.seam_field(&first(&left, parts[i]), 1)).unwrap();
+        places.extend(cut.faces.iter().map(Place::of_cut));
+        let chest = DVec3::new(0.0, 9.0, 60.0);
+        let body = cut.parts.iter().min_by_key(|m| (Surface::new((*m).clone()).tree.nearest(m, chest).unwrap().p.distance(chest) * 1e6) as u64).unwrap();
+        // Turned and moved on the way, as on the floor of a printer.
+        let (m, from) = if i == 2 {
+            let by = DAffine3::from_translation(DVec3::new(40.0, 5.0, -3.0)) * DAffine3::from_rotation_x(0.7);
+            places = places.iter().map(|p| p.transformed(&by)).collect();
+            (body.transformed(&by), origin.transformed(&by))
+        } else {
+            (body.clone(), origin.clone())
+        };
+        let s = Surface::new(m);
+        if i < 2 {
+            s.came_from(&left.s);
+        }
+        let n = Arc::new(Natural::of_piece(&s, &places));
+        let mut joints = n.triangles(&s);
+        let picks = Picks::of_piece(&s, n, &mut joints, &from);
+        places = picks.natural.places();
+        let to_piece = from.to.inverse();
+        left = Model { s, joints, picks };
+        for (p, was) in parts.iter().zip(&was).skip(i + 1) {
+            let on = first(&left, to_piece.transform_point3(*p));
+            let (mut both, mut any) = (0.0, 0.0);
+            for t in 0..on.len() {
+                let Some((_, _, o)) = from.spot(left.s.m.centroid(t), left.s.m.normal(t)) else { continue };
+                let area = left.s.m.cross(t).length();
+                both += if on[t] && was[o] { area } else { 0.0 };
+                any += if on[t] || was[o] { area } else { 0.0 };
+            }
+            assert!(both > any * 0.97, "after {} cuts a click at {p} takes something else: {:.2} alike", i + 1, both / any);
+        }
+    }
+}
+
+/// What lies close beside a joint can look joined to the part on a piece. The belly beside a horn
+/// came along that way, as two loose flaps. What belongs to the part was settled on the whole model.
+#[test]
+fn a_joint_takes_along_on_a_piece_what_it_took_on_the_whole() {
+    let whole = Model::new(fine(figure(), 2.5));
+    let (s, joints) = (Arc::new(Surface::new(whole.s.m.clone())), Arc::new(whole.joints.clone()));
+    let n = whole.picks.natural.clone();
+    let from = Origin::new(Arc::new(Root { s, picks: Arc::new(Picks::new(&whole.s, n.clone(), &joints)), joints: joints.clone() }));
+    assert!(!joints.is_empty());
+    for j in 0..joints.len() {
+        let mut more = whole.joints.clone();
+        let other: Vec<u32> = (0..whole.s.m.t.len() as u32).filter(|t| !more[j].contains(t)).take(more[j].len() / 4).collect();
+        more[j].extend(other);
+        Picks::of_piece(&whole.s, n.clone(), &mut more, &from);
+        more[j].sort_unstable();
+        let mut was = joints[j].clone();
+        was.sort_unstable();
+        assert_eq!(more[j].len(), was.len(), "joint {j} at {}", n.all()[j].at());
+        assert!(more[j] == was);
     }
 }

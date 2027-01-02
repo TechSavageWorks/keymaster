@@ -12,6 +12,7 @@ use keymaster_core::hinge::{self, Style};
 use keymaster_core::joints::{self, Joint, Kind, Settings};
 use keymaster_core::layout::{Layout, Body};
 use keymaster_core::mesh::{Aabb, TriMesh};
+use keymaster_core::origin::Origin;
 use keymaster_core::parts::{join_places, Place};
 use keymaster_core::recess::{self, recess, recess_at, Recess};
 use keymaster_core::repair;
@@ -53,6 +54,8 @@ pub struct Part {
     /// Joints found on the model it was cut from, and the cuts made since. The Part tool looks
     /// for them again.
     pub places: Vec<Place>,
+    /// The model it was cut from, and what a click took there.
+    pub origin: Option<Origin>,
 }
 
 impl Part {
@@ -80,6 +83,7 @@ impl Part {
             links: vec![],
             of: 0,
             places: vec![],
+            origin: None,
         }
     }
     /// A part made from others, with their colors wherever its surface is still theirs.
@@ -879,6 +883,7 @@ pub fn finish(from: &Part, plan: &Plan, beside: &Beside) -> (Vec<Part>, Vec<Stri
             p.links = from.links.clone();
             p.links.extend(links.iter().filter(|l| l.0 != l.1 && (l.0 == i || l.1 == i)).map(|l| l.2.clone()));
             p.places = places.clone();
+            p.origin = from.origin.clone();
             p.surf.came_from(&from.surf);
             p
         })
@@ -1097,6 +1102,7 @@ pub fn unite(p: &Part) -> Done {
             q.seams = p.seams.clone();
             q.links = p.links.clone();
             q.places = p.places.clone();
+            q.origin = p.origin.clone();
             Done::Replaced { id: p.id, parts: vec![q], warnings: vec![], what: "Shells merged into one solid.", was_cut: false }
         }
         Err(e) => Done::Failed(e),
@@ -1163,6 +1169,8 @@ pub fn combined(mut parts: Vec<Part>, beside: &Beside, solid: Option<TriMesh>) -
         }
     }
     q.places = join_places(parts.iter().map(|p| p.places.clone()));
+    // Pieces of one model are that model again.
+    q.origin = parts[0].origin.clone().filter(|o| parts[1..].iter().all(|p| p.origin.as_ref().is_some_and(|p| p.same(o))));
     // A key with solid all around it has melted into the part.
     let open = |k: &TriMesh| {
         let c = k.bounds().center();
@@ -1212,6 +1220,7 @@ pub fn separate(p: &Part, beside: &Beside) -> Done {
             q.seams = p.seams.clone();
             q.links = p.links.clone();
             q.places = p.places.clone();
+            q.origin = p.origin.clone();
             q
         })
         .collect();
@@ -1232,6 +1241,7 @@ pub fn flattened(p: &Part, f: &Flat) -> Done {
     q.spread = p.spread;
     q.surf.came_from(&p.surf);
     q.places = p.places.clone();
+    q.origin = p.origin.clone();
     q.keys = p.keys.iter().filter_map(|k| if low(k) { trimmed(k, f.floor).map(Arc::new) } else { Some(k.clone()) }).collect();
     let cut = |s: &Seam| [&s.bridge].into_iter().chain(&s.keys).chain(&s.mends).chain(&s.sheet).any(low);
     q.seams = p
@@ -1276,6 +1286,7 @@ pub fn transformed(parts: &[Part], m: DAffine3) -> Vec<Part> {
         q.pin = p.pin;
         q.of = p.of;
         q.places = p.places.iter().map(|k| k.transformed(&m)).collect();
+        q.origin = p.origin.as_ref().map(|o| o.transformed(&m));
         q.keys = p.keys.iter().map(&mut key).collect();
         q.seams = p.seams.iter().map(&mut seam).collect();
         for l in &p.links {
@@ -1449,6 +1460,36 @@ mod tests {
         let again = cut(owner, if z > 40.0 { 20.0 } else { 60.0 });
         assert!(again.iter().map(|p| p.keys.len()).sum::<usize>() > n, "old and new keys are all kept");
         assert!(again.iter().all(|p| p.mesh().health().closed() && p.mesh().volume() > 0.0));
+    }
+
+    /// Whatever is done to a piece, it still knows the model it came from, and the model put
+    /// together again or back after an undo is that model.
+    #[test]
+    fn pieces_know_the_model_they_came_from() {
+        use crate::natural::Found;
+        let mut from = Part::new("bar".into(), 0, box_mesh(DVec3::ZERO, DVec3::new(20.0, 20.0, 90.0)));
+        let first = Found::on(&from, None);
+        first.known_to(&mut from);
+        let root = from.origin.clone().unwrap().root;
+        let same = |p: &Part| p.origin.as_ref().is_some_and(|o| Arc::ptr_eq(&o.root, &root));
+        assert!(Arc::ptr_eq(&root.s, &from.surf) && Arc::ptr_eq(&Found::on(&from, None).picks, &first.picks), "looked at again, it says the same");
+        let spec = Spec::Plane { o: DVec3::Z * 40.0, n: DVec3::Z, only: vec![] };
+        let parts = finish(&from, &plan(&from.surf, &spec, &Settings::default()).unwrap(), &Beside::default()).0;
+        assert!(parts.len() == 2 && parts.iter().all(same));
+        let by = DAffine3::from_scale_rotation_translation(DVec3::splat(1.5), keymaster_core::glam::DQuat::from_rotation_x(1.0), DVec3::X * 30.0);
+        for p in transformed(&parts, by) {
+            let side = p.surf.m.t.iter().enumerate().map(|(t, _)| t).filter(|&t| p.surf.m.normal(t).x.abs() > 0.99);
+            for t in side {
+                let at = p.surf.m.centroid(t);
+                let (q, ..) = p.origin.as_ref().unwrap().spot(at, p.surf.m.normal(t)).expect("its side is the model's");
+                assert!(by.transform_point3(q).distance(at) < 1e-6);
+            }
+        }
+        let Done::Combined { part, .. } = combine(parts.clone(), &Beside::default()) else { panic!() };
+        assert!(same(&part));
+        let moved = transformed(&parts[..1], by);
+        let Done::Combined { part, .. } = combine(vec![moved[0].clone(), parts[1].clone()], &Beside::default()) else { panic!() };
+        assert!(part.origin.is_none(), "pieces that lie otherwise are no longer that model");
     }
 
     /// Every side of a box has a color of its own. Parts cut from it keep them, with keys and all,

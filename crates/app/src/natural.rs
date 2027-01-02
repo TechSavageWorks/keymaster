@@ -1,11 +1,12 @@
 //! The Part tool: what the pointer is over, what a click takes, and going smaller or bigger.
 
 use crate::app::{App, Taken, Tool};
-use crate::model::{guarded, Done};
+use crate::model::{guarded, Done, Part};
 use crate::render::GpuMesh;
 use eframe::egui::{Pos2, Rect};
 use keymaster_core::glam::DVec3;
 use keymaster_core::mesh::TriMesh;
+use keymaster_core::origin::{Origin, Root};
 use keymaster_core::parts::{Natural, Neck};
 use keymaster_core::picks::Picks;
 use keymaster_core::select::Surface;
@@ -15,13 +16,41 @@ use std::sync::Arc;
 /// The parts of one surface, and the triangles each joint takes off.
 pub struct Found {
     pub picks: Arc<Picks>,
-    triangles: Vec<Vec<u32>>,
+    triangles: Arc<Vec<Vec<u32>>>,
 }
 
 impl Found {
-    fn new(s: &Surface, natural: Arc<Natural>) -> Found {
-        let triangles = natural.triangles(s);
-        Found { picks: Arc::new(Picks::new(s, natural, &triangles)), triangles }
+    fn new(s: &Surface, natural: Arc<Natural>, from: Option<&Origin>) -> Found {
+        let mut triangles = natural.triangles(s);
+        let picks = match from {
+            Some(from) => Picks::of_piece(s, natural, &mut triangles, from),
+            None => Picks::new(s, natural, &triangles),
+        };
+        Found { picks: Arc::new(picks), triangles: Arc::new(triangles) }
+    }
+
+    /// What a click can take on a part. A piece asks the model it was cut from, and that model
+    /// itself, back after an undo, is what it was.
+    pub fn on(p: &Part, kept: Option<Arc<Picks>>) -> Found {
+        let (s, from) = (&*p.surf, p.origin.as_ref());
+        match (from, kept) {
+            (Some(o), _) if Arc::ptr_eq(&o.root.s, &p.surf) => Found { picks: o.root.picks.clone(), triangles: o.root.joints.clone() },
+            (None, Some(k)) if k.fits(s) => Found { triangles: Arc::new(k.natural.triangles(s)), picks: k },
+            (_, Some(k)) => Found::new(s, k.natural.clone(), from),
+            (_, None) => Found::new(s, Arc::new(Natural::of_piece(s, &p.places)), from),
+        }
+    }
+
+    /// Hands it to the part, for the pieces cut from it.
+    pub fn known_to(&self, p: &mut Part) {
+        p.places = self.picks.natural.places();
+        let root = || Origin::new(Arc::new(Root { s: p.surf.clone(), picks: self.picks.clone(), joints: self.triangles.clone() }));
+        p.origin = Some(p.origin.take().unwrap_or_else(root));
+    }
+
+    /// The triangles each joint takes off.
+    pub fn joints(&self) -> &[Vec<u32>] {
+        &self.triangles
     }
 
     /// The joint a part comes off at, unless it is an area to cut round.
@@ -29,7 +58,7 @@ impl Found {
         self.picks.all()[i].neck.map(|k| &self.picks.natural.all()[k])
     }
 
-    fn mask(&self, s: &Surface, i: usize) -> Vec<bool> {
+    pub fn mask(&self, s: &Surface, i: usize) -> Vec<bool> {
         let Some(k) = self.picks.all()[i].neck else { return self.picks.triangles(s, i) };
         let mut on = vec![false; s.m.t.len()];
         self.triangles[k].iter().for_each(|&t| on[t as usize] = true);
@@ -82,7 +111,7 @@ impl App {
             return;
         }
         let Some(p) = self.current().filter(|p| !p.pin) else { return };
-        let (s, key, known) = (p.surf.clone(), Arc::as_ptr(&p.surf) as usize, p.places.clone());
+        let (p, s, key) = (p.clone(), p.surf.clone(), Arc::as_ptr(&p.surf) as usize);
         if self.natural.found.contains_key(&key) {
             return;
         }
@@ -90,18 +119,11 @@ impl App {
         let kept = self.natural.kept.remove(&key);
         let (tx, ctx) = self.sender();
         std::thread::spawn(move || {
-            let look = |s: &Surface| {
-                Arc::new(match kept {
-                    Some(k) if k.fits(s) => Found { triangles: k.natural.triangles(s), picks: k },
-                    Some(k) => Found::new(s, k.natural.clone()),
-                    None => Found::new(s, Arc::new(Natural::of_piece(s, &known))),
-                })
-            };
             let found = guarded(|| {
                 std::thread::scope(|also| {
                     // The areas take a while too, and don't wait on the joints.
                     also.spawn(|| s.areas());
-                    look(&s)
+                    Arc::new(Found::on(&p, kept))
                 })
             })
             .ok();
@@ -117,7 +139,10 @@ impl App {
         let mut on = self.parts.iter_mut().filter(|p| Arc::ptr_eq(&p.surf, &s)).peekable();
         if on.peek().is_some() {
             // Its pieces will need them.
-            on.for_each(|p| p.places = found.as_ref().map_or(vec![], |f| f.picks.natural.places()));
+            on.for_each(|p| match &found {
+                Some(f) => f.known_to(p),
+                None => p.places = vec![],
+            });
             self.natural.found.insert(key, found);
         }
         if self.current().is_some_and(|p| Arc::ptr_eq(&p.surf, &s)) {
